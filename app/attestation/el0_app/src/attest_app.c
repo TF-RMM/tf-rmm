@@ -18,15 +18,23 @@
 #include <stdint.h>
 
 /*
+ * The size of the cca_attest_token_buf can be kept low, because it only needs
+ * to hold the few bytes of CBOR format related bytes for tags and arrays. The
+ * Realm token and Platform token are streamed directly to the shared buffer by
+ * the library using a callback, skipping the encoding buffer.
+ */
+#define CCA_ATTEST_TOKEN_ENCODE_BUF_SIZE	16U
+
+/*
  * The heap buffer size used by the Mbed TLS allocator is calculated so that
  * attest_heap_t has the same size as HEAP_PAGE_COUNT * GRANULE_SIZE
  * fills the memory
  */
 #define MBEDTLS_HEAP_BUF_SIZE				\
 	((HEAP_PAGE_COUNT * GRANULE_SIZE) -		\
-		(sizeof(buffer_alloc_ctx) +		\
+		(CCA_ATTEST_TOKEN_ENCODE_BUF_SIZE +	\
+		 sizeof(buffer_alloc_ctx) +		\
 		 sizeof(struct token_sign_cntxt) +	\
-		 ATTEST_TOKEN_BUF_SIZE +		\
 		 RMM_REALM_TOKEN_BUF_SIZE +		\
 		 sizeof(size_t)))
 
@@ -50,17 +58,7 @@ struct attest_heap_t {
 	 * Variables that are not dynamically allocated, but need to be kept
 	 * local to app instance.
 	 */
-	/*
-	 * The first member, heap_shared structure, is defined in the RMM stub.
-	 * This is necessary because to optimise the attestation token access of
-	 * the RMM core, the cca_attest_token_buf is accessed directly (it is
-	 * mapped in the RMM core VA space) instead being copied over using a
-	 * shared page.
-	 * The whole attest_heap_t structure cannot be defined in the RMM app
-	 * stub, because some definitions (e.g. buffer_alloc_ctx) is not visible
-	 * in the RMM core.
-	 */
-	struct attest_heap_shared heap_shared; /* Must be the first */
+	uint8_t cca_attest_token_buf[CCA_ATTEST_TOKEN_ENCODE_BUF_SIZE];
 	buffer_alloc_ctx mbedtls_heap_ctx;
 	struct token_sign_cntxt token_sign_context;
 	/* The realm token is never returned to RMM only used inside the app */
@@ -156,23 +154,27 @@ static unsigned long app_global_init(void)
 	return 0UL;
 }
 
-static unsigned long do_token_creation(void)
+/* Stream one token, yielding full chunks and marking the final chunk on exit. */
+static unsigned long get_cca_token(void)
 {
 	struct attest_heap_t *heap = (struct attest_heap_t *)get_heap_start();
+	struct attest_cca_get_token_data *get_token_data;
 
 	enum attest_token_err_t ret =
 		attest_app_cca_token_create(&heap->token_sign_context,
-			heap->heap_shared.cca_attest_token_buf,
-			sizeof(heap->heap_shared.cca_attest_token_buf),
+			heap->cca_attest_token_buf,
+			sizeof(heap->cca_attest_token_buf),
 			heap->realm_attest_token_buf,
-			heap->realm_token_len,
-			&heap->token_sign_context.ctx.completed_token_len);
-	if (ret == ATTEST_TOKEN_ERR_SUCCESS) {
-		(void)memcpy(get_shared_mem_start(),
-			     (void *)&heap->token_sign_context.ctx.completed_token_len,
-			     sizeof(size_t));
+			heap->realm_token_len);
+	if (ret != ATTEST_TOKEN_ERR_SUCCESS) {
+		return (unsigned long)ret;
 	}
-	return (unsigned long)ret;
+
+	get_token_data = (struct attest_cca_get_token_data *)get_shared_mem_start();
+
+	get_token_data->token_bytes_left = 0;
+
+	return (unsigned long)ATTEST_TOKEN_ERR_SUCCESS;
 }
 
 static unsigned long token_context_init(uintptr_t cookie)
@@ -250,11 +252,10 @@ unsigned long el0_app_entry_func(
 		/* coverity[misra_c_2012_directive_4_7_violation:SUPPRESS] */
 		token_ret = attest_app_realm_token_sign(
 			&heap->token_sign_context, &heap->realm_token_len);
-		*((size_t *)get_shared_mem_start()) = heap->realm_token_len;
+		*((size_t *)shared) = heap->realm_token_len;
 		return (unsigned long)token_ret;
-	case ATTESTATION_APP_FUNC_ID_DO_CCA_TOKEN_CREATION:
-		/* coverity[misra_c_2012_directive_4_7_violation:SUPPRESS] */
-		return do_token_creation();
+	case ATTESTATION_APP_FUNC_ID_GET_CCA_TOKEN:
+		return get_cca_token();
 	case ATTESTATION_APP_FUNC_ID_TOKEN_CTX_INIT:
 		if (!attest_key_init_done) {
 			return (unsigned long)ATTEST_TOKEN_ERR_INVALID_STATE;

@@ -17,7 +17,7 @@
 #define ATTESTATION_APP_FUNC_ID_DO_HASH				33
 #define ATTESTATION_APP_FUNC_ID_EXTEND_MEASUREMENT		93
 #define ATTESTATION_APP_FUNC_ID_TOKEN_SIGN			107
-#define ATTESTATION_APP_FUNC_ID_DO_CCA_TOKEN_CREATION		111
+#define ATTESTATION_APP_FUNC_ID_GET_CCA_TOKEN			111
 #define ATTESTATION_APP_FUNC_ID_TOKEN_CTX_INIT			113
 #define ATTESTATION_APP_FUNC_ID_REALM_TOKEN_CREATE		114
 #define EL3_TOKEN_WRITE_RESPONSE_TO_CTX				115
@@ -40,11 +40,6 @@ enum hash_algo {
 
 #ifndef CBMC
 /*
- * Buffer size for CCA attestation token. Allocated on the attestation app heap
- * area.
- */
-#define ATTEST_TOKEN_BUF_SIZE	(RMM_CCA_TOKEN_BUFFER * SZ_4K)
-/*
  * Size in bytes of the largest measurement type that can be supported.
  * This macro needs to be updated accordingly if new algorithms are supported.
  */
@@ -52,11 +47,17 @@ enum hash_algo {
 #define ATTEST_CHALLENGE_SIZE		(64)
 #define RMM_REALM_TOKEN_BUF_SIZE	SZ_1K
 #else
-#define ATTEST_TOKEN_BUF_SIZE	4U
 #define MAX_MEASUREMENT_SIZE		sizeof(uint64_t)
 #define ATTEST_CHALLENGE_SIZE		(1)
 #define RMM_REALM_TOKEN_BUF_SIZE	4U
 #endif
+
+/*
+ * Streaming removes the fixed CCA token buffer limit. Include both maximum
+ * payloads and 64 bytes for the CBOR tag, map, labels, arrays, content types
+ * and byte-string headers in the bound returned by RSI_ATTESTATION_TOKEN_INIT.
+ */
+#define ATTEST_TOKEN_MAX_SIZE	(ATTEST_PLAT_TOKEN_SIZE + RMM_REALM_TOKEN_BUF_SIZE + 128U)
 
 /* Maximum number of measurements */
 #define MEASUREMENT_SLOT_NR		(5U)
@@ -101,7 +102,9 @@ enum attest_token_err_t {
 	 * Signing is in progress, function should be called with the same
 	 * parameters again.
 	 */
-	ATTEST_TOKEN_ERR_COSE_SIGN_IN_PROGRESS
+	ATTEST_TOKEN_ERR_COSE_SIGN_IN_PROGRESS,
+	/* Error code to return when CCA token creation fails. */
+	ATTEST_TOKEN_ERR_CCA_TOKEN_CREATE
 };
 #endif /* CBMC */
 
@@ -133,11 +136,6 @@ static inline size_t measurement_get_size(const enum hash_algo algorithm)
 	return ret;
 }
 
-/* cppcheck-suppress misra-c2012-2.4 */
-struct attest_heap_shared{
-	uint8_t cca_attest_token_buf[ATTEST_TOKEN_BUF_SIZE];
-};
-
 struct attest_extend_measurement_buffers {
 	size_t current_measurement_buf_offset;
 	size_t current_measurement_buf_size;
@@ -161,5 +159,20 @@ struct attest_realm_token_create_params {
 	uint8_t challenge[ATTEST_CHALLENGE_SIZE];
 };
 COMPILER_ASSERT(sizeof(struct attest_realm_token_create_params) <= GRANULE_SIZE);
+
+struct attest_cca_get_token_data {
+	/* The number of token bytes requested by the caller */
+	unsigned int required_length;
+	/* The number of token bytes already copied into token_buf */
+	unsigned int token_chunk_size;
+	/*
+	 * Whether there are still bytes from the token pending to be returned
+	 * (boolean value)
+	 */
+	int token_bytes_left;
+	/* The buffer that contains the returned chunk of the token */
+	uint8_t token_buf[GRANULE_SIZE - 12U];
+};
+COMPILER_ASSERT(sizeof(struct attest_cca_get_token_data) == GRANULE_SIZE);
 
 #endif /* ATTEST_DEFS_H */

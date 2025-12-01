@@ -45,9 +45,23 @@ int attest_app_delete(struct app_data_cfg *app_data);
 enum attest_token_err_t attest_realm_token_sign(
 			struct app_data_cfg *app_data,
 			size_t *realm_token_len);
-enum attest_token_err_t attest_cca_token_create(
+/*
+ * Get the CCA attestation token in chunks.
+ *
+ * Arguments:
+ *	- app_data:	Pointer to the attestation app config data
+ *	- out_buf:	destination buffer where the cca token chunk
+ *			should be copied
+ *	- chunk_length:	Input: The size of `out_buf`
+ *			Output: The number of bytes copied in `out_buf`
+ *	- bytes_left:	Whether there are any bytes left from the token to be
+ *			returned on a later call.
+ */
+enum attest_token_err_t attest_get_cca_token(
 				struct app_data_cfg *app_data,
-				size_t *attest_token_len);
+				void *out_buf,
+				size_t *chunk_length,
+				bool *bytes_left);
 enum attest_token_err_t attest_token_sign_ctx_init(
 				struct app_data_cfg *app_data,
 				uintptr_t cookie);
@@ -77,7 +91,9 @@ void attest_el3_token_sign_init(void);
  * Write the per-CPU EL3 response to the context if the cookie matches and
  * the request was issued by this image. Old-image responses are discarded
  * before entering the app, whose retained heap may have an obsolete layout.
- * The app checks that a current-image response matches its active request.
+ * Responses during yielded token streaming are also discarded, because
+ * signing has finished and entering the app would disturb the stream.
+ * The app checks that other current-image responses match its active request.
  * The caller must pin the REC with a reference or its granule lock.
  * Return zero on delivery or discard, -EINVAL for a cookie mismatch, or the
  * app's error. The caller must treat nonzero returns as fatal errors.

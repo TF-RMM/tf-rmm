@@ -3,6 +3,13 @@
 # SPDX-FileCopyrightText: Copyright TF-RMM Contributors.
 #
 
+arm_config_option(
+    NAME ATTEST_PLAT_TOKEN_SIZE
+    HELP "Maximum size in bytes expected for the Attestation platform token"
+    TYPE STRING
+    DEFAULT 0x1000
+    ADVANCED)
+
 add_subdirectory("el0_app")
 add_subdirectory("rmm_stub")
 

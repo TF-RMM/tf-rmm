@@ -63,8 +63,6 @@ struct attest_token_encode_ctx {
 #else
 	psa_sign_hash_interruptible_operation_t       crypto_ctx;
 #endif
-
-	size_t                                        completed_token_len;
 };
 
 /*
@@ -125,7 +123,6 @@ attest_app_realm_token_sign(struct token_sign_cntxt *me,
  *				written.
  * realm_token_buf		Pointer to the realm token.
  * realm_token_len		Length of the realm token.
- * cca_token_len		Returns the length of top-level CCA token
  *
  * Returns ATTEST_TOKEN_ERR_SUCCESS (0) if CCA top-level token is
  * created. Otherwise, returns the proper error value.
@@ -135,8 +132,7 @@ attest_app_cca_token_create(struct token_sign_cntxt *me,
 				void *attest_token_buf,
 				size_t attest_token_buf_size,
 				const void *realm_token_buf,
-				size_t realm_token_len,
-				size_t *cca_token_len);
+				size_t realm_token_len);
 
 /*
  * Assemble the Realm token in the buffer provided in realm_token_buf,

@@ -16,6 +16,7 @@
 #include <attestation_priv.h>
 #include <attestation_token.h>
 #include <debug.h>
+#include <el0_app_helpers.h>
 #include <qcbor/qcbor.h>
 #include <t_cose/q_useful_buf.h>
 #include <t_cose/t_cose_common.h>
@@ -193,15 +194,55 @@ attest_app_realm_token_sign(struct token_sign_cntxt *me,
 	return attest_res;
 }
 
+/*
+ * Stream encoder output through the caller's nonempty shared-page buffer.
+ * Yield when the requested chunk is full. Before resuming, the RMM stub
+ * updates required_length to the size requested for the next chunk.
+ * Return zero after all bytes have been staged for delivery.
+ */
+static int cca_token_flush_callback(void *flush_ctx, UsefulBufC bytes)
+{
+	struct attest_cca_get_token_data *args = get_shared_mem_start();
+	const uint8_t *data = bytes.ptr;
+	size_t offset = 0U;
+
+	(void)flush_ctx;
+
+	assert(args->token_chunk_size <= args->required_length);
+	assert(args->required_length > 0U);
+	assert(args->required_length <= sizeof(args->token_buf));
+
+
+	while (offset < bytes.len) {
+		size_t to_copy;
+
+		if (args->required_length == args->token_chunk_size) {
+			el0_app_yield();
+
+			/* Reset the chunk size, to make space for the next chunk */
+			args->token_chunk_size = 0U;
+		}
+
+		to_copy = min(
+			args->required_length - args->token_chunk_size,
+			bytes.len - offset);
+
+		(void)memcpy(args->token_buf + args->token_chunk_size, data + offset, to_copy);
+		args->token_chunk_size += to_copy;
+		offset += to_copy;
+		args->token_bytes_left = 1;
+	}
+
+	return 0;
+}
+
 enum attest_token_err_t
 attest_app_cca_token_create(struct token_sign_cntxt *me,
 		       void *attest_token_buf,
 		       size_t attest_token_buf_size,
 		       const void *realm_token_buf,
-		       size_t realm_token_len,
-		       size_t *cca_token_len)
+		       size_t realm_token_len)
 {
-	struct q_useful_buf_c   completed_token;
 	QCBOREncodeContext      cbor_enc_ctx;
 	QCBORError              qcbor_res;
 	struct q_useful_buf_c   platform_token;
@@ -222,40 +263,39 @@ attest_app_cca_token_create(struct token_sign_cntxt *me,
 	}
 
 	QCBOREncode_Init(&cbor_enc_ctx, attest_token_ub);
+	QCBOREncode_SetStream(&cbor_enc_ctx,
+			     cca_token_flush_callback, NULL);
 
 	QCBOREncode_AddTag(&cbor_enc_ctx, TAG_CCA_TOKEN);
 
-	QCBOREncode_OpenMap(&cbor_enc_ctx);
+	QCBOREncode_OpenFlowedMap(&cbor_enc_ctx, 2U);
 
 #ifdef DOWNREV_CCA_TOKEN_TOP_FORMAT
-	QCBOREncode_AddBytesToMapN(&cbor_enc_ctx,
+	QCBOREncode_AddStreamedBytesToMapN(&cbor_enc_ctx,
 				   CCA_PLAT_TOKEN,
 				   platform_token);
 
-	QCBOREncode_AddBytesToMapN(&cbor_enc_ctx,
+	QCBOREncode_AddStreamedBytesToMapN(&cbor_enc_ctx,
 				   CCA_REALM_DELEGATED_TOKEN,
 				   realm_token_ub);
 #else /*DOWNREV_CCA_TOKEN_TOP_FORMAT*/
 
-	QCBOREncode_OpenArrayInMapN(&cbor_enc_ctx, CCA_PLAT_TOKEN);
+	QCBOREncode_OpenFlowedArrayInMapN(&cbor_enc_ctx, CCA_PLAT_TOKEN, 2);
 	QCBOREncode_AddInt64(&cbor_enc_ctx, COAP_EAT_CWT_TYPE);
-	QCBOREncode_AddBytes(&cbor_enc_ctx, platform_token);
-	QCBOREncode_CloseArray(&cbor_enc_ctx);
+	QCBOREncode_AddStreamedBytes(&cbor_enc_ctx, platform_token);
+	QCBOREncode_CloseFlowedArray(&cbor_enc_ctx);
 
-	QCBOREncode_OpenArrayInMapN(&cbor_enc_ctx, CCA_REALM_DELEGATED_TOKEN);
+	QCBOREncode_OpenFlowedArrayInMapN(&cbor_enc_ctx, CCA_REALM_DELEGATED_TOKEN, 2);
 	QCBOREncode_AddInt64(&cbor_enc_ctx, COAP_EAT_CWT_TYPE);
-	QCBOREncode_AddBytes(&cbor_enc_ctx, realm_token_ub);
-	QCBOREncode_CloseArray(&cbor_enc_ctx);
+	QCBOREncode_AddStreamedBytes(&cbor_enc_ctx, realm_token_ub);
+	QCBOREncode_CloseFlowedArray(&cbor_enc_ctx);
 
 #endif /*DOWNREV_CCA_TOKEN_TOP_FORMAT*/
-	QCBOREncode_CloseMap(&cbor_enc_ctx);
+	QCBOREncode_CloseFlowedMap(&cbor_enc_ctx);
 
-	qcbor_res = QCBOREncode_Finish(&cbor_enc_ctx, &completed_token);
+	qcbor_res = QCBOREncode_FinishStream(&cbor_enc_ctx);
 
-	if (qcbor_res == QCBOR_ERR_BUFFER_TOO_SMALL) {
-		ERROR("CCA output token buffer too small\n");
-		return ATTEST_TOKEN_ERR_CCA_TOKEN_CREATE;
-	} else if (qcbor_res != QCBOR_SUCCESS) {
+	if (qcbor_res != QCBOR_SUCCESS) {
 		/* likely from array not closed, too many closes, ... */
 		ERROR("CBOR Encode finish failed with error 0x%x\n", qcbor_res);
 		return ATTEST_TOKEN_ERR_CCA_TOKEN_CREATE;
@@ -264,8 +304,6 @@ attest_app_cca_token_create(struct token_sign_cntxt *me,
 	/* Transition back to NOT_STARTED */
 	me->state = ATTEST_TOKEN_NOT_STARTED;
 
-	/* coverity[uninit_use:SUPPRESS] */
-	*cca_token_len = completed_token.len;
 	return ATTEST_TOKEN_ERR_SUCCESS;
 }
 

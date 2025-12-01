@@ -20,10 +20,9 @@
 #define MAX_MEASUREMENT_WORDS	(MAX_MEASUREMENT_SIZE / sizeof(unsigned long))
 
 /*
- * Continue copying a token from the app heap while the caller holds the REC
- * execution reference and maps its AUX pages. Report status through @res,
- * returning RSI_ERROR_UNKNOWN if the app supplies a length exceeding its
- * token buffer's capacity.
+ * Continue streaming a token while the caller holds the REC execution
+ * reference and maps its AUX pages. Report app failures as RSI_ERROR_UNKNOWN
+ * through @res.
  */
 static void attest_token_continue_write_state(struct rec *rec,
 					      struct rsi_result *res)
@@ -33,11 +32,10 @@ static void attest_token_continue_write_state(struct rec *rec,
 	unsigned long realm_att_token_ipa = plane->regs[1];
 	unsigned long offset = plane->regs[2];
 	unsigned long size = plane->regs[3];
-	size_t attest_token_len, length;
 	struct rec_attest_data *attest_data = rec->aux_data.attest_data;
 	enum attest_token_err_t ret;
 	struct granule *llt = NULL;
-	struct attest_heap_shared *heap_shared;
+	bool bytes_remaining;
 
 	if (!realm_mem_lock_map(rec, realm_att_token_ipa, &realm_att_token, &llt, res)) {
 		/* In case of failure res is updated */
@@ -52,43 +50,18 @@ static void attest_token_continue_write_state(struct rec *rec,
 		goto out_unmap;
 	}
 
-	if (attest_data->rmm_cca_token_copied_len == 0UL) {
-		ret = attest_cca_token_create(
+	ret = attest_get_cca_token(
 				&rec->attest_app_data,
-				&attest_token_len);
+				realm_att_token + offset,
+				&size,
+				&bytes_remaining);
 
-		if (ret != ATTEST_TOKEN_ERR_SUCCESS) {
-			res->smc_res.x[0] = RSI_ERROR_INPUT;
-			goto out_unmap;
-		}
-
-		/* Validate the EL0 length before reading the app's token buffer. */
-		if (attest_token_len > ATTEST_TOKEN_BUF_SIZE) {
-			ERROR("CCA token length exceeds buffer capacity.\n");
-			res->smc_res.x[0] = RSI_ERROR_UNKNOWN;
-			goto out_unmap;
-		}
-
-		attest_data->rmm_cca_token_len = attest_token_len;
-	} else {
-		attest_token_len = attest_data->rmm_cca_token_len;
+	if (ret != ATTEST_TOKEN_ERR_SUCCESS) {
+		res->smc_res.x[0] = RSI_ERROR_UNKNOWN;
+		goto out_unmap;
 	}
 
-	length = (size < attest_token_len) ? size : attest_token_len;
-
-	/* Copy attestation token */
-	heap_shared = app_get_heap_ptr(&rec->attest_app_data);
-	(void)memcpy((void *)((uintptr_t)realm_att_token + offset),
-		     (void *)(&heap_shared->cca_attest_token_buf[
-				attest_data->rmm_cca_token_copied_len]),
-		     length);
-
-	attest_token_len -= length;
-
-	if (attest_token_len != 0UL) {
-		attest_data->rmm_cca_token_len = attest_token_len;
-		attest_data->rmm_cca_token_copied_len += length;
-
+	if (bytes_remaining) {
 		res->smc_res.x[0] = RSI_INCOMPLETE;
 	} else {
 		res->smc_res.x[0] = RSI_SUCCESS;
@@ -100,7 +73,7 @@ static void attest_token_continue_write_state(struct rec *rec,
 		attest_data->rmm_cca_token_challenge_set = false;
 	}
 
-	res->smc_res.x[1] = length;
+	res->smc_res.x[1] = size;
 
 out_unmap:
 	/* Unmap realm granule */
@@ -110,6 +83,12 @@ out_unmap:
 	granule_unlock(llt);
 }
 
+/*
+ * Start a token operation with the saved challenge, discarding prior progress.
+ * The caller owns the REC, maps its AUX pages, and supplies @token_buf_size.
+ * Return true after successful app initialization and measurement capture,
+ * or false on an app failure.
+ */
 static bool realm_attest_token_init(struct rec *rec,
 					unsigned long *token_buf_size)
 {
@@ -126,8 +105,6 @@ static bool realm_attest_token_init(struct rec *rec,
 
 	/* Initialize length fields in attestation data */
 	attest_data->rmm_realm_token_len = 0;
-	attest_data->rmm_cca_token_copied_len = 0;
-	attest_data->rmm_cca_token_len = 0;
 
 	/*
 	 * Calling RSI_ATTESTATION_TOKEN_INIT any time aborts any ongoing
@@ -163,9 +140,7 @@ static bool realm_attest_token_init(struct rec *rec,
 		return false;
 	}
 
-	if (token_buf_size != NULL) {
-		*token_buf_size = ATTEST_TOKEN_BUF_SIZE;
-	}
+	*token_buf_size = ATTEST_TOKEN_MAX_SIZE;
 
 	/* Record the firmware sequence only after successful initialization. */
 	attest_data->fw_img_sequence = glob_data_get_fw_img_sequence();
@@ -266,23 +241,11 @@ static __unused int write_response_to_rec(struct rec *curr_rec,
 	return ret;
 }
 
-static bool is_attest_token_re_init_needed(struct rec_attest_data *attest_data)
-{
-	/*
-	 * Use the attestation sequence stored in the REC's attest_data structure
-	 * to detect whether re-initialization is ineeded as the app might have
-	 * been re-initialized already by other RSI calls and therefore the
-	 * app_data->fw_img_sequence might no longer be useful.
-	 */
-	return (attest_data->rmm_cca_token_len == 0U) &&
-		(attest_data->fw_img_sequence != glob_data_get_fw_img_sequence());
-}
-
 /*
- * Continue token generation or copying, restarting the operation after LFA
- * when needed. The caller holds the REC execution reference and maps its AUX
- * pages. Report status through @res and IRQ exits through @rec_exit.
- * Unexpected initialization or signing failures return RSI_ERROR_UNKNOWN.
+ * Continue token generation or copying while the caller holds the REC
+ * execution reference and maps its AUX pages. Report status through @res and
+ * IRQ exits through @rec_exit. A firmware-generation mismatch requires a fresh
+ * INIT and returns RSI_ERROR_UNKNOWN, as do unexpected signing failures.
  */
 void handle_rsi_attest_token_continue(struct rec *rec,
 				      struct rmi_rec_exit *rec_exit,
@@ -328,18 +291,15 @@ void handle_rsi_attest_token_continue(struct rec *rec,
 		return;
 	}
 
-	if (is_attest_token_re_init_needed(attest_data)) {
+	if (attest_data->fw_img_sequence != glob_data_get_fw_img_sequence()) {
 		/*
-		 * RMM image has been updated and therefore the attestation app
-		 * might have been too. If the CCA token has not been created
-		 * in the EL2 heap yet, the in-progress app state must be
-		 * re-initialized before continuing.
+		 * A streamed token cannot resume after the app's LFA reset.
+		 * Require a fresh INIT regardless of progress. Leave the token
+		 * sequence stale so subsequent CONTINUE calls fail too, even if
+		 * another app call has refreshed the app-instance sequence.
 		 */
-		if (!realm_attest_token_init(rec, NULL)) {
-			ERROR("Failed to re-initialize attestation after LFA.\n");
-			res->smc_res.x[0] = RSI_ERROR_UNKNOWN;
-			return;
-		}
+		res->smc_res.x[0] = RSI_ERROR_UNKNOWN;
+		return;
 	}
 
 	/* Sign the token */
@@ -462,7 +422,8 @@ void handle_rsi_measurement_extend(struct rec *rec, struct rsi_result *res)
 	extend_measurement = &plane->regs[3];
 	current_measurement = rd->measurement[index];
 
-	measurement_extend(&rec->attest_app_data,
+	/* Keep the REC's yielded token stream and its shared page untouched. */
+	measurement_extend(NULL,
 			   rd->algorithm,
 			   current_measurement,
 			   extend_measurement,

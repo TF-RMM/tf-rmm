@@ -254,9 +254,8 @@ instances, including the backing-granule assignments and sizes of the
 register context, page table, shared page, stack and heap.
 
 For attestation, ``struct attest_heap_t`` and its embedded structures must
-retain the same member sizes, offsets and interpretation. This includes the
-``struct attest_heap_shared`` prefix at the start of the heap and, when
-``ATTEST_EL3_TOKEN_SIGN`` is enabled, ``struct t_cose_el3_token_sign_ctx``.
+retain the same member sizes, offsets and interpretation. This includes
+``struct t_cose_el3_token_sign_ctx`` when ``ATTEST_EL3_TOKEN_SIGN`` is enabled.
 The heap must also retain its EL0 virtual address, so stored pointers to
 heap objects continue to refer to the same objects. Preserving AUX backing
 alone does not guarantee this virtual-address compatibility.
@@ -345,64 +344,35 @@ Attestation operation state across LFA
 ======================================
 
 The app-instance sequence records framework initialization, including mapping
-and register-context preparation. The separate token sequence records
-initialization of the attestation operation. A measurement extension after LFA
-can refresh the REC's app instance and update ``app_fw_img_sequence`` without
-calling ``realm_attest_token_init()``. The token operation still belongs to
-the previous image.
-
-For example, consider an operation started in firmware generation 7:
-
-.. list-table:: Independent app and token generations
-   :header-rows: 1
-   :widths: 52 16 16 16
-
-   * - Event
-     - Current firmware
-     - App sequence
-     - Token sequence
-   * - Token initialization succeeds
-     - 7
-     - 7
-     - 7
-   * - LFA occurs before token copying starts
-     - 8
-     - 7
-     - 7
-   * - Measurement extension invokes the app
-     - 8
-     - 8
-     - 7
-   * - Token continuation arrives
-     - 8
-     - 8
-     - 7
-   * - Token reinitialization succeeds
-     - 8
-     - 8
-     - 8
-
-At continuation, the app sequence is current, but the token's private signing
-state may depend on globals or crypto contexts recreated during LFA. Checking
-only the app sequence would miss the need to restart generation. The separate
-``rec_attest_data::fw_img_sequence`` detects that the token operation has not
-yet been initialized for the current image.
+and register-context preparation. The separate
+``rec_attest_data::fw_img_sequence`` records successful initialization of the
+token operation. Refreshing an app's mappings does not establish that its
+private signing state is valid for the new image, so token recovery checks
+the operation's sequence independently.
 
 ``RSI_ATTESTATION_TOKEN_INIT`` saves the Realm's challenge in REC auxiliary
-data. If ``RSI_ATTESTATION_TOKEN_CONTINUE`` detects an older token generation
-and no token bytes have been returned, it calls
-``realm_attest_token_init()`` with that saved challenge before signing again.
-This also handles an interrupted signing operation or a zero-sized copy that
-completed signing without returning token bytes.
+data and records the firmware generation after successful initialization.
+If ``RSI_ATTESTATION_TOKEN_CONTINUE`` detects an older token generation, it
+returns ``RSI_ERROR_UNKNOWN`` without writing any token bytes. This applies
+regardless of progress, including before signing or after a zero-sized output
+request. The operation's sequence remains stale so repeated continuations
+fail until the Realm issues a fresh ``RSI_ATTESTATION_TOKEN_INIT``.
 
-Once copying starts, token generation is complete and a firmware-generation
-mismatch does not restart the operation. The complete serialized token remains in
-``attest_heap_shared::cca_attest_token_buf`` at the start of the app heap.
-An LFA-compatible replacement must preserve the heap's backing granules and
-the layout of this shared prefix. Register-context reinitialization preserves
-the heap contents, and measurement calls leave the token buffer unchanged.
-Subsequent fragments are copied directly from that buffer across LFA, until
-the copy finishes or the Realm starts a new token operation.
+The CCA token is streamed through the app's shared page. Between chunks the
+encoder is suspended inside a yielded app call, with its continuation in the
+saved registers and stack. LFA resets that execution context, so the stream
+cannot resume even though the signed Realm token remains in the heap.
+
+The Realm must discard any partial token before starting the new operation.
+Silently restarting would concatenate a previous token's prefix with a newly
+generated token. Using the same failure policy before delivery avoids tracking
+how many bytes have reached the Realm.
+
+Token initialization aborts a yielded app call before initializing the signing
+context. Measurement extension uses the per-CPU attestation instance, leaving
+the REC's stream and shared page untouched.
+Late EL3 signing responses are discarded while the target is streaming because
+its signing operation has already finished.
 
 When ``ATTEST_EL3_TOKEN_SIGN`` is enabled,
 ``glob_data::el3_token_sign_ticket`` provides a separate request counter. It
@@ -420,9 +390,9 @@ discarded in EL2 before entering the app.
 
 This boundary is an additional hardening measure. Under the compatibility
 contract, the retained lock and buffer pointers remain valid, but unfinished
-token operations restart after LFA. An old response delivered before that
-restart would only update state that is subsequently discarded. Rejecting
-it in EL2 avoids entering the app and accessing obsolete operation state,
+token operations require a fresh INIT after LFA. An old response delivered
+before that INIT would only update state that is subsequently discarded.
+Rejecting it in EL2 avoids entering the app and accessing obsolete operation state,
 including when another REC delivers the response. Responses for requests
 issued by the current image are still checked against the active request's
 ticket inside the app.

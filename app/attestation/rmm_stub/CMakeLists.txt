@@ -22,6 +22,7 @@ target_include_directories(rmm-app-attestation-stub
 
 target_compile_definitions(rmm-app-attestation-stub
     PUBLIC
+        "ATTEST_PLAT_TOKEN_SIZE=U(${ATTEST_PLAT_TOKEN_SIZE})"
         "ATTEST_EL3_TOKEN_SIGN=$<IF:$<BOOL:${ATTEST_EL3_TOKEN_SIGN}>,1,0>"
 )
 

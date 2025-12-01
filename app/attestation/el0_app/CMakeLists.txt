@@ -24,6 +24,7 @@ arm_config_option(
     DEFAULT 2
     ADVANCED)
 
+# TODO: can the default be reduced now?
 arm_config_option(
     NAME ATTESTATION_APP_HEAP_SIZE
     HELP "Number of pages to use for the Attestation app heap"
@@ -39,23 +40,11 @@ arm_config_option(
     ADVANCED)
 
 arm_config_option(
-    NAME ATTEST_PLAT_TOKEN_SIZE
-    HELP "Maximum size in bytes expected for the Attestation platform token"
-    TYPE STRING
-    DEFAULT 0x1000
-    ADVANCED)
-
-arm_config_option(
     NAME DOWNREV_CCA_TOKEN_TOP_FORMAT
     HELP "Enables support for the (deprecated) EAT Collection form of the CCA top level attestation token"
     TYPE BOOL
     DEFAULT FALSE
     ADVANCED)
-
-MATH(EXPR CCA_TOKEN_BUFFER_BYTES "${RMM_CCA_TOKEN_BUFFER} * 0x1000")
-if (${CCA_TOKEN_BUFFER_BYTES} LESS ${ATTEST_PLAT_TOKEN_SIZE})
-    message(FATAL_ERROR "RMM_CCA_TOKEN_BUFFER size is less than ATTEST_PLAT_TOKEN_SIZE")
-endif()
 
 add_el0_app(
     APP_NAME attestation

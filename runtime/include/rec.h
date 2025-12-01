@@ -61,8 +61,7 @@ COMPILER_ASSERT((sizeof(struct pmu_state) * MAX_TOTAL_PLANES) <= REC_PMU_SIZE);
 #define REC_NUM_PAGES		(REC_PMU_PAGES	  + \
 				 REC_SIMD_PAGES	  + \
 				 REC_ATTEST_PAGES + \
-				 REC_SYSREGS_PAGES + \
-				 RMM_CCA_TOKEN_BUFFER)
+				 REC_SYSREGS_PAGES)
 
 #else /* CBMC */
 /*
@@ -180,12 +179,6 @@ struct ns_state {
  */
 struct rec_attest_data {
 	size_t rmm_realm_token_len;
-
-	/* Number of CCA token bytes copied to the Realm */
-	size_t rmm_cca_token_copied_len;
-
-	/* Number of CCA token bytes left to copy to the Realm */
-	size_t rmm_cca_token_len;
 
 	/* Attestation challenge */
 	unsigned long rmm_cca_token_challenge[ATTEST_CHALLENGE_SIZE_UL];

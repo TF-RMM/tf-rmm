@@ -22,6 +22,13 @@ rmm_build_unittest(NAME app_instance_tests
                    SOURCES "tests/app_instance_tests.cpp"
                    ITERATIONS 1)
 
+rmm_build_unittest(NAME attest_stream_tests
+                   LIBRARIES rmm-platform
+                   TARGET rmm-runtime
+                   SOURCES "tests/attest_stream_tests.cpp"
+                   ITERATIONS 1)
+set_tests_properties(attest_stream_tests PROPERTIES TIMEOUT 120)
+
 rmm_build_unittest(NAME gpt_info_tests
                    LIBRARIES rmm-platform
                    TARGET rmm-runtime
