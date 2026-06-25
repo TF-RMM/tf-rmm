@@ -76,7 +76,8 @@ static void activate_smmu(unsigned int idx)
 	assert(psmmu_ptr != 0UL);
 
 	/* Reuse the shared NS page after activation consumes its parameters. */
-	(void)memset((void *)ns_buf, 0, GRANULE_SIZE);
+	res.x[0] = host_psmmu_prepare_params(psmmu_ptr, ns_buf);
+	assert(res.x[0] == RMI_SUCCESS);
 	host_rmi_psmmu_activate(psmmu_ptr, (void *)ns_buf,
 				&handle, &donate_req, &res);
 	assert(unpack_return_code(res.x[0]).status == RMI_INCOMPLETE);

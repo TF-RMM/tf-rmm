@@ -7,7 +7,15 @@
 #include <host_rmi_wrappers.h>
 #include <status.h>
 #include <stddef.h>
+#include <string.h>
 #include <xlat_defs.h>
+
+#define HOST_PSMMU_MSI_GERROR_ADDR	0x80000000UL
+#define HOST_PSMMU_MSI_EVENTQ_ADDR	0x80001000UL
+#define HOST_PSMMU_MSI_PRIQ_ADDR	0x80002000UL
+#define HOST_PSMMU_MSI_GERROR_DATA	0x10UL
+#define HOST_PSMMU_MSI_EVENTQ_DATA	0x11UL
+#define HOST_PSMMU_MSI_PRIQ_DATA	0x12UL
 
 /* Declaring SMC handler */
 void handle_ns_smc(unsigned int function_id,
@@ -672,6 +680,51 @@ void host_rmi_psmmu_deactivate(unsigned long psmmu_ptr, struct smc_result *res)
 	handle_ns_smc(SMC_RMI_PSMMU_DEACTIVATE,
 		      psmmu_ptr,
 		      0, 0, 0, 0, 0, 0, res);
+}
+
+void host_rmi_psmmu_info(unsigned long psmmu_ptr, void *info_ptr,
+			 struct smc_result *res)
+{
+	handle_ns_smc(SMC_RMI_PSMMU_INFO,
+		      psmmu_ptr,
+		      (uintptr_t)info_ptr,
+		      0, 0, 0, 0, 0,
+		      res);
+}
+
+/*
+ * Fill an aligned NS granule with activation parameters for the given PSMMU.
+ * Reuse the PSMMU_INFO output page after reading its interrupt configuration.
+ * Return the RMI_PSMMU_INFO status.
+ */
+unsigned long host_psmmu_prepare_params(unsigned long psmmu_ptr, uintptr_t page)
+{
+	const struct rmi_psmmu_info *info = (const struct rmi_psmmu_info *)page;
+	struct psmmu_params *params = (struct psmmu_params *)page;
+	struct smc_result result;
+	unsigned long flags, irq_cfg;
+
+	host_rmi_psmmu_info(psmmu_ptr, (void *)page, &result);
+	if (result.x[0] != RMI_SUCCESS) {
+		return result.x[0];
+	}
+
+	flags = info->flags;
+	irq_cfg = EXTRACT(RMI_PSMMU_INFO_FLAGS_IRQ_CFG, flags);
+	(void)memset(params, 0, GRANULE_SIZE);
+	params->flags = INPLACE(RMI_PSMMU_FLAGS_IRQ_CFG, irq_cfg);
+	if ((flags & RMI_PSMMU_INFO_FLAGS_CMDQ_SYNC_IRQ_WIRED_BIT) != 0UL) {
+		params->flags |= RMI_PSMMU_FLAGS_CMDQ_SYNC_IRQ_WIRED_BIT;
+	}
+	if (irq_cfg == RMI_IRQ_MSI) {
+		params->gerr_addr = HOST_PSMMU_MSI_GERROR_ADDR;
+		params->gerr_data = HOST_PSMMU_MSI_GERROR_DATA;
+		params->eventq_addr = HOST_PSMMU_MSI_EVENTQ_ADDR;
+		params->eventq_data = HOST_PSMMU_MSI_EVENTQ_DATA;
+		params->priq_addr = HOST_PSMMU_MSI_PRIQ_ADDR;
+		params->priq_data = HOST_PSMMU_MSI_PRIQ_DATA;
+	}
+	return RMI_SUCCESS;
 }
 
 void host_rmi_psmmu_st_l2_create(unsigned long psmmu_ptr, unsigned long sid,

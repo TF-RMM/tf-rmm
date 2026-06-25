@@ -11,6 +11,7 @@ extern "C" {
 #include <debug.h>
 #include <glob_data.h>
 #include <granule.h>
+#include <host_rmi_wrappers.h>
 #include <host_utils.h>
 #include <psmmu.h>
 #include <smc-handler.h>
@@ -164,7 +165,7 @@ static unsigned long drive_activate_donations(unsigned long psmmu_ptr,
 	struct smc_result res = {};
 	uintptr_t params_pa = test_helpers_allocate_granules(1U);
 
-	(void)memset((void *)params_pa, 0, GRANULE_SIZE);
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, params_pa));
 	smc_psmmu_activate(psmmu_ptr, params_pa, &res);
 	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE,
@@ -399,12 +400,9 @@ TEST(psmmu_sro_tests, activate_donation_failure_triggers_reclaim)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 	unsigned long *addr_list = (unsigned long *)ns_buf;
 	struct smc_result res = {};
-	struct psmmu_params params = {};
 
-	/* Write params into an NS granule */
 	uintptr_t params_pa = test_helpers_allocate_granules(1U);
-	(void)memset((void *)params_pa, 0, GRANULE_SIZE);
-	(void)memcpy((void *)params_pa, &params, sizeof(params));
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, params_pa));
 
 	smc_psmmu_activate(psmmu_ptr, params_pa, &res);
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -842,11 +840,9 @@ TEST(psmmu_sro_tests, activate_donate_invalid_handle)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 	unsigned long *addr_list = (unsigned long *)ns_buf;
 	struct smc_result res = {};
-	struct psmmu_params params = {};
 
 	uintptr_t params_pa = test_helpers_allocate_granules(1U);
-	(void)memset((void *)params_pa, 0, GRANULE_SIZE);
-	(void)memcpy((void *)params_pa, &params, sizeof(params));
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, params_pa));
 
 	smc_psmmu_activate(psmmu_ptr, params_pa, &res);
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -893,11 +889,9 @@ TEST(psmmu_sro_tests, activate_donate_empty_list)
 	unsigned long psmmu_ptr = get_psmmu_ptr();
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 	struct smc_result res = {};
-	struct psmmu_params params = {};
 
 	uintptr_t params_pa = test_helpers_allocate_granules(1U);
-	(void)memset((void *)params_pa, 0, GRANULE_SIZE);
-	(void)memcpy((void *)params_pa, &params, sizeof(params));
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, params_pa));
 
 	smc_psmmu_activate(psmmu_ptr, params_pa, &res);
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -1115,7 +1109,7 @@ TEST(psmmu_sro_tests, object_bound_psmmu_operations_with_full_global_pool)
 			0UL, false, false, SMC_RMI_OP_CONTINUE));
 		global_handles[i] = sro_ctx_seal();
 	}
-	(void)memset((void *)ns_buf, 0, GRANULE_SIZE);
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, ns_buf));
 	smc_psmmu_activate(psmmu_ptr, ns_buf, &res);
 	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
 	unsigned long handle = res.x[1];
@@ -1201,7 +1195,7 @@ TEST(psmmu_sro_tests, object_bound_count_survives_firmware_rebind_and_rollback)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 	struct smc_result res = {};
 
-	(void)memset((void *)ns_buf, 0, GRANULE_SIZE);
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, ns_buf));
 	smc_psmmu_activate(psmmu_ptr, ns_buf, &res);
 	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
 	unsigned long handle = res.x[1];
@@ -1529,7 +1523,7 @@ TEST(psmmu_sro_tests, cancel_activation_between_ranges_and_retry_reclaim)
 	uintptr_t params = test_helpers_allocate_granules(1U);
 	struct smc_result res = {};
 
-	(void)memset((void *)params, 0, GRANULE_SIZE);
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, params));
 	for (unsigned int ranges = 0U; ranges < SRO_SMMU_RANGES; ranges++) {
 		/* Cancellation is possible through the two L1 pages and one CMDQ page. */
 		uintptr_t pending[3];
@@ -1854,7 +1848,7 @@ TEST(psmmu_sro_tests, activate_rolls_back_partial_l1_range)
 	struct smc_result res = {};
 	unsigned long handle;
 
-	(void)memset((void *)list_pa, 0, GRANULE_SIZE);
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, list_pa));
 	smc_psmmu_activate(psmmu_ptr, list_pa, &res);
 	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
@@ -1907,7 +1901,7 @@ TEST(psmmu_sro_tests, activate_retries_rejected_l1_donation)
 	struct smc_result res = {};
 	unsigned long handle;
 
-	(void)memset(list, 0, GRANULE_SIZE);
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, list_pa));
 	smc_psmmu_activate(psmmu_ptr, list_pa, &res);
 	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
@@ -1975,7 +1969,7 @@ TEST(psmmu_sro_tests, cancel_activation_after_rejected_cmdq_donation)
 	unsigned long handle;
 	struct smc_result res = {};
 
-	(void)memset(list, 0, GRANULE_SIZE);
+	CHECK_EQUAL(RMI_SUCCESS, host_psmmu_prepare_params(psmmu_ptr, list_pa));
 	smc_psmmu_activate(psmmu_ptr, list_pa, &res);
 	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
