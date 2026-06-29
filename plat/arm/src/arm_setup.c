@@ -6,6 +6,8 @@
 #include <arch_features.h>
 #include <arm_memory.h>
 #include <debug.h>
+#include <glob_data.h>
+#include <pcpu_data.h>
 #include <pl011.h>
 #include <plat_common.h>
 #include <plat_compat_mem.h>
@@ -71,10 +73,12 @@ void plat_warmboot_setup(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3)
 /*
  * Global platform setup for RMM.
  *
- * This function will only be invoked once during cold boot
- * and is expected to setup architecture and platform components
- * common for all PEs executing RMM. The translation tables should
- * be initialized by this function.
+ * Called once per image with the MMU disabled and the EL3 cold-boot arguments
+ * in x0-x4. x4 is zero on initial boot or the retained activation token on LFA.
+ * Initialize the console before checking retained global data, and reject an
+ * incompatible version before rebuilding shared translation tables. Report
+ * failure to EL3 without returning, or return after setting up the shared
+ * platform state and the boot CPU's mappings on success.
  */
 /* coverity[misra_c_2012_rule_8_7_violation:SUPPRESS] */
 void plat_setup(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
@@ -131,6 +135,12 @@ void plat_setup(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
 
 		plat_regions[0].base_pa = uart_base;
 		plat_regions[0].base_va = uart_base;
+	}
+
+	/* Keep the previous image's shared tables intact until compatibility is known. */
+	if (!glob_data_check_version((struct glob_data *)pcpu_get_glob_data_pa())) {
+		ERROR("Incompatible global data version\n");
+		rmm_el3_ifc_report_fail_to_el3(E_RMM_BOOT_INCOMPATIBLE_GLOB_DATA_VERSION);
 	}
 
 #ifdef RMM_EL3_COMPAT_RESERVE_MEM
