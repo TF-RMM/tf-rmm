@@ -26,6 +26,12 @@ typedef __uint128_t	uint128_t;
 #define FAILED_MAP	"Failed to map %s"
 #define FAILED_RESERVE	"Failed to reserve memory for %s"
 
+/* Valid PSMMU activation parameter flags. */
+#define PSMMU_VALID_FLAGS_MASK	(MASK(RMI_PSMMU_FLAGS_IRQ_CFG) | \
+				 RMI_PSMMU_FLAGS_CMDQ_SYNC_IRQ_WIRED_BIT | \
+				 RMI_PSMMU_FLAGS_ATS_BIT | \
+				 RMI_PSMMU_FLAGS_PRI_BIT)
+
 /*
  * Bit 0 tag for VA fields in smmuv3_dev.
  *
@@ -179,6 +185,18 @@ typedef __uint128_t	uint128_t;
 #define R_IDR0_ATS_BIT		BIT32(10)
 #define R_IDR0_MSI_BIT		BIT32(13)
 #define R_IDR0_PRI_BIT		BIT32(16)
+
+/* SMMU_R_IRQ_CTRL register fields */
+#define R_IRQ_CTRL_GERROR_IRQEN_BIT	BIT32(0)
+#define R_IRQ_CTRL_PRIQ_IRQEN_BIT	BIT32(1)
+#define R_IRQ_CTRL_EVTQ_IRQEN_BIT	BIT32(2)
+#define R_IRQ_CTRL_IRQEN_MASK		(R_IRQ_CTRL_GERROR_IRQEN_BIT | \
+					 R_IRQ_CTRL_PRIQ_IRQEN_BIT | \
+					 R_IRQ_CTRL_EVTQ_IRQEN_BIT)
+
+/* SMMU_R_*_IRQ_CFG register fields */
+#define R_IRQ_CFG0_NS_BIT		BIT(63)
+#define R_IRQ_CFG2_MEMATTR_DEVICE_NGNRE	U(1)
 
 /* SMMU_R_IDR3 features */
 #define R_IDR3_DPT_BIT		BIT32(15)
@@ -531,6 +549,12 @@ struct smmuv3_dev {
 	uintptr_t ns_base_pa;
 	uintptr_t r_base;
 	uintptr_t r_base_pa;
+	uint16_t irq_cfg;
+	uint16_t cmdq_sync_irq_wired;
+	uint32_t gerror_intr_num;
+	uint32_t eventq_intr_num;
+	uint32_t priq_intr_num;
+	uint32_t cmdq_sync_intr_num;
 
 	struct smmu_config config;
 	struct smmu_queue cmdq;

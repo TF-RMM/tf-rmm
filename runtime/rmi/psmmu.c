@@ -30,10 +30,7 @@
 void smc_psmmu_info(unsigned long psmmu_ptr, unsigned long info_ptr,
 		    struct smc_result *res)
 {
-	/* TODO: derive these from Boot Manifest */
-	struct rmi_psmmu_info info = {
-		.flags = INPLACE(RMI_PSMMU_INFO_FLAGS_IRQ_CFG, RMI_IRQ_MSI)
-	};
+	struct rmi_psmmu_info info = { 0 };
 	struct smmuv3_dev *smmu;
 
 	if (!is_rmi_feat_da_enabled()) {
@@ -51,6 +48,8 @@ void smc_psmmu_info(unsigned long psmmu_ptr, unsigned long info_ptr,
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
+
+	smmuv3_psmmu_get_info(smmu, &info);
 
 	if (!ns_buffer_write_addr(SLOT_NS, info_ptr, 0U,
 				  sizeof(info), &info)) {

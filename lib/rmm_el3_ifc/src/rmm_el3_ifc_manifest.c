@@ -299,10 +299,14 @@ void rmm_el3_ifc_process_boot_manifest(void)
 	}
 
 	if (local_core_manifest->version >=
-		RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(5))) {
+		RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(6))) {
 
 		/* Copy the SMMU list data into the cached manifest buffer */
 		offset = copy_smmu_data(offset);
+	}
+
+	if (local_core_manifest->version >=
+		RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(5))) {
 
 		/* Copy the PCIe Root Complex data into the cached manifest buffer */
 		(void)copy_root_complex_data(offset);
@@ -589,7 +593,7 @@ int rmm_el3_ifc_get_cached_smmu_list_pa(struct smmu_list **plat_smmu_list)
 	 * Validate the Boot Manifest Version
 	 */
 	if (local_core_manifest->version <
-			RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(5))) {
+			RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(6))) {
 		return E_RMM_BOOT_MANIFEST_VERSION_NOT_SUPPORTED;
 	}
 

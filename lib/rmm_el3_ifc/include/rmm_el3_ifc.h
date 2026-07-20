@@ -395,7 +395,7 @@ uintptr_t rmm_el3_ifc_get_shared_buf_locked(void);
 void rmm_el3_ifc_release_shared_buf(void);
 
 /*****************************************************************************
- * Boot Manifest definitions, functions and structures (v0.5)
+ * Boot Manifest definitions, functions and structures (v0.6)
  ****************************************************************************/
 
 /* Console info structure */
@@ -428,9 +428,22 @@ struct memory_info {
 };
 
 /* SMMUv3 Info structure */
+/* irq_flags[1:0]: 0 = disabled, 1 = wired, 2 = MSI. */
+#define RMM_SMMU_IRQ_MODE_SHIFT		U(0)
+#define RMM_SMMU_IRQ_MODE_MASK		U(0x3)
+
+/* irq_flags[2]: 1 = CMDQ-sync interrupt is wired. */
+#define RMM_SMMU_CMDQ_SYNC_WIRED_BIT	(U(1) << 2)
+
 struct smmu_info {
 	uint64_t smmu_base;		/* SMMUv3 base address */
 	uint64_t smmu_r_base;		/* SMMUv3 Realm Pages base address */
+	uint32_t irq_flags;		/* Interrupt configuration */
+	uint32_t gerror_intr_num;	/* Gerror wired interrupt number */
+	uint32_t eventq_intr_num;	/* EventQ wired interrupt number */
+	uint32_t priq_intr_num;		/* PRIQ wired interrupt number */
+	uint32_t cmdq_sync_intr_num;	/* CMDQ-sync wired interrupt number */
+	uint8_t padding[28];		/* Reserved */
 };
 
 /* SMMUv3 Info List structure */
@@ -484,7 +497,7 @@ struct root_complex_list {
 	uint64_t checksum;
 };
 
-/* Boot Manifest core structure as per v0.5 */
+/* Boot Manifest core structure as per v0.6 */
 struct rmm_core_manifest {
 	uint32_t version;		/* Manifest version */
 	uint32_t padding;		/* RES0 */
@@ -496,7 +509,7 @@ struct rmm_core_manifest {
 	/* Platform device address ranges (v0.4) */
 	struct memory_info plat_ncoh_region;
 	struct memory_info plat_coh_region;
-	/* Platform SMMUv3 list (v0.5) */
+	/* Platform SMMUv3 list (v0.6) */
 	struct smmu_list plat_smmu;
 	/* Platform PCIe Root Complex list (v0.5) */
 	struct root_complex_list plat_root_complex;
@@ -510,6 +523,16 @@ COMPILER_ASSERT_NO_CBMC(U(offsetof(struct rmm_core_manifest, plat_ncoh_region)) 
 COMPILER_ASSERT_NO_CBMC(U(offsetof(struct rmm_core_manifest, plat_coh_region)) == 88U);
 COMPILER_ASSERT_NO_CBMC(U(offsetof(struct rmm_core_manifest, plat_smmu)) == 112U);
 COMPILER_ASSERT_NO_CBMC(U(offsetof(struct rmm_core_manifest, plat_root_complex)) == 136U);
+
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, smmu_base)) == 0U);
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, smmu_r_base)) == 8U);
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, irq_flags)) == 16U);
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, gerror_intr_num)) == 20U);
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, eventq_intr_num)) == 24U);
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, priq_intr_num)) == 28U);
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, cmdq_sync_intr_num)) == 32U);
+COMPILER_ASSERT_NO_CBMC(U(offsetof(struct smmu_info, padding)) == 36U);
+COMPILER_ASSERT_NO_CBMC(sizeof(struct smmu_info) == 64UL);
 
 /*
  * Accessors to the Boot Manifest data
