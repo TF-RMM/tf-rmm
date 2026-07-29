@@ -15,97 +15,6 @@
 
 #define IS_RMI_RESULT_SUCCESS(_r)	((_r).x[0] == RMI_SUCCESS)
 
-/*
- * Iteratively delegate a range of granules.
- * Returns 0 on success, -1 on failure.
- */
-static int delegate_range(uintptr_t base, uintptr_t end)
-{
-	struct smc_result result;
-	uintptr_t cur = base;
-
-	while (cur < end) {
-		host_rmi_granule_range_delegate((void *)cur, (void *)end,
-						&result);
-		if (!IS_RMI_RESULT_SUCCESS(result)) {
-			return -1;
-		}
-		cur = (uintptr_t)result.x[1];
-	}
-
-	return 0;
-}
-
-/*
- * Iteratively undelegate [@base, @end) after an SRO returns delegated memory.
- * Return zero when the whole range is NS, or -1 if an RMI call fails.
- */
-static int undelegate_range(uintptr_t base, uintptr_t end)
-{
-	struct smc_result result;
-	uintptr_t cur = base;
-
-	while (cur < end) {
-		unsigned long handle;
-		unsigned long status;
-
-		host_rmi_granule_range_undelegate((void *)cur, (void *)end,
-						  &result);
-		status = unpack_return_code(result.x[0]).status;
-		handle = result.x[1];
-		while (status == RMI_INCOMPLETE) {
-			unsigned long donate_req = 0UL;
-			unsigned long wrapper_handle = handle;
-
-			if (EXTRACT(RMI_OP_MEM_REQ, result.x[0]) !=
-			    RMI_OP_MEM_REQ_NONE) {
-				return -1;
-			}
-			host_rmi_op_continue(&wrapper_handle, 0UL, &donate_req,
-					     &result);
-			status = unpack_return_code(result.x[0]).status;
-		}
-		if (!IS_RMI_RESULT_SUCCESS(result)) {
-			return -1;
-		}
-		cur = (uintptr_t)result.x[1];
-	}
-
-	return 0;
-}
-
-/*
- * Convert each delegated range in the reclaimed descriptor list back to NS
- * memory. Undelegated entries need no transition. Return zero on success or
- * -1 for an invalid donor state or a failed undelegation.
- */
-static int host_sro_release_reclaimed(const uintptr_t *addr_list,
-				      unsigned long list_count)
-{
-	assert(addr_list != NULL);
-	for (unsigned long i = 0UL; i < list_count; i++) {
-		unsigned long desc = addr_list[i];
-		unsigned long state = EXTRACT(RMI_ADDR_RDESC_4K_ST, desc);
-
-		if (state == RMI_OP_MEM_DELEGATED) {
-			unsigned long level = XLAT_TABLE_LEVEL_MAX -
-				EXTRACT(RMI_ADDR_RDESC_4K_SZ, desc);
-			unsigned long size = XLAT_BLOCK_SIZE(level) *
-				EXTRACT(RMI_ADDR_RDESC_4K_CNT, desc);
-			uintptr_t base = EXTRACT(RMI_ADDR_RDESC_4K_ADDR, desc) <<
-					 GRANULE_SHIFT;
-
-			if (undelegate_range(base, base + size) != 0) {
-				return -1;
-			}
-		} else if (state != RMI_OP_MEM_UNDELEGATED) {
-			return -1;
-		}
-	}
-
-	return 0;
-}
-
 /* Return whether TRACKING_GET reports all of [@base, @end) as fine tracked. */
 static bool host_sro_range_is_fine(uintptr_t base, uintptr_t end)
 {
@@ -149,8 +58,15 @@ static int host_sro_prepare_donation(uintptr_t base, uintptr_t end,
 		return -1;
 	}
 
-	if (delegate && (delegate_range(base, end) != 0)) {
-		return -1;
+	if (delegate) {
+		uintptr_t delegated_end = host_granule_range_transition(base, end, true);
+
+		if (delegated_end != end) {
+			if (host_granule_range_transition(base, delegated_end, false) != delegated_end) {
+				ERROR("SRO: failed to undelegate prepared prefix\n");
+			}
+			return -1;
+		}
 	}
 
 	return 0;
@@ -179,6 +95,7 @@ int host_sro_drive(unsigned long handle, unsigned long ret_status,
 	unsigned long mem_req;
 	unsigned long consumed_entries;
 	uintptr_t *addr_list;
+	bool cancelled = false;
 
 	addr_list = (uintptr_t *)allocate_granule(1U);
 
@@ -188,7 +105,9 @@ int host_sro_drive(unsigned long handle, unsigned long ret_status,
 		mem_req = return_code.data.incomplete.mem;
 
 		if (mem_req == RMI_OP_MEM_REQ_NONE) {
-			host_rmi_op_continue(&handle, 0UL, &donate_req,
+			unsigned long wrapper_handle = handle;
+
+			host_rmi_op_continue(&wrapper_handle, 0UL, &donate_req,
 					     &result);
 			ret_status = result.x[0];
 			continue;
@@ -234,7 +153,7 @@ int host_sro_drive(unsigned long handle, unsigned long ret_status,
 			unsigned long num_granules =
 				(blk_count * blk_size_bytes) / GRANULE_SIZE;
 			unsigned long list_count;
-			uintptr_t base;
+			uintptr_t base, end;
 
 			if (contig == RMI_OP_MEM_CONTIG) {
 				base = (uintptr_t)allocate_granule_aligned(
@@ -244,11 +163,11 @@ int host_sro_drive(unsigned long handle, unsigned long ret_status,
 						(unsigned int)num_granules);
 			}
 
-			if (host_sro_prepare_donation(base,
-					base + num_granules * GRANULE_SIZE,
+			end = base + num_granules * GRANULE_SIZE;
+			if (host_sro_prepare_donation(base, end,
 					requested_state, &donor_state) != 0) {
 				ERROR("SRO: failed to prepare donated memory\n");
-				return -1;
+				goto cancel_donation;
 			}
 
 			if (contig == RMI_OP_MEM_CONTIG) {
@@ -284,6 +203,14 @@ int host_sro_drive(unsigned long handle, unsigned long ret_status,
 					       &result);
 
 			ret_status = result.x[0];
+			if ((ret_status == RMI_ERROR_INPUT) && (consumed_entries == 0UL)) {
+				/* This batch is still host-owned, even after delegation. */
+				if ((donor_state == RMI_OP_MEM_DELEGATED) &&
+				    (host_granule_range_transition(base, end, false) != end)) {
+					ERROR("SRO: failed to undelegate rejected donation\n");
+				}
+				goto cancel_donation;
+			}
 			if (unpack_return_code(ret_status).status !=
 							RMI_INCOMPLETE) {
 				ERROR("SRO: donate returned 0x%lx\n",
@@ -291,6 +218,16 @@ int host_sro_drive(unsigned long handle, unsigned long ret_status,
 				return -1;
 			}
 		}
+		continue;
+
+cancel_donation:
+		if (return_code.data.incomplete.cancel != RMI_OP_CAN_CANCEL) {
+			return -1;
+		}
+		/* Drain earlier donations on the original handle before returning failure. */
+		host_rmi_op_cancel(handle, &result);
+		cancelled = true;
+		ret_status = result.x[0];
 	}
 
 	if (ret_status != RMI_SUCCESS) {
@@ -298,5 +235,5 @@ int host_sro_drive(unsigned long handle, unsigned long ret_status,
 		return -1;
 	}
 
-	return 0;
+	return cancelled ? -1 : 0;
 }

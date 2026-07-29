@@ -21,7 +21,6 @@ extern "C" {
 #include <status.h>
 #include <string.h>
 #include <test_helpers.h>
-#include <tracking_region.h>
 #include <vdev_test.h>
 }
 
@@ -168,30 +167,28 @@ static unsigned long start_pdev(uintptr_t pd_pa, uintptr_t params_pa,
 }
 
 /*
- * TC1: Preserve PDEV parameters and reclaim donations after a tracking error.
+ * TC1: Preserve PDEV parameters and cancel after an invalid donation.
  *
  * Public APIs tested:
- *   smc_pdev_create(), smc_op_mem_donate(), smc_op_mem_reclaim(),
- *   smc_op_continue().
+ *   smc_pdev_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
  *
  * Aim:
- *   Verify that PDEV creation retains its validated parameter snapshot and
- *   accepted AUX pages across CPU changes and donation errors.
+ *   Verify that PDEV creation keeps its validated parameter snapshot and
+ *   accepted AUX pages across CPU changes and a donation error.
  *
  * Method:
- *   Start PDEV creation, overwrite the host parameters and donate two AUX
- *   pages from alternating CPUs. Inspect the saved PDEV, reject a duplicate
- *   donor and then donate an untracked page to trigger rollback. Reclaim the
- *   accepted pages and continue.
+ *   Start PDEV creation, overwrite the host parameter page and donate two AUX
+ *   pages from alternating CPUs. Inspect the pending PDEV, attempt to donate
+ *   an already accepted page, then cancel, reclaim both pages and continue.
  *
  * Expected results:
- *   The pending PDEV retains BDF 1, SHA-256 and its binding. Duplicate
- *   donation returns RMI_ERROR_INPUT with zero entries consumed. The tracking
- *   error requests RECLAIM, every accepted page is returned exactly once and
- *   terminal continuation reports the tracking error, leaving the owner
- *   DELEGATED.
+ *   The pending PDEV retains BDF 1, SHA-256 and its original binding.
+ *   Duplicate donation returns RMI_ERROR_INPUT with zero entries consumed.
+ *   Cancellation requests RECLAIM; both accepted pages are returned exactly
+ *   once and terminal continuation succeeds, leaving the owner DELEGATED.
  */
-TEST(device_sro_tests, pdev_create_snapshot_and_donation_error_reclaim)
+TEST(device_sro_tests, pdev_create_snapshot_and_invalid_donation_cancel)
 {
 	uintptr_t pd_pa = alloc_page(GRANULE_STATE_DELEGATED);
 	uintptr_t params_pa = alloc_page();
@@ -225,24 +222,52 @@ TEST(device_sro_tests, pdev_create_snapshot_and_donation_error_reclaim)
 	smc_op_mem_donate(handle, list_pa, 1UL, &res);
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	CHECK_EQUAL(0UL, res.x[1]);
-	expect_aux_context(handle, pd_pa);
-
-	/* A subsequent tracking error aborts and returns the accepted prefix. */
-	unsigned int region_pages = (unsigned int)(tracking_region_get_size() / GRANULE_SIZE);
-	uintptr_t untracked = test_helpers_allocate_granules_aligned(region_pages);
-	unsigned long error = pack_return_code_level_addr(RMI_ERROR_TRACKING, 0U, untracked);
-
-	CHECK_EQUAL(RMI_SUCCESS, tracking_region_set_tracking(untracked,
-			RMI_MEM_CATEGORY_CONVENTIONAL, RMI_TRACKING_NONE));
-	*(unsigned long *)list_pa = desc(untracked);
-	smc_op_mem_donate(handle, list_pa, 1UL, &res);
-	CHECK_EQUAL(RMI_SUCCESS, tracking_region_set_tracking(untracked,
-			RMI_MEM_CATEGORY_CONVENTIONAL, RMI_TRACKING_FINE));
+	smc_op_cancel(handle, &res);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
-	drain_device(handle, list_pa, pages, ARRAY_SIZE(pages), error);
+	drain_device(handle, list_pa, pages, ARRAY_SIZE(pages), RMI_SUCCESS);
 	CHECK_EQUAL(GRANULE_STATE_DELEGATED, granule_unlocked_state(tr_find_fine_granule(pd_pa)));
 }
 
+/*
+ * TC2: Reject donating the PDEV that owns the pending operation.
+ *
+ * Public APIs tested:
+ *   smc_pdev_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_continue().
+ *
+ * Aim:
+ *   Verify that a pending PDEV cannot be accepted as its own AUX donor and
+ *   remains cancellable.
+ *
+ * Method:
+ *   Start PDEV creation and submit its PARTIAL_SRO owner granule as a
+ *   delegated donor. Check that its context remains accessible, cancel
+ *   without donating any AUX pages and continue.
+ *
+ * Expected results:
+ *   Donation returns RMI_ERROR_INPUT with zero entries consumed. Cancellation
+ *   requests NONE and terminal continuation returns RMI_SUCCESS, leaving the
+ *   owner DELEGATED.
+ */
+TEST(device_sro_tests, pdev_donation_rejects_own_object_and_allows_cancel)
+{
+	uintptr_t pd_pa = alloc_page(GRANULE_STATE_DELEGATED);
+	uintptr_t params_pa = alloc_page();
+	uintptr_t list_pa = alloc_page();
+	unsigned long handle = start_pdev(pd_pa, params_pa);
+	struct smc_result res = {};
+
+	*(unsigned long *)list_pa = desc(pd_pa);
+	smc_op_mem_donate(handle, list_pa, 1UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	expect_aux_context(handle, pd_pa);
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED, granule_unlocked_state(tr_find_fine_granule(pd_pa)));
+}
 
 
 /* Create a PDEV through RMI with separated AUX pages and a live device app. */
@@ -303,7 +328,7 @@ static uintptr_t create_pdev_for_destroy(unsigned int max_vdevs,
 }
 
 /*
- * TC2: Destroy a PDEV with the maximum supported AUX backing.
+ * TC3: Destroy a PDEV with the maximum supported AUX backing.
  *
  * Public APIs tested:
  *   smc_pdev_destroy(), smc_op_mem_reclaim(), smc_op_continue().
@@ -344,7 +369,7 @@ TEST(device_sro_tests, pdev_destroy_maximum_aux_capacity)
 }
 
 /*
- * TC3: Retry PDEV reclaim output after AUX pages are reused.
+ * TC4: Retry PDEV reclaim output after AUX pages are reused.
  *
  * Public APIs tested:
  *   smc_pdev_destroy(), smc_op_mem_reclaim(), smc_op_continue().
@@ -391,7 +416,7 @@ TEST(device_sro_tests, pdev_destroy_final_page_copy_retry)
 }
 
 /*
- * TC4: Publish the PDEV with its expected ordinary AUX layout.
+ * TC5: Publish the PDEV with its expected ordinary AUX layout.
  *
  * Public APIs tested:
  *   smc_pdev_create(), smc_op_mem_donate(), smc_op_continue(),
@@ -460,7 +485,7 @@ TEST(device_sro_tests, pdev_create_preserves_payload_and_aux_layout)
 }
 
 /*
- * TC5: Create and destroy a root-port PDEV synchronously.
+ * TC6: Create and destroy a root-port PDEV synchronously.
  *
  * Public APIs tested:
  *   smc_pdev_create(), smc_pdev_destroy().
@@ -503,4 +528,59 @@ TEST(device_sro_tests, rootport_needs_no_aux_donation)
 	smc_pdev_destroy(pd_pa, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 	CHECK_EQUAL(GRANULE_STATE_DELEGATED, granule_unlocked_state(tr_find_fine_granule(pd_pa)));
+}
+
+/*
+ * TC7: Cancel PDEV creation before and during AUX donation.
+ *
+ * Public APIs tested:
+ *   smc_pdev_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue(), sro_aux_resume().
+ *
+ * Aim:
+ *   Verify cancellation cleanup with zero, one and two accepted PDEV AUX
+ *   pages.
+ *
+ * Method:
+ *   For each donation count from zero to two, start PDEV creation, donate
+ *   that many pages and cancel. Reclaim accepted pages when present, then
+ *   continue and try to resume the old handle.
+ *
+ * Expected results:
+ *   Donation keeps cancellation available. Cancellation returns
+ *   RMI_INCOMPLETE and requests RECLAIM only when pages were accepted.
+ *   Reclamation returns every accepted page exactly once, terminal
+ *   continuation succeeds, the owner is DELEGATED and the old handle is
+ *   rejected.
+ */
+TEST(device_sro_tests, cancelled_pdev_creation_returns_the_owner_and_all_donations)
+{
+	for (unsigned int count = 0U; count < 3U; count++) {
+		uintptr_t pd_pa = alloc_page(GRANULE_STATE_DELEGATED);
+		uintptr_t params_pa = alloc_page();
+		uintptr_t list_pa = alloc_page();
+		unsigned long handle = start_pdev(pd_pa, params_pa);
+		uintptr_t pages[3];
+		struct smc_result res = {};
+
+		for (unsigned int i = 0U; i < count; i++) {
+			pages[i] = alloc_page(GRANULE_STATE_DELEGATED);
+			*(unsigned long *)list_pa = desc(pages[i]);
+			smc_op_mem_donate(handle, list_pa, 1UL, &res);
+			CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		}
+		smc_op_cancel(handle, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(count == 0U ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_RECLAIM,
+			    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		if (count != 0U) {
+			drain_device(handle, list_pa, pages, count, RMI_SUCCESS);
+		} else {
+			smc_op_continue(handle, 0UL, &res);
+			CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+		}
+		CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+			    granule_unlocked_state(tr_find_fine_granule(pd_pa)));
+		CHECK_FALSE(sro_aux_resume(handle));
+	}
 }

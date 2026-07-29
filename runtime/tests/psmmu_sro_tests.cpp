@@ -314,19 +314,21 @@ TEST(psmmu_sro_tests, activate_happy_path)
  * TC3: Deactivate a PSMMU and reclaim its activation memory.
  *
  * Public APIs tested:
- *   smc_psmmu_deactivate(), smc_op_mem_reclaim(), smc_op_continue().
+ *   smc_psmmu_deactivate(), smc_op_cancel(), smc_op_mem_reclaim(),
+ *   smc_op_continue().
  *
  * Aim:
  *   Verify successful deactivation after activation has completed.
  *
  * Method:
  *   Activate the PSMMU through donation and continuation, then start
- *   deactivation. Reclaim with capacity four and issue terminal continuation.
+ *   deactivation. Attempt cancellation before and after reclaim, then
+ *   continue on the original handle.
  *
  * Expected results:
  *   Deactivation returns RMI_INCOMPLETE with a RECLAIM request. Reclamation
  *   returns RMI_INCOMPLETE with memory request NONE, and terminal
- *   continuation returns RMI_SUCCESS.
+ *   continuation returns RMI_SUCCESS. Both cancellations return RMI_ERROR_INPUT.
  */
 TEST(psmmu_sro_tests, deactivate_happy_path)
 {
@@ -349,6 +351,9 @@ TEST(psmmu_sro_tests, deactivate_happy_path)
 	handle = res.x[1];
 
 	/* Reclaim all donated memory */
+	CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, rc.data.incomplete.cancel);
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	smc_op_mem_reclaim(handle, ns_buf, 4UL, &res);
 	rc = unpack_return_code(res.x[0]);
 	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
@@ -356,8 +361,12 @@ TEST(psmmu_sro_tests, deactivate_happy_path)
 		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 
 	/* Finish deactivation */
+	CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, rc.data.incomplete.cancel);
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_idle(psmmu_ptr, PSMMU_INACTIVE);
 }
 
 /*
@@ -507,21 +516,25 @@ TEST(psmmu_sro_tests, activate_donation_failure_triggers_reclaim)
 }
 
 /*
- * TC5: Create an L2 stream table after donating its requested page.
+ * TC5: Create an L2 stream table and close its cancellation window.
  *
  * Public APIs tested:
- *   smc_psmmu_st_l2_create(), smc_op_mem_donate(), smc_op_continue().
+ *   smc_psmmu_st_l2_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_continue().
  *
  * Aim:
- *   Verify L2 stream-table creation after the PSMMU is active.
+ *   Verify L2 table creation and rejection of cancellation after the
+ *   requested page has been donated.
  *
  * Method:
  *   Activate the PSMMU, request an L2 table for SID 0 and donate its single
- *   delegated granule. Inspect the final memory request and continue.
+ *   delegated granule. Inspect the final memory request and cancellation
+ *   flag, attempt cancellation and continue.
  *
  * Expected results:
  *   Creation requests one page with RMI_INCOMPLETE. Final donation requests
- *   NONE and terminal continuation returns RMI_SUCCESS.
+ *   NONE and advertises CANNOT_CANCEL. Cancellation returns RMI_ERROR_INPUT,
+ *   and continuation returns RMI_SUCCESS.
  */
 TEST(psmmu_sro_tests, st_l2_create_happy_path)
 {
@@ -560,6 +573,9 @@ TEST(psmmu_sro_tests, st_l2_create_happy_path)
 		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 
 	/* OP_CONTINUE to finalize L2 creation */
+	CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
@@ -568,7 +584,8 @@ TEST(psmmu_sro_tests, st_l2_create_happy_path)
  * TC6: Destroy an L2 stream table and reclaim its original page.
  *
  * Public APIs tested:
- *   smc_psmmu_st_l2_destroy(), smc_op_mem_reclaim(), smc_op_continue().
+ *   smc_psmmu_st_l2_destroy(), smc_op_cancel(), smc_op_mem_reclaim(),
+ *   smc_op_continue().
  *
  * Aim:
  *   Verify that L2 destruction returns the table backing page before terminal
@@ -576,13 +593,13 @@ TEST(psmmu_sro_tests, st_l2_create_happy_path)
  *
  * Method:
  *   Activate the PSMMU and create an L2 table for SID 0. Start L2
- *   destruction, reclaim with capacity one, decode the returned address and
- *   continue.
+ *   destruction and attempt cancellation before and after reclaiming the
+ *   table page. Continue on the original handle.
  *
  * Expected results:
  *   Destruction returns RMI_INCOMPLETE with a RECLAIM request. Reclamation
  *   requests NONE and returns the original L2 page address. Terminal
- *   continuation returns RMI_SUCCESS.
+ *   continuation returns RMI_SUCCESS. Both cancellations return RMI_ERROR_INPUT.
  */
 TEST(psmmu_sro_tests, st_l2_destroy_happy_path)
 {
@@ -622,6 +639,9 @@ TEST(psmmu_sro_tests, st_l2_destroy_happy_path)
 	handle = res.x[1];
 
 	/* Reclaim the L2 granule */
+	CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, rc.data.incomplete.cancel);
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	smc_op_mem_reclaim(handle, ns_buf, 1UL, &res);
 	rc = unpack_return_code(res.x[0]);
 	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
@@ -634,8 +654,12 @@ TEST(psmmu_sro_tests, st_l2_destroy_happy_path)
 	CHECK_EQUAL(l2_pa, reclaimed_addr);
 
 	/* Finish */
+	CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, rc.data.incomplete.cancel);
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
 }
 
 /*
@@ -1474,7 +1498,165 @@ TEST(psmmu_sro_tests, terminal_state_is_published_with_binding_release)
 }
 
 /*
- * TC20: Reject L2 operations on an inactive PSMMU without binding it.
+ * TC20: Cancel incomplete activation and retry its reclaim output.
+ *
+ * Public APIs tested:
+ *   smc_psmmu_activate(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify cancellation at each incomplete activation range boundary and
+ *   retention of rollback output after page reuse.
+ *
+ * Method:
+ *   Start activation with zero or a partial set of ranges donated. Check
+ *   cancellation after an empty donation, cancel on CPU 1 and attempt
+ *   cancellation again. When pages were accepted, force a reclaim copy fault,
+ *   overwrite returned pages and retry one descriptor per call. Finish on CPU
+ *   0 and retry the stale handle.
+ *
+ * Expected results:
+ *   Empty donation preserves CAN_CANCEL. Cancellation disables further
+ *   cancellation and requests RECLAIM only when memory was accepted; repeated
+ *   cancellation fails. Reclaim descriptors cover each accepted PA once
+ *   despite overwritten pages. The BUSY binding persists until terminal
+ *   RMI_SUCCESS restores INACTIVE and idle state, after which the stale
+ *   handle is rejected.
+ */
+TEST(psmmu_sro_tests, cancel_activation_between_ranges_and_retry_reclaim)
+{
+	unsigned long psmmu_ptr = get_psmmu_ptr();
+	uintptr_t list_pa = test_helpers_allocate_granules(1U);
+	uintptr_t bad_list = test_helpers_allocate_granules(1U);
+	uintptr_t params = test_helpers_allocate_granules(1U);
+	struct smc_result res = {};
+
+	(void)memset((void *)params, 0, GRANULE_SIZE);
+	for (unsigned int ranges = 0U; ranges < SRO_SMMU_RANGES; ranges++) {
+		/* Cancellation is possible through the two L1 pages and one CMDQ page. */
+		uintptr_t pending[3];
+		unsigned int remaining = 0U;
+
+		smc_psmmu_activate(psmmu_ptr, params, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		unsigned long handle = res.x[1];
+
+		CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		for (unsigned int i = 0U; i < ranges; i++) {
+			unsigned int count = RMI_OP_DONATE_TRANSFER_SIZE(res.x[2]) / GRANULE_SIZE;
+			uintptr_t base = test_helpers_allocate_granules_aligned(count);
+
+			CHECK_TRUE(count <= ARRAY_SIZE(pending) - remaining);
+			CHECK_TRUE(delegate_range(base, base + count * GRANULE_SIZE));
+			*(unsigned long *)list_pa = encode_addr_desc(base, count,
+								RMI_OP_MEM_DELEGATED);
+			smc_op_mem_donate(handle, list_pa, 1UL, &res);
+			CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+			for (unsigned int j = 0U; j < count; j++) {
+				pending[remaining++] = base + j * GRANULE_SIZE;
+			}
+		}
+		/* An empty list must preserve the advertised cancellation contract. */
+		smc_op_mem_donate(handle, list_pa, 0UL, &res);
+		CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		host_util_set_cpuid(1U);
+		smc_op_cancel(handle, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(remaining == 0U ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_RECLAIM,
+			    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		CHECK_FALSE(sro_ctx_is_idle());
+		smc_op_cancel(handle, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+		if (remaining != 0U) {
+			host_util_pas_enable(true);
+			CHECK_TRUE(host_util_pas_set(bad_list, 1UL, true));
+			smc_op_mem_reclaim(handle, bad_list, 1UL, &res);
+			host_util_pas_enable(false);
+			CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+			for (unsigned int i = 0U; i < remaining; i++) {
+				CHECK_EQUAL(GRANULE_STATE_DELEGATED, granule_unlocked_state(
+					tr_find_fine_granule(pending[i])));
+				(void)memset((void *)pending[i], 0xa5, GRANULE_SIZE);
+			}
+
+			do {
+				smc_op_mem_reclaim(handle, list_pa, 1UL, &res);
+				CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+				CHECK_EQUAL(1UL, res.x[1]);
+				check_reclaim_descriptor(*(unsigned long *)list_pa,
+							 pending, remaining);
+			} while (EXTRACT(RMI_OP_MEM_REQ, res.x[0]) == RMI_OP_MEM_REQ_RECLAIM);
+			CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+			CHECK_EQUAL(0U, remaining);
+		}
+		expect_object_bound(psmmu_ptr, handle, PSMMU_BUSY);
+		host_util_set_cpuid(0U);
+		smc_op_continue(handle, 0UL, &res);
+		CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+		expect_idle(psmmu_ptr, PSMMU_INACTIVE);
+		CHECK_TRUE(sro_ctx_is_idle());
+		smc_op_continue(handle, 0UL, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	}
+}
+
+/*
+ * TC21: Cancel an L2 request without deactivating the PSMMU.
+ *
+ * Public APIs tested:
+ *   smc_psmmu_st_l2_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_continue(), smc_psmmu_st_l2_destroy().
+ *
+ * Aim:
+ *   Verify cancellation before any L2 page is accepted and delayed release of
+ *   the device binding.
+ *
+ * Method:
+ *   Activate the PSMMU, start L2 creation for SID 0 and issue an empty
+ *   donation. Cancel, inspect the still-bound active device, continue
+ *   terminal cleanup and attempt to destroy the cancelled table.
+ *
+ * Expected results:
+ *   Empty donation preserves CAN_CANCEL. Cancellation returns RMI_INCOMPLETE,
+ *   requests NONE and disables cancellation, while the system remains
+ *   non-idle. Terminal continuation succeeds, clears the binding and restores
+ *   idle state with the device ACTIVE. L2 destruction returns RMI_ERROR_INPUT
+ *   because no table was registered.
+ */
+TEST(psmmu_sro_tests, cancel_l2_donation_preserves_active_device_and_releases_binding)
+{
+	unsigned long psmmu_ptr = get_psmmu_ptr();
+	uintptr_t list_pa = test_helpers_allocate_granules(1U);
+	unsigned long handle = drive_activate_donations(psmmu_ptr, list_pa);
+	struct smc_result res = {};
+
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	smc_psmmu_st_l2_create(psmmu_ptr, 0UL, &res);
+	CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+	handle = res.x[1];
+	smc_op_mem_donate(handle, list_pa, 0UL, &res);
+	CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+	CHECK_FALSE(sro_ctx_is_idle());
+	expect_object_bound(psmmu_ptr, handle, PSMMU_ACTIVE);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_TRUE(sro_ctx_is_idle());
+	CHECK_FALSE(sro_ctx_find(handle));
+	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
+	/* No table was registered for the cancelled SID. */
+	smc_psmmu_st_l2_destroy(psmmu_ptr, 0UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
+}
+
+/*
+ * TC22: Reject L2 operations on an inactive PSMMU without binding it.
  *
  * Public APIs tested:
  *   smc_psmmu_st_l2_create(), smc_psmmu_st_l2_destroy().
@@ -1506,7 +1688,7 @@ TEST(psmmu_sro_tests, l2_operations_reject_inactive_device)
 }
 
 /*
- * TC21: Keep pending L2 operations independent across PSMMUs.
+ * TC23: Keep pending L2 operations independent across PSMMUs.
  *
  * Public APIs tested:
  *   smc_psmmu_st_l2_create(), smc_op_mem_donate(), smc_op_continue().
@@ -1560,7 +1742,7 @@ TEST(psmmu_sro_tests, l2_operations_on_different_psmmus_are_independent)
 }
 
 /*
- * TC22: Retry failed L2 creation rollback without disturbing an existing table.
+ * TC24: Retry failed L2 creation rollback without disturbing an existing table.
  *
  * Public APIs tested:
  *   smc_psmmu_st_l2_create(), smc_op_mem_donate(), smc_op_mem_reclaim(),
@@ -1647,7 +1829,7 @@ TEST(psmmu_sro_tests, failed_l2_creation_reclaim_survives_copy_fault_and_page_re
 }
 
 /*
- * TC23: Roll back a partially donated L1 stream-table range.
+ * TC25: Roll back a partially donated L1 stream-table range.
  *
  * Public APIs tested:
  *   smc_psmmu_activate(), smc_op_mem_donate(), smc_op_mem_reclaim(),
@@ -1699,7 +1881,7 @@ TEST(psmmu_sro_tests, activate_rolls_back_partial_l1_range)
 }
 
 /*
- * TC24: Retry a rejected L1 donation on the original activation handle.
+ * TC26: Retry a rejected L1 donation on the original activation handle.
  *
  * Public APIs tested:
  *   smc_psmmu_activate(), smc_op_mem_donate(), smc_op_continue().
@@ -1760,4 +1942,78 @@ TEST(psmmu_sro_tests, activate_retries_rejected_l1_donation)
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
+}
+
+/*
+ * TC27: Cancel activation after a rejected command-queue donation.
+ *
+ * Public APIs tested:
+ *   smc_psmmu_activate(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that a donation list read fault preserves the right to cancel
+ *   and the record of previously accepted pages.
+ *
+ * Method:
+ *   Donate the L1 range, then submit the CMDQ page using an unreadable
+ *   list. Cancel on the original handle, reclaim and continue.
+ *
+ * Expected results:
+ *   The failed donation returns RMI_ERROR_INPUT. The CMDQ page stays
+ *   DELEGATED and reclaim returns each L1 page exactly once. Continuation
+ *   returns RMI_SUCCESS and releases the binding with the PSMMU INACTIVE.
+ */
+TEST(psmmu_sro_tests, cancel_activation_after_rejected_cmdq_donation)
+{
+	unsigned long psmmu_ptr = get_psmmu_ptr();
+	uintptr_t list_pa = test_helpers_allocate_granules(1U);
+	unsigned long *list = (unsigned long *)list_pa;
+	uintptr_t l1 = test_helpers_allocate_granules_aligned(2U);
+	uintptr_t cmdq = test_helpers_allocate_granules(1U);
+	uintptr_t pending[] = { l1, l1 + GRANULE_SIZE };
+	unsigned int remaining = ARRAY_SIZE(pending);
+	unsigned long handle;
+	struct smc_result res = {};
+
+	(void)memset(list, 0, GRANULE_SIZE);
+	smc_psmmu_activate(psmmu_ptr, list_pa, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_EQUAL(2UL * GRANULE_SIZE, RMI_OP_DONATE_TRANSFER_SIZE(res.x[2]));
+	handle = res.x[1];
+
+	CHECK_TRUE(delegate_range(l1, l1 + 2UL * GRANULE_SIZE));
+	list[0] = encode_addr_desc(l1, 2UL, RMI_OP_MEM_DELEGATED);
+	smc_op_mem_donate(handle, list_pa, 1UL, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_EQUAL(GRANULE_SIZE, RMI_OP_DONATE_TRANSFER_SIZE(res.x[2]));
+	CHECK_EQUAL(2UL, res.x[1]);
+
+	CHECK_TRUE(delegate_range(cmdq, cmdq + GRANULE_SIZE));
+	list[0] = encode_addr_desc(cmdq, 1UL, RMI_OP_MEM_DELEGATED);
+	host_util_pas_enable(true);
+	CHECK_TRUE(host_util_pas_set(list_pa, 1UL, true));
+	smc_op_mem_donate(handle, list_pa, 1UL, &res);
+	host_util_pas_enable(false);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    granule_unlocked_state(tr_find_fine_granule(cmdq)));
+
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+	smc_op_mem_reclaim(handle, list_pa, ARRAY_SIZE(pending), &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_TRUE(res.x[1] <= ARRAY_SIZE(pending));
+	for (unsigned long i = 0UL; i < res.x[1]; i++) {
+		check_reclaim_descriptor(list[i], pending, remaining);
+	}
+	CHECK_EQUAL(0U, remaining);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_idle(psmmu_ptr, PSMMU_INACTIVE);
 }

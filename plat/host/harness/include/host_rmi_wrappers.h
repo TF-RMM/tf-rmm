@@ -7,6 +7,7 @@
 #define HOST_RMI_WRAPPERS_H
 
 #include <smc-rmi.h>
+#include <stdbool.h>
 
 void host_rmi_version(unsigned long rmi_version, struct smc_result *res);
 void host_rmm_activate(struct smc_result *res);
@@ -15,6 +16,9 @@ void host_rmi_granule_range_delegate(void *granule_start, void *granule_end,
 				     struct smc_result *res);
 void host_rmi_granule_range_undelegate(void *granule_start, void *granule_end,
 				       struct smc_result *res);
+/* Return the end of the completed prefix, including across OP_CONTINUE calls. */
+uintptr_t host_granule_range_transition(uintptr_t base, uintptr_t end, bool delegate);
+int host_sro_release_reclaimed(const uintptr_t *addr_list, unsigned long list_count);
 void host_rmi_rtt_data_map_init(void *rd, void *data, uintptr_t ipa, void *src,
 		uint64_t flags, struct smc_result *res);
 
@@ -119,8 +123,7 @@ void host_rmi_op_mem_reclaim(unsigned long handle, void *list_addr,
 			     struct smc_result *res);
 void host_rmi_op_continue(void *handle, unsigned long flags,
 			  void *donate_req, struct smc_result *res);
-void host_rmi_op_cancel(unsigned long handle, unsigned long flags,
-			struct smc_result *res);
+void host_rmi_op_cancel(unsigned long handle, struct smc_result *res);
 void host_rmi_psmmu_activate(unsigned long psmmu_ptr, void *params_ptr,
 			     void *handle, void *donate_req,
 			     struct smc_result *res);

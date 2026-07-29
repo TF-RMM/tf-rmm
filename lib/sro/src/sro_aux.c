@@ -172,7 +172,7 @@ void sro_obj_memory_donate(unsigned long fid, struct smc_result *res)
 
 		object->phase = SRO_AUX_DONATE;
 	} else {
-		/* All the requested memory has arrived. */
+		/* All memory has arrived; creation can no longer be cancelled. */
 
 		/* RmiResult with RmiResultDataIncomplete */
 		res->x[0] = pack_return_code_incomplete(

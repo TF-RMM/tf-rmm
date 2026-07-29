@@ -126,7 +126,10 @@ void sro_smmu_release(unsigned long result)
 
 	/* Activation and deactivation leave BUSY. L2 operations stay ACTIVE. */
 	if (object->protocol.init_command == SMC_RMI_PSMMU_ACTIVATE) {
-		state = (result == RMI_SUCCESS) ? PSMMU_ACTIVE : PSMMU_INACTIVE;
+		/* Successful cancellation completes reclaim without activating hardware. */
+		state = ((result == RMI_SUCCESS) &&
+			 (object->ctx.cb_id == (unsigned int)SRO_ACTIVATE_FINISH)) ?
+			PSMMU_ACTIVE : PSMMU_INACTIVE;
 	} else if (object->protocol.init_command == SMC_RMI_PSMMU_DEACTIVATE) {
 		/* An unsuccessful deactivate has not disabled the device. */
 		state = (result == RMI_SUCCESS) ? PSMMU_INACTIVE : PSMMU_ACTIVE;
@@ -137,6 +140,10 @@ void sro_smmu_release(unsigned long result)
 	smmuv3_psmmu_sro_unlock(smmu, state);
 }
 
+/*
+ * Dispatch to the saved stage. Cancellation skips to reclaim if the host
+ * has donated memory, or to the finish stage if it has donated none.
+ */
 /* cppcheck-suppress misra-c2012-8.7 */
 void smmu_continue_handler(unsigned long fid, struct smc_result *res)
 {
@@ -144,6 +151,23 @@ void smmu_continue_handler(unsigned long fid, struct smc_result *res)
 
 	assert(ctx->cb_id < (unsigned int)SRO_SMMU_NUM_STATES);
 
+	if (fid == SMC_RMI_OP_CANCEL) {
+		/* Only activation and L2 table creation can be cancelled during donation. */
+		assert(my_sro_protocol()->can_cancel);
+		assert(my_sro_protocol()->expected_fid == SMC_RMI_OP_MEM_DONATE);
+		assert((ctx->cb_id == (unsigned int)SRO_ACTIVATE_START) ||
+		       (ctx->cb_id == (unsigned int)SRO_CREATE_L2_START));
+		/* Donated pages can go straight to reclaim before hardware registration. */
+		smmu_prepare_reclaim((ctx->total_transferred == 0UL) ?
+			SRO_RECLAIM_FINISH : SRO_RECLAIM_START, RMI_SUCCESS, false, res);
+		if (ctx->total_transferred == 0UL) {
+			/* With no pages to reclaim, OP_CONTINUE finishes cancellation. */
+			res->x[0] = pack_return_code_incomplete(RMI_OP_MEM_REQ_NONE,
+							      RMI_OP_CANNOT_CANCEL);
+		}
+		res->x[1] = 0UL;
+		return;
+	}
 	sro_smmu_callbacks[ctx->cb_id](fid, res);
 }
 
@@ -162,10 +186,11 @@ void smmu_prepare_donate(enum smmu_sro_stage stage_id,
 	ctx->requested = requested;
 	ctx->transferred = 0UL;
 	ctx->total_transferred = 0UL;
+	my_sro_protocol()->can_cancel = true;
 
 	/* RmiResult with RmiResultDataIncomplete */
 	res->x[0] = pack_return_code_incomplete(
-			RMI_OP_MEM_REQ_DONATE, RMI_OP_CANNOT_CANCEL);
+			RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(my_sro_protocol()));
 
 	/* RmiOpMemDonateReq */
 	res->x[2] = rmi_op_donate_req_encode(requested * GRANULE_SIZE,
@@ -187,6 +212,7 @@ void smmu_prepare_reclaim(enum smmu_sro_stage stage_id,
 
 	/* Log the error code */
 	ctx->ret_err = err_code;
+	my_sro_protocol()->can_cancel = false;
 
 	/* RmiResult with RmiResultDataIncomplete */
 	res->x[0] = pack_return_code_incomplete(
@@ -338,7 +364,7 @@ check_pending:
 		unsigned long pending = requested - ctx->transferred;
 
 		res->x[0] = pack_return_code_incomplete(
-				RMI_OP_MEM_REQ_DONATE, RMI_OP_CANNOT_CANCEL);
+				RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(my_sro_protocol()));
 
 		/* RmiOpMemDonateReq */
 		res->x[2] = rmi_op_donate_req_encode(pending * GRANULE_SIZE,

@@ -167,7 +167,7 @@ void smc_psmmu_activate(unsigned long psmmu_ptr, unsigned long params_ptr,
 
 	/*
 	 * Reserve an SRO context handle.
-	 * The operaton cannot be cancelled.
+	 * The donation phase can be cancelled.
 	 * The requested memory is contiguous.
 	 */
 	/* coverity[uninit_use_in_call:SUPPRESS] */
@@ -248,7 +248,7 @@ void psmmu_activate_start(unsigned long fid, struct smc_result *res)
 
 		/* RmiResult with RmiResultDataIncomplete */
 		res->x[0] = pack_return_code_incomplete(
-				RMI_OP_MEM_REQ_DONATE, RMI_OP_CANNOT_CANCEL);
+				RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(my_sro_protocol()));
 
 		/* RmiOpMemDonateReq */
 		res->x[2] = rmi_op_donate_req_encode(
@@ -455,7 +455,7 @@ void smc_psmmu_st_l2_create(unsigned long psmmu_ptr, unsigned long sid,
 
 	/*
 	 * Reserve an SRO context handle.
-	 * The operaton cannot be cancelled.
+	 * The donation phase can be cancelled.
 	 * The requested memory is contiguous.
 	 */
 	ret = psmmu_sro_begin(smmu, psmmu_ptr, SMC_RMI_PSMMU_ST_L2_CREATE,
