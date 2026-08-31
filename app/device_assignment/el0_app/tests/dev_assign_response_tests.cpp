@@ -59,9 +59,9 @@ extern "C" void *get_shared_mem_start(void)
  * Model successful cache copyout through the app service interface. Reject
  * unexpected services or buffers so an invalid response cannot silently cache.
  */
-extern "C" unsigned long el0_app_service_call(unsigned long service,
+extern "C" void el0_app_service_call4(unsigned long service,
 		unsigned long source, unsigned long offset, unsigned long destination,
-		unsigned long length)
+		unsigned long length, struct app_service_result *result)
 {
 	UNSIGNED_LONGS_EQUAL(APP_SERVICE_WRITE_TO_NS_BUF, service);
 	UNSIGNED_LONGS_EQUAL(APP_SERVICE_RW_NS_BUF_HEAP, source);
@@ -71,9 +71,18 @@ extern "C" unsigned long el0_app_service_call(unsigned long service,
 		   (destination == (uintptr_t)cached_response));
 	CHECK_TRUE(length <= sizeof(cached_response));
 	(void)memcpy((void *)destination, app_heap + offset, length);
-	*(size_t *)shared_buf = 0U;
+	*result = {};
 	cache_writes++;
-	return 0UL;
+}
+
+extern "C" unsigned long el0_app_service_call(unsigned long service,
+		unsigned long source, unsigned long offset, unsigned long destination,
+		unsigned long length)
+{
+	struct app_service_result result;
+
+	el0_app_service_call4(service, source, offset, destination, length, &result);
+	return result.x0;
 }
 
 /*

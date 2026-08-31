@@ -166,7 +166,8 @@ static void app_service_get_realm_attestation_key(struct app_data_cfg *app_data,
 {
 	uintptr_t buf;
 	size_t attest_key_size;
-	struct service_get_realm_attestation_key_struct *shared_page;
+	size_t shared_buf_size = rmm_el3_ifc_get_shared_buf_size();
+	void *shared_page;
 
 	(void)arg0;
 	(void)arg1;
@@ -179,7 +180,7 @@ static void app_service_get_realm_attestation_key(struct app_data_cfg *app_data,
 	buf = rmm_el3_ifc_get_shared_buf_locked();
 
 	if (rmm_el3_ifc_get_realm_attest_key(buf,
-				rmm_el3_ifc_get_shared_buf_size(),
+				shared_buf_size,
 				&attest_key_size,
 				ATTEST_KEY_CURVE_ECC_SECP384R1) != 0) {
 		rmm_el3_ifc_release_shared_buf();
@@ -187,21 +188,23 @@ static void app_service_get_realm_attestation_key(struct app_data_cfg *app_data,
 		return;
 	}
 
-	if (attest_key_size >= APP_MAX_ATTEST_KEY_SIZE) {
+	if ((attest_key_size > APP_MAX_ATTEST_KEY_SIZE) ||
+	    (attest_key_size > shared_buf_size)) {
+		(void)memset((uint8_t *)buf, 0, MIN(attest_key_size, shared_buf_size));
+		rmm_el3_ifc_release_shared_buf();
 		result->x0 = (uint64_t)(-EINVAL);
 		return;
 	}
 
 	shared_page = app_data->el2_shared_page;
 	assert(shared_page != NULL);
-	shared_page->attest_key_buf_size = attest_key_size;
-	(void)memcpy((void *)shared_page->attest_key_buf,
-		     (void *)buf, shared_page->attest_key_buf_size);
+	(void)memcpy(shared_page, (void *)buf, attest_key_size);
 
 	/* Clear the private key from the buffer */
 	(void)memset((uint8_t *)buf, 0, attest_key_size);
 
 	rmm_el3_ifc_release_shared_buf();
+	result->x1 = attest_key_size;
 }
 
 static void app_service_get_platform_token(struct app_data_cfg *app_data,
@@ -216,10 +219,8 @@ static void app_service_get_platform_token(struct app_data_cfg *app_data,
 	size_t hash_size = arg0;
 	int ret;
 	uintptr_t shared_buf;
-	void *shared_page_void;
-	struct service_get_platform_token_struct *shared_page_get_plat_token;
-
-	size_t service_token_buf_len = sizeof(shared_page_get_plat_token->token_hunk_buf);
+	void *shared_page;
+	size_t shared_buf_size;
 
 	(void)arg1;
 	(void)arg2;
@@ -231,15 +232,16 @@ static void app_service_get_platform_token(struct app_data_cfg *app_data,
 	}
 
 	shared_buf = rmm_el3_ifc_get_shared_buf_locked();
+	shared_buf_size = rmm_el3_ifc_get_shared_buf_size();
 
-	shared_page_void = app_data->el2_shared_page;
-	assert(shared_page_void != NULL);
-	(void)memcpy((void *)shared_buf, shared_page_void, hash_size);
+	shared_page = app_data->el2_shared_page;
+	assert(shared_page != NULL);
+	(void)memcpy((void *)shared_buf, shared_page, hash_size);
 
 	do {
 		ret = rmm_el3_ifc_get_platform_token(
 			shared_buf,
-			service_token_buf_len,
+			MIN(GRANULE_SIZE, shared_buf_size),
 			hash_size,
 			&current_hunk_len,
 			&bytes_remaining);
@@ -252,16 +254,13 @@ static void app_service_get_platform_token(struct app_data_cfg *app_data,
 		return;
 	}
 
-	shared_page_get_plat_token = app_data->el2_shared_page;
-	assert(shared_page_get_plat_token != NULL);
 	assert(current_hunk_len <= GRANULE_SIZE);
-	assert(current_hunk_len <= sizeof(shared_page_get_plat_token->token_hunk_buf));
 	/* coverity[misra_c_2012_rule_21_18_violation:SUPPRESS] */
-	(void)memcpy((void *)shared_page_get_plat_token->token_hunk_buf, (void *)shared_buf, current_hunk_len);
+	(void)memcpy(shared_page, (void *)shared_buf, current_hunk_len);
 	rmm_el3_ifc_release_shared_buf();
 
-	shared_page_get_plat_token->token_hunk_len = current_hunk_len;
-	shared_page_get_plat_token->remaining_len = bytes_remaining;
+	result->x1 = current_hunk_len;
+	result->x2 = bytes_remaining;
 }
 
 #if ATTEST_EL3_TOKEN_SIGN
@@ -274,7 +273,7 @@ static void app_service_get_realm_attest_pub_key_from_el3(struct app_data_cfg *a
 {
 	uintptr_t buf;
 	size_t attest_key_size;
-	struct service_get_realm_attestation_pub_key_struct *shared_page;
+	void *shared_page;
 
 	(void)arg0;
 	(void)arg1;
@@ -297,10 +296,11 @@ static void app_service_get_realm_attest_pub_key_from_el3(struct app_data_cfg *a
 	}
 
 	shared_page = app_data->el2_shared_page;
-	assert(attest_key_size <= sizeof(shared_page->attest_pub_key_buf));
-	shared_page->attest_pub_key_buf_size = attest_key_size;
-	memcpy((void *)&(shared_page->attest_pub_key_buf), (const void *)buf, attest_key_size);
+	assert(shared_page != NULL);
+	assert(attest_key_size <= GRANULE_SIZE);
+	memcpy(shared_page, (const void *)buf, attest_key_size);
 	rmm_el3_ifc_release_shared_buf();
+	result->x1 = attest_key_size;
 }
 
 static void app_service_el3_token_sign_queue_try_enqueue(struct app_data_cfg *app_data,
@@ -425,7 +425,6 @@ static void app_service_write_to_ns_buf(struct app_data_cfg *app_data,
 {
 	bool ns_access_ok;
 	size_t gr_offset;
-	size_t *shared_page;
 	struct ns_rw_data rw_data = validate_and_get_ns_rw_data(app_data, app_buf_id,
 		app_buf_offset, ns_addr, buf_len, false);
 
@@ -444,10 +443,8 @@ static void app_service_write_to_ns_buf(struct app_data_cfg *app_data,
 		result->x0 = (uint64_t)(-EINVAL);
 		return;
 	}
-	shared_page = (size_t *)app_data->el2_shared_page;
-	assert(shared_page != NULL);
 	/* coverity[misra_c_2012_rule_9_1_violation:SUPPRESS] */
-	*shared_page = gr_offset;
+	result->x1 = gr_offset;
 }
 
 /*
@@ -676,13 +673,16 @@ static void app_service_ns_mmio_read_4(struct app_data_cfg *app_data,
 			  unsigned long arg3,
 			  struct app_service_result *result)
 {
+	uint32_t data = 0U;
+
 	(void)arg2;
 	(void)arg3;
 
 	assert(offset <= UINT32_MAX);
-	assert(app_data->el2_shared_page != NULL);
 	result->x0 = (uint64_t)ns_mmio_read_4(mmio_addr, (unsigned int)offset,
-					(uint32_t *)app_data->el2_shared_page);
+					&data);
+	result->x1 = data;
+	(void)app_data;
 }
 
 static void app_service_realm_mmio_write_4(struct app_data_cfg *app_data,

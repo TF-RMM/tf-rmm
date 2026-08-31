@@ -29,6 +29,20 @@
 #define PCIE_MAX_DEV			U(32)
 #define PCIE_MAX_FUNC			U(8)
 
+static bool app_ns_mmio_read_4(unsigned long mmio_addr,
+			       unsigned long offset, uint32_t *data)
+{
+	struct app_service_result result;
+
+	assert(data != NULL);
+	el0_app_service_call4(APP_SERVICE_NS_MMIO_READ_4, mmio_addr, offset,
+			      0, 0, &result);
+	/* coverity[uninit_use:SUPPRESS] */
+	*data = (uint32_t)result.x1;
+	/* coverity[uninit_use:SUPPRESS] */
+	return result.x0 != 0U;
+}
+
 /*
  * Check if the DVSEC header matches RME Sys Arch spec
  *
@@ -36,25 +50,21 @@
  * DVSEC_VENDOR_ID must be Arm
  * DVSEC_ID must be RME_DA
  */
-static bool is_dvsec_arm_rme_da(struct dev_assign_info *info,
-				unsigned long rp_ecam_addr,
+static bool is_dvsec_arm_rme_da(unsigned long rp_ecam_addr,
 				unsigned int dvsec_offset)
 {
 	uint32_t hdr1 = 0U;
 	uint32_t hdr2 = 0U;
 
-	if (el0_app_service_call(APP_SERVICE_NS_MMIO_READ_4,
-	    rp_ecam_addr, (unsigned long)dvsec_offset + PCIE_ECAP_DVSEC_HDR1_OFFSET, 0, 0) == 0U) {
+	if (!app_ns_mmio_read_4(rp_ecam_addr,
+		(unsigned long)dvsec_offset + PCIE_ECAP_DVSEC_HDR1_OFFSET, &hdr1)) {
 		return false;
 	}
-	assert(info->shared_buf != NULL);
-	hdr1 = *((uint32_t *)info->shared_buf);
 
-	if (el0_app_service_call(APP_SERVICE_NS_MMIO_READ_4,
-	    rp_ecam_addr, (unsigned long)dvsec_offset + PCIE_ECAP_DVSEC_HDR2_OFFSET, 0, 0) == 0U) {
+	if (!app_ns_mmio_read_4(rp_ecam_addr,
+		(unsigned long)dvsec_offset + PCIE_ECAP_DVSEC_HDR2_OFFSET, &hdr2)) {
 		return false;
 	}
-	hdr2 = *((uint32_t *)info->shared_buf);
 
 	if ((EXTRACT(DVSEC_HDR1_VENDOR_ID, hdr1) == DVSEC_VENDOR_ID_ARM) &&
 	    (EXTRACT(DVSEC_HDR1_REVISION, hdr1) == DVSEC_REVISION_0) &&
@@ -69,8 +79,7 @@ static bool is_dvsec_arm_rme_da(struct dev_assign_info *info,
  * Find DVSEC extended capability and check if the header, revision are
  * expected as mentioned in RME System Architecture.
  */
-static unsigned int pcie_find_arm_dvsec(struct dev_assign_info *info,
-					unsigned long rp_ecam_addr)
+static unsigned int pcie_find_arm_dvsec(unsigned long rp_ecam_addr)
 {
 	uint32_t ech;
 	unsigned int dvsec_offset;
@@ -80,16 +89,13 @@ static unsigned int pcie_find_arm_dvsec(struct dev_assign_info *info,
 	do {
 		assert((dvsec_offset + sizeof(ech)) < PCIE_CFG_SIZE);
 
-		if (el0_app_service_call(APP_SERVICE_NS_MMIO_READ_4,
-		    rp_ecam_addr, dvsec_offset, 0, 0) == 0U) {
+		if (!app_ns_mmio_read_4(rp_ecam_addr, dvsec_offset, &ech)) {
 			break;
 		}
-		assert(info->shared_buf != NULL);
-		ech = *((uint32_t *)info->shared_buf);
 
 		/* Check for PCIE_ECH_CAP_VER_1 as well? */
 		if ((EXTRACT(PCIE_ECH_ID, ech) == PCIE_ECH_ID_DVSEC) &&
-		    is_dvsec_arm_rme_da(info, rp_ecam_addr, dvsec_offset)) {
+		    is_dvsec_arm_rme_da(rp_ecam_addr, dvsec_offset)) {
 			return dvsec_offset;
 		}
 
@@ -120,7 +126,7 @@ int dvsec_init(struct dev_assign_info *info)
 		return -1;
 	}
 
-	rp_dvsec_offset = pcie_find_arm_dvsec(info, rp_ecam_addr);
+	rp_dvsec_offset = pcie_find_arm_dvsec(rp_ecam_addr);
 	if (rp_dvsec_offset == 0U) {
 		ERROR("%s: failed. no ARM DVSEC found\n", __func__);
 		return -1;
@@ -158,14 +164,11 @@ static int _dvsec_stream_lock(struct dev_assign_info *info, bool to_lock)
 
 	/* Read existing control register2 and lock stream id */
 
-	if (el0_app_service_call(APP_SERVICE_NS_MMIO_READ_4,
-	    info->rp_ecam_addr, ctl2_off, 0, 0) == 0U) {
+	if (!app_ns_mmio_read_4(info->rp_ecam_addr, ctl2_off, &ctl2_reg)) {
 		ERROR("dvsec_stream_%slock: ctl2 read failed\n",
 		      to_lock ? "" : "un");
 		return -1;
 	}
-	assert(info->shared_buf != NULL);
-	ctl2_reg = *((uint32_t *)info->shared_buf);
 
 	assert(info->ide_sid < 32U);
 	if (to_lock) {
@@ -207,13 +210,10 @@ bool dvsec_is_stream_locked(struct dev_assign_info *info)
 	ctl2_off = info->rp_dvsec_offset + PCIE_ECAP_DVSEC_RME_DA_CTL_REG2_OFFSET;
 
 	/* Read existing control register2 and lock stream id */
-	if (el0_app_service_call(APP_SERVICE_NS_MMIO_READ_4,
-	    info->rp_ecam_addr, ctl2_off, 0, 0) == 0U) {
+	if (!app_ns_mmio_read_4(info->rp_ecam_addr, ctl2_off, &ctl2_reg)) {
 		ERROR("%s: ctl2 read failed\n", __func__);
 		return false;
 	}
-	assert(info->shared_buf != NULL);
-	ctl2_reg = *((uint32_t *)info->shared_buf);
 
 	if ((ctl2_reg & (U(1) << info->ide_sid)) != 0U) {
 		INFO("%s: returning true, ide_sid is %lu\n", __func__, info->ide_sid);
@@ -236,13 +236,10 @@ static int _dvsec_tdisp_enable(struct dev_assign_info *info)
 	ctl1_off = info->rp_dvsec_offset + PCIE_ECAP_DVSEC_RME_DA_CTL_REG1_OFFSET;
 
 	/* Read existing control register and enable TDISP */
-	if (el0_app_service_call(APP_SERVICE_NS_MMIO_READ_4,
-	    info->rp_ecam_addr, ctl1_off, 0, 0) == 0U) {
+	if (!app_ns_mmio_read_4(info->rp_ecam_addr, ctl1_off, &ctl1_reg)) {
 		ERROR("%s: ctl1 read failed\n", __func__);
 		return -1;
 	}
-	assert(info->shared_buf != NULL);
-	ctl1_reg = *((uint32_t *)info->shared_buf);
 
 	ctl1_reg |= (uint32_t)INPLACE(DVSEC_RMEDA_CTL_REG1_TDISP_EN,
 					RME_DA_TDISP_ENABLE);

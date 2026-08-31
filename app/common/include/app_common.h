@@ -53,25 +53,6 @@ struct app_service_result {
 	uint64_t x3;
 };
 
-struct service_get_realm_attestation_key_struct {
-	size_t attest_key_buf_size;
-	uint8_t attest_key_buf[GRANULE_SIZE - 8U];
-};
-COMPILER_ASSERT(sizeof(struct service_get_realm_attestation_key_struct) == GRANULE_SIZE);
-
-struct service_get_realm_attestation_pub_key_struct {
-	size_t attest_pub_key_buf_size;
-	uint8_t attest_pub_key_buf[GRANULE_SIZE - 8U];
-};
-COMPILER_ASSERT(sizeof(struct service_get_realm_attestation_pub_key_struct) == GRANULE_SIZE);
-
-struct service_get_platform_token_struct {
-	size_t token_hunk_len;
-	size_t remaining_len;
-	uint8_t token_hunk_buf[GRANULE_SIZE - 16U];
-};
-COMPILER_ASSERT(sizeof(struct service_get_platform_token_struct) == GRANULE_SIZE);
-
 struct service_rp_ide_op_struct {
 	uint32_t key[8];
 	uint32_t iv[2];

@@ -9,6 +9,7 @@
 #define APP_SERVICES_H
 
 #define APP_MAX_ATTEST_KEY_SIZE	1024U
+COMPILER_ASSERT(APP_MAX_ATTEST_KEY_SIZE <= GRANULE_SIZE);
 
 /* Services management */
 void call_app_service(unsigned long service_id,

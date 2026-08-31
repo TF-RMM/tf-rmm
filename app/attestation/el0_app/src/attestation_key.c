@@ -76,6 +76,7 @@ static enum hash_algo public_key_hash_algo_id = HASH_SHA_256;
 int attest_init_realm_attestation_key(void)
 {
 	psa_status_t psa_status;
+	struct app_service_result service_result;
 	unsigned long ret;
 	psa_key_attributes_t key_attributes = psa_key_attributes_init();
 	struct t_cose_key attest_key;
@@ -96,8 +97,9 @@ int attest_init_realm_attestation_key(void)
 
 #if ATTEST_EL3_TOKEN_SIGN
 
-	ret = el0_app_service_call(APP_SERVICE_GET_REALM_ATTEST_PUB_KEY_FROM_EL3,
-				   0, 0, 0, 0);
+	el0_app_service_call4(APP_SERVICE_GET_REALM_ATTEST_PUB_KEY_FROM_EL3,
+			      0, 0, 0, 0, &service_result);
+	ret = service_result.x0;
 	if (ret > (unsigned long)INT_MAX) {
 		return -EINVAL;
 	}
@@ -105,12 +107,12 @@ int attest_init_realm_attestation_key(void)
 		return (int)ret;
 	}
 
-	struct service_get_realm_attestation_pub_key_struct *attest_key_struct =
-		(struct service_get_realm_attestation_pub_key_struct *)get_shared_mem_start();
+	uint8_t *attest_key_buf = get_shared_mem_start();
 
-	realm_attest_public_key_len = attest_key_struct->attest_pub_key_buf_size;
+	realm_attest_public_key_len = service_result.x1;
+	assert(realm_attest_public_key_len <= sizeof(realm_attest_public_key));
 	(void)memcpy((void *)realm_attest_public_key,
-		     attest_key_struct->attest_pub_key_buf,
+		     attest_key_buf,
 		     realm_attest_public_key_len);
 
 	/* Setup the key policy for public key */
@@ -125,8 +127,9 @@ int attest_init_realm_attestation_key(void)
 				    &imported_key);
 #else
 
-	ret = el0_app_service_call(APP_SERVICE_GET_REALM_ATTESTATION_KEY,
-				   0, 0, 0, 0);
+	el0_app_service_call4(APP_SERVICE_GET_REALM_ATTESTATION_KEY,
+			      0, 0, 0, 0, &service_result);
+	ret = service_result.x0;
 	if (ret > (unsigned long)INT_MAX) {
 		return -EINVAL;
 	}
@@ -134,8 +137,8 @@ int attest_init_realm_attestation_key(void)
 		return (int)ret;
 	}
 
-	struct service_get_realm_attestation_key_struct *attest_key_struct =
-		(struct service_get_realm_attestation_key_struct *)get_shared_mem_start();
+	uint8_t *attest_key_buf = get_shared_mem_start();
+	size_t realm_attest_private_key_len = service_result.x1;
 
 	/* Setup the key policy for private key */
 	psa_set_key_usage_flags(&key_attributes, PSA_KEY_USAGE_SIGN_HASH);
@@ -144,12 +147,12 @@ int attest_init_realm_attestation_key(void)
 
 	/* Import private key to mbed-crypto */
 	psa_status = psa_import_key(&key_attributes,
-			     (const uint8_t *)attest_key_struct->attest_key_buf,
-			     attest_key_struct->attest_key_buf_size,
+			     (const uint8_t *)attest_key_buf,
+			     realm_attest_private_key_len,
 			     &imported_key);
 
 	/* Clear the private key from the shared buffer */
-	(void)memset(attest_key_struct->attest_key_buf, 0, attest_key_struct->attest_key_buf_size);
+	(void)memset(attest_key_buf, 0, realm_attest_private_key_len);
 #endif
 
 	if (psa_status != PSA_SUCCESS) {
@@ -274,22 +277,19 @@ int attest_setup_platform_token(void)
 				 rmm_pub_key_hash.len);
 	hash_length = rmm_pub_key_hash.len;
 
-	struct service_get_platform_token_struct *service_get_platform_token_struct =
-		(struct service_get_platform_token_struct *)get_shared_mem_start();
-
 	do {
 		size_t token_hunk_len;
-		unsigned long uret;
+		struct app_service_result service_result;
 
-		uret = el0_app_service_call(APP_SERVICE_GET_PLATFORM_TOKEN,
-					hash_length, 0, 0, 0);
+		el0_app_service_call4(APP_SERVICE_GET_PLATFORM_TOKEN,
+				      hash_length, 0, 0, 0, &service_result);
 
-		if (uret != 0U) {
+		if (service_result.x0 != 0U) {
 			return -EINVAL;
 		}
 
-		token_hunk_len = service_get_platform_token_struct->token_hunk_len;
-		remaining_len = service_get_platform_token_struct->remaining_len;
+		token_hunk_len = service_result.x1;
+		remaining_len = service_result.x2;
 
 		assert(token_hunk_len != 0UL);
 
@@ -301,7 +301,7 @@ int attest_setup_platform_token(void)
 
 		/* coverity[misra_c_2012_rule_9_1_violation:SUPPRESS] */
 		(void)memcpy((void *)&rmm_platform_token_buf[offset],
-			     (void *)service_get_platform_token_struct->token_hunk_buf,
+			     shared_buf,
 			     token_hunk_len);
 
 		offset += token_hunk_len;
