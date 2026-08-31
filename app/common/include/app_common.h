@@ -45,6 +45,14 @@
 
 #ifndef __ASSEMBLER__
 
+/* cppcheck-suppress misra-c2012-2.4 */
+struct app_service_result {
+	uint64_t x0;
+	uint64_t x1;
+	uint64_t x2;
+	uint64_t x3;
+};
+
 struct service_get_realm_attestation_key_struct {
 	size_t attest_key_buf_size;
 	uint8_t attest_key_buf[GRANULE_SIZE - 8U];

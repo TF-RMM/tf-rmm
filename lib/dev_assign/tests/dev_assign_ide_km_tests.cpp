@@ -384,6 +384,14 @@ TEST(dev_assign_ide_km_tests, poll_status_and_nonce_validation)
 	UNSIGNED_LONGS_EQUAL(0UL, pdevs[0]->ide_km.nonce);
 }
 
+static int call_ide_service(unsigned long service, struct app_data_cfg *app)
+{
+	struct app_service_result result;
+
+	call_app_service(service, app, 0UL, 0UL, 0UL, 0UL, &result);
+	return (int)result.x0;
+}
+
 /*
  * TC11: EL0 cannot select another PDEV's request/result context.
  *
@@ -412,8 +420,7 @@ TEST(dev_assign_ide_km_tests, reject_foreign_owner)
 	app->el2_shared_page = &params;
 	granule_lock(pdevs[0]->g_pdev, GRANULE_STATE_PDEV);
 	for (unsigned long service : services) {
-		CHECK_EQUAL(-EINVAL, (int)call_app_service(service,
-			app, 0UL, 0UL, 0UL, 0UL));
+		CHECK_EQUAL(-EINVAL, call_ide_service(service, app));
 	}
 	granule_unlock(pdevs[0]->g_pdev);
 	app->el2_shared_page = NULL;
@@ -451,8 +458,7 @@ TEST(dev_assign_ide_km_tests, reject_non_da_app)
 	app.app_id = RMM_RANDOM_APP_ID;
 	app.el2_shared_page = &params;
 	for (unsigned long service : services) {
-		CHECK_EQUAL(-EINVAL, (int)call_app_service(service,
-			&app, 0UL, 0UL, 0UL, 0UL));
+		CHECK_EQUAL(-EINVAL, call_ide_service(service, &app));
 	}
 	CHECK_EQUAL(0U, submit_count);
 	CHECK_EQUAL(0U, poll_count);
@@ -496,13 +502,11 @@ TEST(dev_assign_ide_km_tests, app_services_use_pdev_context)
 	POINTERS_EQUAL(NULL, pdevs[1]->da_app_owner);
 	for (unsigned long service : services) {
 		dev_assign_ide_km_begin(&pdevs[1]->ide_km);
-		CHECK_EQUAL(-EINPROGRESS, (int)call_app_service(service, app, 0UL, 0UL, 0UL, 0UL));
+		CHECK_EQUAL(-EINPROGRESS, call_ide_service(service, app));
 		CHECK_FALSE(pdevs[1]->ide_km.completed);
-		CHECK_EQUAL(-EALREADY, (int)call_app_service(service, app, 0UL, 0UL, 0UL, 0UL));
-		CHECK_EQUAL(0, (int)call_app_service(APP_SERVICE_RP_IDE_KEY_SET_POLL,
-			app, 0UL, 0UL, 0UL, 0UL));
-		CHECK_EQUAL(-EINVAL, (int)call_app_service(APP_SERVICE_RP_IDE_KEY_SET_POLL,
-			app, 0UL, 0UL, 0UL, 0UL));
+		CHECK_EQUAL(-EALREADY, call_ide_service(service, app));
+		CHECK_EQUAL(0, call_ide_service(APP_SERVICE_RP_IDE_KEY_SET_POLL, app));
+		CHECK_EQUAL(-EINVAL, call_ide_service(APP_SERVICE_RP_IDE_KEY_SET_POLL, app));
 		POINTERS_EQUAL(NULL, pdevs[1]->da_app_owner);
 	}
 	granule_unlock(pdevs[1]->g_pdev);

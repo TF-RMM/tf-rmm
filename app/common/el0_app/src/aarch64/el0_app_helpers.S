@@ -8,6 +8,7 @@
 
 .globl el0_app_entry
 .globl el0_app_service_call
+.globl el0_app_service_call4
 .globl el0_app_yield
 
 /*
@@ -43,9 +44,16 @@ func el0_app_service_call
 	ret
 endfunc el0_app_service_call
 
+/* x5 is preserved by the app service ABI and holds the result pointer. */
+func el0_app_service_call4
+	svc APP_SERVICE_CALL
+	stp	x0, x1, [x5]
+	stp	x2, x3, [x5, #16]
+	ret
+endfunc el0_app_service_call4
+
 func el0_app_yield
 	svc APP_YIELD_CALL
 	ret
 endfunc el0_app_yield
-
 
