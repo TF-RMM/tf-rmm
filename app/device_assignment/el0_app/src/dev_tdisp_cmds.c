@@ -223,6 +223,11 @@ out:
 	return ret;
 }
 
+/*
+ * Stop the interface and verify CONFIG_UNLOCKED using the initialized app
+ * session and TDISP parameters. Return success only after both exchanges
+ * succeed. Clear nonce output on every exit; only LOCK produces a nonce.
+ */
 /* cppcheck-suppress misra-c2012-8.7 */
 int dev_tdisp_stop_main(struct dev_assign_info *info)
 {
@@ -230,7 +235,7 @@ int dev_tdisp_stop_main(struct dev_assign_info *info)
 	pci_tdisp_interface_id_t tdisp_id;
 	uint8_t tdi_state;
 	struct dev_assign_tdisp_params *tdisp_params = &info->dev_assign_op_params.tdisp_params;
-	int ret = DEV_ASSIGN_STATUS_SUCCESS;
+	int ret = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 
 	assert(info->dev_assign_op_params.param_type == DEV_ASSIGN_OP_PARAMS_TDISP);
 
@@ -244,7 +249,7 @@ int dev_tdisp_stop_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_stop_interface failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		goto out_tdisp_disable;
+		goto out;
 	}
 
 	/* TDISP_GET_DEVICE_INTERFACE_STATE after stop */
@@ -255,22 +260,23 @@ int dev_tdisp_stop_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_get_interface_state failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
+		goto out;
 	}
 
 	/* coverity[uninit_use:SUPPRESS] */
 	if (tdi_state != (uint8_t)PCI_TDISP_INTERFACE_STATE_CONFIG_UNLOCKED) {
 		ERROR("%s: TDI: %u state is %d [not CONFIG_UNLOCKED]\n",
 		      __func__, tdisp_id.function_id, tdi_state);
-		ret = DEV_ASSIGN_STATUS_DEVICE_ERROR;
+		goto out;
 	}
 
+	ret = DEV_ASSIGN_STATUS_SUCCESS;
 	INFO("%s: TDI: 0x%x state is CONFIG_UNLOCKED\n", __func__, tdisp_id.function_id);
 
-out_tdisp_disable:
-
+out:
 	tdisp_params->nonce_is_output = false;
 
-	INFO("%s: cmd_rc: 0x%x, tdi_id = %u\n", __func__, status, tdisp_params->tdi_id);
+	INFO("%s: cmd_rc: %d, status: 0x%x, tdi_id = %u\n",
+		__func__, ret, status, tdisp_params->tdi_id);
 	return ret;
 }

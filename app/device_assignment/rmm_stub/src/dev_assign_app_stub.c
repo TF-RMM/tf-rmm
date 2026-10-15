@@ -59,6 +59,12 @@ int dev_assign_app_delete(struct app_data_cfg *app_data)
 	return 0;
 }
 
+/*
+ * Dispatch or resume a command with the app shared page already mapped.
+ * At most one of tdisp_params and meas_params may be supplied. Copy operation
+ * outputs back to RMM. Return an app result or
+ * DEV_ASSIGN_STATUS_COMM_BLOCKED_APP_YIELD when the command suspends.
+ */
 int dev_assign_dev_communicate(struct app_data_cfg *app_data,
 			struct rmi_dev_comm_enter *comm_enter_args,
 			struct rmi_dev_comm_exit *comm_exit_args,

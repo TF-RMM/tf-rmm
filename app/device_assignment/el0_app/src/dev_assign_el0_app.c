@@ -62,6 +62,7 @@ static void copy_op_params_from_shared(struct dev_assign_info *info)
 	}
 }
 
+/* Publish exit data and operation outputs in the mapped app shared page. */
 static void copy_back_exit_args_to_shared(struct dev_assign_info *info)
 {
 	struct dev_comm_exit_shared *shared;

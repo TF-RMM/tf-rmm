@@ -778,6 +778,43 @@ static unsigned long vdev_lock_map(unsigned long rd_addr,
 }
 
 /*
+ * Check for device mappings under the VDEV lock. Return an RMI error and the
+ * first mapped or uncheckable PA through addr, or success with addr zero.
+ * The caller must not queue UNLOCK while mappings remain.
+ */
+static unsigned long vdev_check_unmapped(const struct vdev *vd, unsigned long *addr)
+{
+	*addr = 0UL;
+	for (unsigned long i = 0U; i < vd->num_addr_range; i++) {
+		for (unsigned long pa = vd->addr_range[i].base;
+		     pa < vd->addr_range[i].top; pa += GRANULE_SIZE) {
+			struct dev_granule *g;
+			enum dev_coh_type type;
+			unsigned long tracking_size;
+			unsigned long ret;
+
+			/*
+			 * Also detect coarse mappings at an interior PA.
+			 * TODO: Check state and extent under one region read lock,
+			 * then skip unmapped units, capped at the VDEV range's top.
+			 */
+			ret = tr_find_lock_active_dev_granule(pa, DEV_GRANULE_STATE_MAPPED,
+							    &g, &type, &tracking_size);
+			if (ret == RMI_SUCCESS) {
+				dev_granule_unlock(g);
+				*addr = pa;
+				return RMI_ERROR_GRANULE;
+			}
+			if (ret != RMI_ERROR_INPUT) {
+				*addr = pa;
+				return ret;
+			}
+		}
+	}
+	return RMI_SUCCESS;
+}
+
+/*
  * smc_vdev_lock
  *
  * Validate parent states under their locks, then release those locks before
@@ -896,7 +933,8 @@ static bool vdev_seq_increment(uint64_t *seq)
  * Lock RD, PDEV and VDEV in type order and retain their locks while running
  * device communication and updating VDEV freshness. Report the RMI result
  * through @res after releasing all locks, including RMI_BUSY when another
- * device operation owns the yielded DA app.
+ * device operation owns the yielded DA app. Communication errors leave the
+ * VDEV in ERROR; only successful UNLOCK communication permits destruction.
  *
  * rd_addr		- PA of the RD
  * pdev_addr		- PA of the PDEV
@@ -1041,6 +1079,7 @@ void smc_vdev_communicate(unsigned long rd_addr,
 	} else if (vd->comm_state == DEV_COMM_ERROR) {
 		vd->rmi_state = RMI_VDEV_STATE_ERROR;
 		vd->comm_state = DEV_COMM_IDLE;
+		vd->op = VDEV_OP_NONE;
 	}
 
 out:
@@ -1115,6 +1154,10 @@ out_err_input:
  * acquiring the operation locks. The locked VDEV pins the parents used for
  * identity checks. Unwind the shared DA app only if this VDEV owns its yielded
  * operation. Report the RMI result through @res with all locks released.
+ * Aborting communication does not prove that the device stopped or cleared
+ * Realm secrets. Preserve the architectural error state until UNLOCK succeeds.
+ * Leave DMA state unchanged; RMI_VDEV_UNLOCK disables DMA before queuing
+ * device cleanup. Keep ownership and address reservations until unlock is proved.
  *
  * rd_addr	- PA of RD
  * pdev_addr	- PA of the PDEV
@@ -1186,6 +1229,7 @@ void smc_vdev_abort(unsigned long rd_addr,
 		vd->rmi_state = RMI_VDEV_STATE_ERROR;
 	}
 	vd->comm_state = DEV_COMM_IDLE;
+	vd->op = VDEV_OP_NONE;
 	smc_rc = RMI_SUCCESS;
 
 out_vdev_buf_unmap:
@@ -1203,8 +1247,12 @@ out_vdev_buf_unmap:
  * Destroy an unlocked VDEV which does not own a pending DA app operation,
  * including one whose communication is pending. The caller supplies the RD
  * and PDEV that own this VDEV; all three are locked while checking state and
- * app ownership and releasing resources. Return the RMI result via res,
- * with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
+ * app ownership, disabling DMA and releasing resources. Return the RMI result
+ * via res, with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
+ * Communication-errored VDEVs require successful UNLOCK before destruction.
+ * DMA-off alone does not prove that the device cleared Realm secrets, so keep
+ * its ownership and address reservations until the specification defines a
+ * safe recovery procedure for devices which cannot complete UNLOCK.
  *
  * rd_addr	- PA of RD
  * pdev_addr	- PA of the PDEV
@@ -1259,11 +1307,20 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	}
 
 	/*
-	 * The VDEV state machine enforces DMA-off before reaching a destroyable
-	 * state. In particular, smc_vdev_unlock() disables the STE before the
-	 * VDEV can transition to RMI_VDEV_STATE_UNLOCKED.
+	 * The Realm can re-enable DMA while UNLOCK communication is pending
+	 * and the VDEV is still STARTED. This in itself is not a security
+	 * issue, as the device must be running a TDISP-compliant firmware and
+	 * in UNLOCK state it should not do realm associated DMA. Disable DMA
+	 * under the VDEV lock before releasing the STE, even though UNLOCK
+	 * already completed successfully.
 	 */
-	assert(vd->dma_state == RMI_VDEV_DMA_DISABLED);
+	if (vd->dma_state == RMI_VDEV_DMA_ENABLED) {
+		if (smmuv3_disable_ste(vd->smmu_idx, vd->sid) != 0) {
+			smc_rc = RMI_ERROR_DEVICE;
+			goto out_err_input;
+		}
+		vd->dma_state = RMI_VDEV_DMA_DISABLED;
+	}
 
 	vdev_slot = vd->pdev_slot;
 	assert((vdev_slot < pd->max_num_vdevs) &&
@@ -1287,13 +1344,7 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	rd_vdev_refcount_dec(rd);
 
 	/* Update PDEV. */
-	/*
-	 * The ranges of a VDEV are only cleared from a pdev on VDEV_DESTROY.
-	 * This is true for VDEVS that are in error state, regardless whether
-	 * they got into error state because of a failed VDEV_COMMUNICATE or a
-	 * VDEV_ABORT. To destroy a VDEV in error state, VDEV_UNLOCK must be
-	 * called on it before VDEV_DESTROY.
-	 */
+	/* Drop the range reservation only after the disabled STE is released. */
 	pdev_clear_vdev_ranges(pd, vdev_slot);
 	pd->num_vdevs -= 1U;
 
@@ -1348,12 +1399,13 @@ static unsigned long validate_vdev_get_measurements_params(
 }
 
 /*
- * Queue measurements for an idle VDEV independently of PDEV communication.
- * rd_addr, pdev_addr and vdev_addr are PAs of the owning RD, PDEV and VDEV;
- * params_addr is the PA of Non-secure measurement parameters. The handler
- * validates and locks all three objects before checking VDEV ownership and
- * communication state. Return the RMI status in res->x[0], with success
- * leaving the measurement operation pending for VDEV_COMMUNICATE.
+ * Queue device measurements for the VDEV owned by the supplied RD and PDEV.
+ * All address parameters are granule-aligned PAs; params_addr holds the
+ * Non-secure measurement parameters. Validate ownership and require idle
+ * VDEV communication under the RD, PDEV and VDEV granule locks before queuing.
+ * Shared DA app contention is handled by VDEV_COMMUNICATE. Return the RMI
+ * status in res->x[0] with all locks released. Busy VDEV communication returns
+ * RMI_ERROR_DEVICE without changing the existing operation.
  */
 void smc_vdev_get_measurements(unsigned long rd_addr, unsigned long pdev_addr,
 			       unsigned long vdev_addr, unsigned long params_addr,
@@ -1383,7 +1435,7 @@ void smc_vdev_get_measurements(unsigned long rd_addr, unsigned long pdev_addr,
 		goto out_err_input;
 	}
 
-	if ((vd->comm_state != DEV_COMM_IDLE)) {
+	if (vd->comm_state != DEV_COMM_IDLE) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}
@@ -1425,6 +1477,11 @@ out_err_input:
 	res->x[0] = smc_rc;
 }
 
+/*
+ * Queue an interface report only for a usable locked or started VDEV. Hold
+ * RD, PDEV and VDEV locks through validation; ERROR rejects report retrieval.
+ * Return the RMI status through res after releasing every lock and mapping.
+ */
 void smc_vdev_get_interface_report(unsigned long rd_addr, unsigned long pdev_addr,
 				   unsigned long vdev_addr,
 				   struct smc_result *res)
@@ -1486,6 +1543,12 @@ out_err_input:
 	res->x[0] = smc_rc;
 }
 
+/*
+ * Queue cleanup under RD, PDEV and VDEV locks after proving all device ranges
+ * unmapped and disabling DMA. A VDEV in ERROR may retry UNLOCK, but only
+ * successful device communication permits destruction. Report the first
+ * mapped PA in res->x[1].
+ */
 void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 		     unsigned long vdev_addr, struct smc_result *res)
 {
@@ -1529,46 +1592,10 @@ void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 		goto out_unlock;
 	}
 
-	/*
-	 * Make sure that no dev granules are mapped in the address ranges of
-	 * this VDEV
-	 */
-	for (unsigned long i = 0U; i < vd->num_addr_range; ++i) {
-		unsigned long base = vd->addr_range[i].base;
-		unsigned long top = vd->addr_range[i].top;
-
-		for (unsigned long addr = base; addr < top; addr += GRANULE_SIZE) {
-			enum dev_coh_type type;
-			struct dev_granule *g;
-			unsigned long tracking_size;
-			unsigned long ret;
-
-			ret = tr_find_lock_active_dev_granule(
-					addr, DEV_GRANULE_STATE_MAPPED,
-					&g, &type, &tracking_size);
-
-			/*
-			 * Probing any address in a coarse granule must detect a
-			 * mapping owned by this VDEV range.
-			 *
-			 * TODO: Optimize to check state and extent under the same region
-			 * read lock, then skip to the end of an unmapped unit, capped at top.
-			 * Addr may start inside a coarse unit, so simply adding tracking_size
-			 * is unsafe.
-			 */
-			if (ret == RMI_SUCCESS) {
-				dev_granule_unlock(g);
-				res->x[0] = RMI_ERROR_GRANULE;
-				res->x[1] = addr;
-				goto out_unlock;
-			}
-			/* A blocked lookup cannot establish that the range is unmapped. */
-			if (ret != RMI_ERROR_INPUT) {
-				res->x[0] = ret;
-				res->x[1] = addr;
-				goto out_unlock;
-			}
-		}
+	smc_rc = vdev_check_unmapped(vd, &res->x[1]);
+	if (smc_rc != RMI_SUCCESS) {
+		res->x[0] = smc_rc;
+		goto out_unlock;
 	}
 
 	/*
