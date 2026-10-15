@@ -674,18 +674,103 @@ TEST(host_da_e2e_tests, vdev_duplicate_id)
 }
 
 /*
- * Verify VDEV validation while LOCK has a pending communication request.
+ * Check rejection with an NS granule in each object slot and with unrelated parents.
+ * The caller supplies an idle, unlocked VDEV owned by rd_addr and endpoint,
+ * plus another existing PDEV. Hold no granule locks. Repeated calls and the
+ * final snapshot also check that rejected lookups release locks and mappings.
+ */
+static void check_vdev_validation(unsigned long rd_addr, void *endpoint,
+				  void *other_pdev, void *vdev_obj)
+{
+	const struct {
+		void (*call)(unsigned long rd, unsigned long pdev,
+			     unsigned long vdev, struct smc_result *res);
+		unsigned long wrong_rd_status;
+	} handlers[] = {
+		{ smc_vdev_lock, RMI_ERROR_INPUT },
+		{ smc_vdev_start, RMI_ERROR_INPUT },
+		{ smc_vdev_abort, RMI_ERROR_INPUT },
+		{ smc_vdev_destroy, RMI_ERROR_INPUT },
+		{ smc_vdev_get_interface_report, RMI_ERROR_INPUT },
+		{ smc_vdev_unlock, RMI_ERROR_INPUT }
+	};
+	struct rmi_test_realm other_realm;
+	struct rmi_vdev_measure_params *measure_params;
+	struct smc_result result = {};
+	struct vdev_operation_snapshot snapshot;
+	unsigned long addrs[] = { rd_addr, (uintptr_t)endpoint, (uintptr_t)vdev_obj };
+
+	/* A valid but unrelated RD distinguishes ownership from granule errors. */
+	rmi_test_realm_prepare(&other_realm);
+	rmi_test_realm_create(&other_realm);
+	for (unsigned int i = 0U; i < ARRAY_SIZE(handlers); i++) {
+		for (unsigned int j = 0U; j < ARRAY_SIZE(addrs); j++) {
+			addrs[j]++;
+			handlers[i].call(addrs[0], addrs[1], addrs[2], &result);
+			CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+			addrs[j]--;
+		}
+
+		/* The Realm parameter page is aligned, NS and distinct from all three objects. */
+		handlers[i].call(other_realm.params, addrs[1], addrs[2], &result);
+		CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+		handlers[i].call(addrs[0], other_realm.params, addrs[2], &result);
+		CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+		handlers[i].call(addrs[0], addrs[1], other_realm.params, &result);
+		CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+
+		/* Preserve each RMI's RD error and RD-before-PDEV precedence. */
+		handlers[i].call(other_realm.rd, addrs[1], addrs[2], &result);
+		CHECK_EQUAL(handlers[i].wrong_rd_status, result.x[0]);
+		handlers[i].call(other_realm.rd, (uintptr_t)other_pdev, addrs[2], &result);
+		CHECK_EQUAL(handlers[i].wrong_rd_status, result.x[0]);
+		handlers[i].call(addrs[0], (uintptr_t)other_pdev, addrs[2], &result);
+		CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	}
+
+	/* GET_MEASUREMENTS has an extra input and preserves distinct parent errors. */
+	measure_params = (struct rmi_vdev_measure_params *)allocate_granule(1U);
+	(void)memset(measure_params, 0, sizeof(*measure_params));
+	smc_vdev_get_measurements(other_realm.rd, (uintptr_t)endpoint,
+				 (uintptr_t)vdev_obj, (uintptr_t)measure_params, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_get_measurements(other_realm.rd, (uintptr_t)other_pdev,
+				 (uintptr_t)vdev_obj, (uintptr_t)measure_params, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_get_measurements(rd_addr, (uintptr_t)other_pdev,
+				 (uintptr_t)vdev_obj, (uintptr_t)measure_params, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+
+	CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(vdev_obj));
+	snapshot = vdev_operation_state(vdev_obj);
+	CHECK_EQUAL(VDEV_OP_NONE, snapshot.op);
+	CHECK_EQUAL(DEV_COMM_IDLE, snapshot.comm_state);
+	rmi_test_realm_destroy(&other_realm);
+}
+
+/*
+ * TC3: Reject invalid VDEV inputs before and during LOCK.
  *
- * Setup: Create a DA-enabled Realm, establish the endpoint SPDM session and
- * IDE stream, activate its PSMMU table, and bind a VDEV to the Realm.
- * Action: Reject ABORT on the idle VDEV, start LOCK, reject an unsolicited
- * RESPONSE, then complete the real TDISP/SPDM exchanges with the responder.
- * Expected: Invalid calls leave the VDEV usable; LOCK reaches LOCKED; unlock,
- * destroy, PDEV cleanup, and Realm destruction all succeed.
+ * Public APIs tested:
+ *   smc_vdev_lock(), smc_vdev_start(), smc_vdev_abort(), smc_vdev_destroy(),
+ *   smc_vdev_get_interface_report(), smc_vdev_unlock(), smc_vdev_get_measurements(),
+ *   smc_vdev_communicate() and smc_vdev_get_state().
+ * Aim:
+ *   Check object validation on an idle VDEV and preserve a pending LOCK on rejection.
+ * Method:
+ *   On an assigned VDEV, pass a misaligned PA and then a distinct NS page in each
+ *   object slot. Try unrelated parents and an idle ABORT. Start LOCK, retry ABORT
+ *   with unrelated parents, then submit an unsolicited RESPONSE before driving LOCK.
+ * Expected results:
+ *   Invalid object PAs, granule states and unrelated RDs return RMI_ERROR_INPUT.
+ *   An unrelated PDEV with the owning RD, idle ABORT and unsolicited RESPONSE return
+ *   RMI_ERROR_DEVICE. LOCK reaches LOCKED and the device and Realm teardown succeeds.
  */
 TEST(host_da_e2e_tests, vdev_pending_input)
 {
 	struct rmi_test_realm realm;
+	struct rmi_test_realm other_realm;
+	struct vdev_operation_snapshot snapshot;
 	struct host_realm host_realm = {};
 	struct rmi_realm_params *params;
 	struct smc_result result = {};
@@ -720,6 +805,8 @@ TEST(host_da_e2e_tests, vdev_pending_input)
 	vdev_obj = host_vdev_ptr(vdev);
 	comm = host_vdev_comm_data(vdev);
 
+	check_vdev_validation(realm.rd, endpoint, host_pdev_ptr(pdev, false), vdev_obj);
+
 	/* With no operation in progress, ABORT must leave the VDEV usable. */
 	host_rmi_vdev_abort(host_realm.rd, endpoint, vdev_obj, &result);
 	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
@@ -727,6 +814,25 @@ TEST(host_da_e2e_tests, vdev_pending_input)
 	/* LOCK only queues work; a RESPONSE before its first request is invalid. */
 	host_rmi_vdev_lock(host_realm.rd, endpoint, vdev_obj, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+
+	/* Ownership errors must not abort the pending LOCK operation. */
+	rmi_test_realm_prepare(&other_realm);
+	rmi_test_realm_create(&other_realm);
+	smc_vdev_abort(other_realm.rd, (uintptr_t)endpoint,
+		       (uintptr_t)vdev_obj, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_abort(other_realm.rd, (uintptr_t)host_pdev_ptr(pdev, false),
+		       (uintptr_t)vdev_obj, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_abort(realm.rd, (uintptr_t)host_pdev_ptr(pdev, false),
+		       (uintptr_t)vdev_obj, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(vdev_obj));
+	snapshot = vdev_operation_state(vdev_obj);
+	CHECK_EQUAL(VDEV_OP_LOCK, snapshot.op);
+	CHECK_EQUAL(DEV_COMM_PENDING, snapshot.comm_state);
+	rmi_test_realm_destroy(&other_realm);
+
 	comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_RESPONSE;
 	comm->enter.resp_len = 1U;
 	host_rmi_vdev_communicate(host_realm.rd, endpoint, vdev_obj, comm, &result);

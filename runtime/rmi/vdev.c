@@ -454,9 +454,71 @@ bool vdev_test_addr_ranges_in_pdev_streams(
 }
 
 /*
+ * Validate the DA feature gate and the common object PAs before any lookup.
+ * Return RMI_ERROR_NOT_SUPPORTED before address errors when DA is unavailable;
+ * callers validate any additional parameter or communication buffer PA.
+ */
+static unsigned long vdev_validate_addrs(unsigned long rd_addr,
+					 unsigned long pdev_addr,
+					 unsigned long vdev_addr)
+{
+	if (!is_rmi_feat_da_enabled()) {
+		return RMI_ERROR_NOT_SUPPORTED;
+	}
+	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
+	    !GRANULE_ALIGNED(vdev_addr)) {
+		return RMI_ERROR_INPUT;
+	}
+	return RMI_SUCCESS;
+}
+
+/*
+ * Validate the common RMI inputs, then lock RD, PDEV and VDEV in type order.
+ * No object lock may be held on entry. Return the validation or tracking
+ * error with no locks held, or RMI_SUCCESS with all output granules locked.
+ */
+static unsigned long vdev_lock_granules(unsigned long rd_addr,
+					unsigned long pdev_addr,
+					unsigned long vdev_addr,
+					struct granule **g_rd,
+					struct granule **g_pdev,
+					struct granule **g_vdev)
+{
+	unsigned long ret;
+
+	ret = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	return tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, g_rd,
+					      pdev_addr, GRANULE_STATE_PDEV, g_pdev,
+					      vdev_addr, GRANULE_STATE_VDEV, g_vdev);
+}
+
+/*
+ * Check parent identity under the VDEV lock, which pins both parents.
+ * Return RMI_ERROR_INPUT for a different RD, RMI_ERROR_DEVICE for a different
+ * PDEV, or RMI_SUCCESS. Handlers preserve these distinct ownership errors.
+ */
+static unsigned long vdev_check_ownership(const struct vdev *vd,
+					 unsigned long rd_addr,
+					 unsigned long pdev_addr)
+{
+	if (tr_granule_addr(vd->g_rd) != rd_addr) {
+		return RMI_ERROR_INPUT;
+	}
+	if (tr_granule_addr(vd->g_pdev) != pdev_addr) {
+		return RMI_ERROR_DEVICE;
+	}
+	return RMI_SUCCESS;
+}
+
+/*
  * Create a VDEV and return its RMI status in res->x[0].
  * The RD lock protects the map until stream configuration commits creation;
  * remove the temporary map entry if configuration fails.
+ * Validate object and parameter PAs before locking RD, PDEV and the delegated
+ * VDEV granule in type order. Return the RMI status in res with locks released.
  *
  * rd_addr		- PA of RD
  * pdev_addr		- PA of the PDEV
@@ -486,13 +548,13 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	struct vdev_map vdev_map;
 	int ret;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
+	rc = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (rc != RMI_SUCCESS) {
+		res->x[0] = rc;
 		return;
 	}
 
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr) || !GRANULE_ALIGNED(vdev_params_addr)) {
+	if (!GRANULE_ALIGNED(vdev_params_addr)) {
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
@@ -669,6 +731,53 @@ static unsigned long vdev_check_parent(unsigned long addr, unsigned char state)
 }
 
 /*
+ * Validate the common RMI inputs and find a VDEV needing only its own lock.
+ * No object lock may be held on entry. Validate parent states without
+ * retaining their locks before locking VDEV, then check parent identity.
+ * On success return a locked granule and mapped VDEV through the outputs;
+ * on any lookup or ownership error retain no lock or buffer mapping.
+ */
+static unsigned long vdev_lock_map(unsigned long rd_addr,
+				   unsigned long pdev_addr,
+				   unsigned long vdev_addr,
+				   struct granule **g_vdev,
+				   struct vdev **vd)
+{
+	struct granule *g;
+	struct vdev *vdev;
+	unsigned long ret;
+
+	ret = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	ret = vdev_check_parent(rd_addr, GRANULE_STATE_RD);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	ret = vdev_check_parent(pdev_addr, GRANULE_STATE_PDEV);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	ret = tr_find_lock_granule(vdev_addr, GRANULE_SIZE, GRANULE_STATE_VDEV, &g);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	vdev = buffer_granule_map(g, SLOT_VDEV);
+	assert(vdev != NULL);
+
+	ret = vdev_check_ownership(vdev, rd_addr, pdev_addr);
+	if (ret != RMI_SUCCESS) {
+		buffer_unmap(vdev);
+		granule_unlock(g);
+		return ret;
+	}
+	*g_vdev = g;
+	*vd = vdev;
+	return RMI_SUCCESS;
+}
+
+/*
  * smc_vdev_lock
  *
  * Validate parent states under their locks, then release those locks before
@@ -687,46 +796,13 @@ void smc_vdev_lock(unsigned long rd_addr, unsigned long pdev_addr,
 	unsigned long rmi_rc;
 	struct dev_tdisp_params *tdisp_params;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	rmi_rc = vdev_check_parent(rd_addr, GRANULE_STATE_RD);
+	rmi_rc = vdev_lock_map(rd_addr, pdev_addr, vdev_addr, &g_vdev, &vdev);
 	if (rmi_rc != RMI_SUCCESS) {
 		res->x[0] = rmi_rc;
 		return;
 	}
 
-	rmi_rc = vdev_check_parent(pdev_addr, GRANULE_STATE_PDEV);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	rmi_rc = tr_find_lock_granule(vdev_addr, GRANULE_SIZE,
-				      GRANULE_STATE_VDEV, &g_vdev);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	vdev = buffer_granule_map(g_vdev, SLOT_VDEV);
-	assert(vdev != NULL);
-
-	if (tr_granule_addr(vdev->g_rd) != rd_addr) {
-		rmi_rc = RMI_ERROR_INPUT;
-		goto out;
-	}
-
-	if ((tr_granule_addr(vdev->g_pdev) != pdev_addr) ||
-	    (vdev->rmi_state != RMI_VDEV_STATE_UNLOCKED) ||
+	if ((vdev->rmi_state != RMI_VDEV_STATE_UNLOCKED) ||
 	    (vdev->comm_state != DEV_COMM_IDLE)) {
 		rmi_rc = RMI_ERROR_DEVICE;
 		goto out;
@@ -771,46 +847,13 @@ void smc_vdev_start(unsigned long rd_addr, unsigned long pdev_addr,
 	unsigned long rmi_rc;
 	struct dev_tdisp_params *tdisp_params;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	rmi_rc = vdev_check_parent(rd_addr, GRANULE_STATE_RD);
+	rmi_rc = vdev_lock_map(rd_addr, pdev_addr, vdev_addr, &g_vdev, &vdev);
 	if (rmi_rc != RMI_SUCCESS) {
 		res->x[0] = rmi_rc;
 		return;
 	}
 
-	rmi_rc = vdev_check_parent(pdev_addr, GRANULE_STATE_PDEV);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	rmi_rc = tr_find_lock_granule(vdev_addr, GRANULE_SIZE,
-				      GRANULE_STATE_VDEV, &g_vdev);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	vdev = buffer_granule_map(g_vdev, SLOT_VDEV);
-	assert(vdev != NULL);
-
-	if (tr_granule_addr(vdev->g_rd) != rd_addr) {
-		rmi_rc = RMI_ERROR_INPUT;
-		goto out;
-	}
-
-	if ((tr_granule_addr(vdev->g_pdev) != pdev_addr) ||
-	    (vdev->rmi_state != RMI_VDEV_STATE_LOCKED) ||
+	if ((vdev->rmi_state != RMI_VDEV_STATE_LOCKED) ||
 	    (vdev->comm_state != DEV_COMM_IDLE)) {
 		rmi_rc = RMI_ERROR_DEVICE;
 		goto out;
@@ -874,13 +917,13 @@ void smc_vdev_communicate(unsigned long rd_addr,
 	struct vdev *vd = NULL;
 	unsigned long rmi_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
+	rmi_rc = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (rmi_rc != RMI_SUCCESS) {
+		res->x[0] = rmi_rc;
 		return;
 	}
 
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr) || !GRANULE_ALIGNED(dev_comm_data_addr)) {
+	if (!GRANULE_ALIGNED(dev_comm_data_addr)) {
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
@@ -904,13 +947,8 @@ void smc_vdev_communicate(unsigned long rd_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (tr_granule_addr(vd->g_rd) != rd_addr) {
-		rmi_rc = RMI_ERROR_INPUT;
-		goto out;
-	}
-
-	if (vd->g_pdev != g_pdev) {
-		rmi_rc = RMI_ERROR_DEVICE;
+	rmi_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (rmi_rc != RMI_SUCCESS) {
 		goto out;
 	}
 
@@ -1094,15 +1132,9 @@ void smc_vdev_abort(unsigned long rd_addr,
 	struct pdev *pd;
 	struct vdev *vd;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if ((!GRANULE_ALIGNED(rd_addr)) ||
-	    (!GRANULE_ALIGNED(pdev_addr)) ||
-	    (!GRANULE_ALIGNED(vdev_addr))) {
-		res->x[0] = RMI_ERROR_INPUT;
+	smc_rc = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
+		res->x[0] = smc_rc;
 		return;
 	}
 
@@ -1131,17 +1163,12 @@ void smc_vdev_abort(unsigned long rd_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
+		goto out_vdev_buf_unmap;
+	}
+
 	if (vd->comm_state == DEV_COMM_IDLE) {
-		smc_rc = RMI_ERROR_DEVICE;
-		goto out_vdev_buf_unmap;
-	}
-
-	if (tr_granule_addr(vd->g_rd) != rd_addr) {
-		smc_rc = RMI_ERROR_INPUT;
-		goto out_vdev_buf_unmap;
-	}
-
-	if (vd->g_pdev != g_pdev) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_vdev_buf_unmap;
 	}
@@ -1197,20 +1224,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	uint32_t vdev_slot;
 	int ret __unused;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		return;
@@ -1225,13 +1240,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if ((vd->g_rd != g_rd)) {
-		smc_rc = RMI_ERROR_INPUT;
-		goto out_err_input;
-	}
-
-	if (vd->g_pdev != g_pdev) {
-		smc_rc = RMI_ERROR_DEVICE;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
 		goto out_err_input;
 	}
 
@@ -1358,20 +1368,8 @@ void smc_vdev_get_measurements(unsigned long rd_addr, unsigned long pdev_addr,
 
 	unsigned long smc_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		return;
@@ -1380,13 +1378,12 @@ void smc_vdev_get_measurements(unsigned long rd_addr, unsigned long pdev_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (vd->g_rd != g_rd) {
-		smc_rc = RMI_ERROR_INPUT;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
 		goto out_err_input;
 	}
 
-	if ((vd->g_pdev != g_pdev) ||
-	    (vd->comm_state != DEV_COMM_IDLE)) {
+	if ((vd->comm_state != DEV_COMM_IDLE)) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}
@@ -1440,20 +1437,8 @@ void smc_vdev_get_interface_report(unsigned long rd_addr, unsigned long pdev_add
 
 	unsigned long smc_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		return;
@@ -1462,23 +1447,14 @@ void smc_vdev_get_interface_report(unsigned long rd_addr, unsigned long pdev_add
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (vd->g_rd != g_rd) {
-		smc_rc = RMI_ERROR_INPUT;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
 		goto out_err_input;
 	}
 
-	if (vd->g_pdev != g_pdev) {
-		smc_rc = RMI_ERROR_DEVICE;
-		goto out_err_input;
-	}
-
-	if ((vd->rmi_state != RMI_VDEV_STATE_LOCKED) &&
-	    (vd->rmi_state != RMI_VDEV_STATE_STARTED)) {
-		smc_rc = RMI_ERROR_DEVICE;
-		goto out_err_input;
-	}
-
-	if (vd->comm_state != DEV_COMM_IDLE) {
+	if ((vd->comm_state != DEV_COMM_IDLE) ||
+	    ((vd->rmi_state != RMI_VDEV_STATE_LOCKED) &&
+	     (vd->rmi_state != RMI_VDEV_STATE_STARTED))) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}
@@ -1520,22 +1496,8 @@ void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 	struct vdev *vd = NULL;
 	unsigned long smc_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		res->x[1] = 0U;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		res->x[1] = 0U;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		res->x[1] = 0U;
@@ -1545,14 +1507,9 @@ void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (vd->g_rd != g_rd) {
-		res->x[0] = RMI_ERROR_INPUT;
-		res->x[1] = 0U;
-		goto out_unlock;
-	}
-
-	if (vd->g_pdev != g_pdev) {
-		res->x[0] = RMI_ERROR_DEVICE;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
+		res->x[0] = smc_rc;
 		res->x[1] = 0U;
 		goto out_unlock;
 	}
