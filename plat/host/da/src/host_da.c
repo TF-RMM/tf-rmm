@@ -732,9 +732,11 @@ int host_pdev_spdm_rsp_communicate(struct host_pdev *h_pdev,
 }
 
 /*
- * Call either PDEV or VDEV communicate until the target state is reached for
- * either PDEV or VDEV. A firmware RSP_WAIT exit needs another communication
- * call with status NONE and no device response, preserving the pending work.
+ * Drive PDEV or VDEV communication to the target state and, if requested,
+ * the STREAM_WAIT exit. Return zero on completion or -1 on failure.
+ * Resume a firmware RSP_WAIT with status NONE and no device response.
+ * UNLOCK can begin in ERROR, so continue its yielded exchanges until
+ * the exit flags report completion before treating ERROR as a failure.
  */
 int host_dev_communicate(struct host_realm *realm,
 			 struct host_pdev *h_pdev,

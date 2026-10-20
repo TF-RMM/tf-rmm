@@ -869,6 +869,68 @@ TEST(dev_assign_response_tests, resume_preserves_output_nonce)
 	MEMCMP_EQUAL(nonce, params->tdisp_params.start_interface_nonce_buffer, sizeof(nonce));
 }
 
+/* Accept only the unsecured GET_VERSION request that resets the connection. */
+static libspdm_return_t expect_get_version(void *, size_t size, const void *message, uint64_t)
+{
+	const spdm_get_version_request_t expected = {
+		{ SPDM_MESSAGE_VERSION_10, SPDM_GET_VERSION, 0U, 0U }
+	};
+
+	UNSIGNED_LONGS_EQUAL(sizeof(expected), size);
+	MEMCMP_EQUAL(&expected, message, size);
+	UNSIGNED_LONGS_EQUAL(0U, info->session_id);
+	return LIBSPDM_STATUS_SUCCESS;
+}
+
+/* Reply to GET_VERSION with the single version supported by the DA app. */
+static libspdm_return_t reply_version(void *, size_t *size, void **message, uint64_t)
+{
+	spdm_version_response_t rsp = {};
+	spdm_version_number_t version = CMA_SPDM_VERSION << SPDM_VERSION_NUMBER_SHIFT_BIT;
+
+	rsp.header.spdm_version = SPDM_MESSAGE_VERSION_10;
+	rsp.header.request_response_code = SPDM_VERSION;
+	rsp.version_number_entry_count = 1U;
+	CHECK_TRUE(*size >= sizeof(rsp) + sizeof(version));
+	(void)memcpy(*message, &rsp, sizeof(rsp));
+	libspdm_write_uint16((uint8_t *)*message + sizeof(rsp), version);
+	*size = sizeof(rsp) + sizeof(version);
+	return LIBSPDM_STATUS_SUCCESS;
+}
+
+/*
+ * TC15: Stop a connection after libspdm discards the secure session.
+ *
+ * Public APIs tested:
+ *   el0_app_entry_func() with DEVICE_ASSIGN_APP_FUNC_ID_STOP_CONNECTION.
+ *
+ * Aim:
+ *   A stale app session ID must allow an ordinary successful connection reset.
+ *
+ * Method:
+ *   Free session 0x12345678 in the negotiated libspdm context while leaving the
+ *   app's ID intact. Invoke STOP and answer GET_VERSION with SPDM version 1.2.
+ *
+ * Expected results:
+ *   The app clears the ID before sending GET_VERSION. STOP returns success,
+ *   and the connection reaches AFTER_VERSION with the cached ID still zero.
+ */
+TEST(dev_assign_response_tests, stop_after_discarded_session)
+{
+	struct dev_comm_enter_shared *entry = (struct dev_comm_enter_shared *)shared_buf;
+
+	context->connection_info.connection_state = LIBSPDM_CONNECTION_STATE_NEGOTIATED;
+	libspdm_free_session_id(context, info->session_id);
+	libspdm_register_device_io_func(context, expect_get_version, reply_version);
+	entry->rmi_dev_comm_enter.req_addr = (uintptr_t)cached_request;
+
+	UNSIGNED_LONGS_EQUAL(DEV_ASSIGN_STATUS_SUCCESS,
+		el0_app_entry_func(DEVICE_ASSIGN_APP_FUNC_ID_STOP_CONNECTION, 0UL, 0UL, 0UL, 0UL));
+	UNSIGNED_LONGS_EQUAL(LIBSPDM_CONNECTION_STATE_AFTER_VERSION,
+			     context->connection_info.connection_state);
+	UNSIGNED_LONGS_EQUAL(0U, info->session_id);
+}
+
 /* Run independently of the RMM executable and its app service implementation. */
 int main(int argc, char *argv[])
 {
