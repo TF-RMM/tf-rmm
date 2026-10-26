@@ -682,6 +682,58 @@ TEST(host_da_e2e_tests, vdev_duplicate_id)
 }
 
 /*
+ * TC4: Reject Realm termination while a VDEV remains allocated.
+ *
+ * Public APIs tested:
+ *   smc_realm_terminate().
+ *
+ * Aim:
+ *   Verify that termination returns RMI_ERROR_REALM when the Realm's VDEV
+ *   count is nonzero, even if the assigned VDEV is UNLOCKED.
+ *
+ * Method:
+ *   Create and activate a DA-enabled Realm with one VDEV slot. Set up the
+ *   endpoint and PSMMU, assign a VDEV, then attempt to terminate the Realm
+ *   while the VDEV remains allocated and UNLOCKED.
+ *
+ * Expected results:
+ *   Termination returns RMI_ERROR_REALM. After reclaiming the VDEV,
+ *   termination and Realm destruction succeed.
+ */
+TEST(host_da_e2e_tests, realm_terminate_rejects_nonzero_vdev_count)
+{
+	struct rmi_test_realm realm;
+	struct host_realm host_realm = {};
+	struct rmi_realm_params *params;
+	struct smc_result result = {};
+	int pdev_id;
+	int vdev_id;
+	/* Enable DA and reserve one VDEV slot before creating the Realm. */
+	rmi_test_realm_prepare(&realm);
+	params = (struct rmi_realm_params *)realm.params;
+	params->flags0 = INPLACE(RMI_REALM_FLAGS0_DA, RMI_FEATURE_TRUE);
+	params->max_num_vdevs = 1UL;
+	rmi_test_realm_create(&realm);
+	smc_realm_activate(realm.rd, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_realm.rd = (void *)realm.rd;
+
+	/* Establish SPDM/IDE and bind a VDEV to the Realm. */
+	pdev_id = host_pdev_probe_and_setup();
+	CHECK_TRUE(pdev_id > 0);
+	CHECK_EQUAL(0, host_psmmu_setup(0U, (unsigned long)pdev_id));
+	vdev_id = host_vdev_assign(&host_realm, (unsigned long)pdev_id);
+	smc_realm_terminate(realm.rd, &result);
+	CHECK_EQUAL(RMI_ERROR_REALM, result.x[0]);
+	CHECK_EQUAL(0, host_vdev_reclaim(&host_realm, vdev_id));
+
+	/* Reclaim root port ID 0 and the endpoint after dropping VDEV references. */
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	CHECK_EQUAL(0, host_pdev_reclaim(pdev_id));
+	rmi_test_realm_destroy(&realm);
+}
+
+/*
  * Check rejection with an NS granule in each object slot and with unrelated parents.
  * The caller supplies an idle, unlocked VDEV owned by rd_addr and endpoint,
  * plus another existing PDEV. Hold no granule locks. Repeated calls and the
@@ -1284,7 +1336,24 @@ TEST(host_da_e2e_tests, vdev_failed_lock_retained)
 }
 
 /*
- * Retain the VDEV reference and reject endpoint STOP even after IDE disconnect.
+ * TC5: Retain an errored VDEV's parents until recovery and reclamation.
+ *
+ * Public APIs tested:
+ *   smc_pdev_stop(), smc_realm_terminate(), smc_vdev_unlock(),
+ *   smc_vdev_communicate(), smc_vdev_destroy() and smc_realm_destroy().
+ *
+ * Aim:
+ *   Verify that a failed LOCK keeps both parents pinned and that UNLOCK
+ *   permits VDEV destruction before Realm teardown.
+ *
+ * Method:
+ *   Disconnect IDE and fail a pending LOCK exchange. Attempt endpoint STOP
+ *   and Realm termination, then unlock the VDEV and reclaim it and its parents.
+ *
+ * Expected results:
+ *   STOP returns RMI_ERROR_DEVICE and termination returns RMI_ERROR_REALM.
+ *   The VDEV reaches UNLOCKED and can be destroyed. Both PDEVs can then
+ *   be reclaimed and the Realm can be terminated and destroyed.
  */
 TEST(host_da_e2e_tests, vdev_error_retains_parents)
 {
@@ -1299,12 +1368,15 @@ TEST(host_da_e2e_tests, vdev_error_retains_parents)
 
 	host_rmi_pdev_stop(fixture.endpoint, &result);
 	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
-	/* The Realm reference remains pinned even after termination. */
 	smc_realm_terminate(fixture.realm.rd, &result);
-	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
-	smc_realm_destroy(fixture.realm.rd, &result);
 	CHECK_EQUAL(RMI_ERROR_REALM, result.x[0]);
-	check_vdev_error(&fixture);
+
+	host_rmi_vdev_unlock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true, fixture.vdev,
+					    RMI_VDEV_STATE_UNLOCKED, false));
+	CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(fixture.object));
+	reclaim_abort_fixture(&fixture);
 }
 
 /*

@@ -993,7 +993,12 @@ void smc_realm_terminate(unsigned long rd_addr, struct smc_result *res)
 
 	rd = buffer_granule_map(g_rd, SLOT_RD);
 	assert(rd != NULL);
-
+	if (rd_vdev_refcount_get(rd) != 0) {
+		buffer_unmap(rd);
+		granule_unlock(g_rd);
+		res->x[0] = RMI_ERROR_REALM;
+		return;
+	}
 	/*
 	 * Atomically transition XX+count==0 → ZOMBIE+count==0.
 	 * CAS with acquire-release pairs with the release decrement in
