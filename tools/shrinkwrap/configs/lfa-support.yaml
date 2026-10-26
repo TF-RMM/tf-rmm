@@ -9,7 +9,12 @@ description: >-
   This overlay enables LFA (Live Firmware Activation) testing for RMM.
   It configures TF-A to enable LFA support and loads RMM at the
   appropriate address (0xFDF00000) which needs to match with
-  RMM_BANK_SIZE + RMM_BASE expected by TF-A.
+  RMM_BANK_SIZE + RMM_BASE expected by TF-A. It also allows to use
+  a different RMM image for LFA, allowing testing activation with
+  images different than the original ${artifact:RMM}. Set
+  ``RMM_LFA_IMAGE`` to select the image loaded for LFA; override it
+  with a faulty image to test fallback behavior. Set ``RMM_LFA_ADDR``
+  to the physical address where the image is loaded.
 
 build:
   tfa:
@@ -18,6 +23,15 @@ build:
 
 run:
   params:
-    # Load LFA RMM at 0xFDF00000. This needs to match with
+    # Load LFA RMM at the specified address. This needs to match with
     # RMM_BANK_SIZE + RMM_BASE expected by TF-A
-    --data cluster0.cpu0: ${artifact:RMM}@'Physical Memory (Realm)':0xFDF00000
+    '--data cluster0.cpu0': ${rtvar:RMM_LFA_IMAGE}@'Physical Memory (Realm)':${rtvar:RMM_LFA_ADDR}
+
+  rtvars:
+    RMM_LFA_IMAGE:
+      type: path
+      value: ${artifact:RMM}
+
+    RMM_LFA_ADDR:
+      type: string
+      value: 0xFDF00000
