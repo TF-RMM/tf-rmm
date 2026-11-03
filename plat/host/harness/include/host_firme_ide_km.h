@@ -27,4 +27,10 @@ unsigned long host_firme_ide_keyset_stop(unsigned long ecam_addr,
 					 unsigned long flags,
 					 unsigned long keyset_id,
 					 unsigned long handle);
+
+unsigned long host_firme_ide_keyset_poll(unsigned long ecam_addr,
+					 unsigned long flags,
+					 unsigned long keyset_id,
+					 unsigned long *handle_ret);
+
 #endif /* HOST_FIRME_IDE_KM_H */

@@ -36,6 +36,7 @@
 #define E_RMM_NOTSUP			(-9)
 #define E_RMM_BUSY			(-10)
 #define E_RMM_DENIED			(-11)
+#define E_RMM_ABORTED			(-12)
 #define E_RMM_OP_CONFLICT		(-13)
 
 /****************************************
@@ -338,6 +339,9 @@ static inline int rmm_errno_to_generic_errno(int rmm_errno)
 		break;
 	case E_RMM_DENIED:
 		rc = -EPERM;
+		break;
+	case E_RMM_ABORTED:
+		rc = -ECANCELED;
 		break;
 	default:
 		rc = -ENOTSUP;
@@ -843,9 +847,16 @@ struct el3_ifc_rp_ide_iv {
 };
 
 /*
- * Stateless IDE firmware calls. The caller serializes conflicting keysets.
- * These calls do not allocate requests, retry or acquire PDEV locks.
+ * Stateless IDE firmware calls. The caller serializes conflicting keysets and
+ * tracks accepted FIRME work using a unique nonzero handle. These calls do
+ * not allocate requests, retry or acquire PDEV locks. Legacy stream fields
+ * are packed here; FIRME callers supply an encoded Keyset ID.
  */
+
+/* Poll a FIRME keyset once. Write handle_ret only on success; return an RMM errno. */
+int rmm_el3_ifc_firme_ide_poll(unsigned long ecam_addr,
+			       unsigned long keyset_id,
+			       unsigned long *handle_ret);
 
 /* Program a legacy Root Port key and IV; return the raw legacy RMM status. */
 int rmm_el3_ifc_legacy_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
@@ -855,12 +866,11 @@ int rmm_el3_ifc_legacy_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id
 				    struct el3_ifc_rp_ide_key *key,
 				    struct el3_ifc_rp_ide_iv *iv);
 
-/* Program a FIRME keyset without asynchronous tracking; return an RMM errno. */
-int rmm_el3_ifc_firme_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
-				   unsigned long kslot, unsigned long kdir,
-				   unsigned long ide_sub_sid,
-				   unsigned long ide_sid,
-				   struct el3_ifc_rp_ide_key *key);
+/* Program a FIRME keyset with the caller-provided handle; return an RMM errno. */
+int rmm_el3_ifc_firme_ide_key_prog(unsigned long ecam_addr,
+				   unsigned long keyset_id,
+				   struct el3_ifc_rp_ide_key *key,
+				   unsigned long handle);
 
 /* Activate a legacy Root Port keyset; return the raw legacy RMM status. */
 int rmm_el3_ifc_legacy_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
@@ -868,11 +878,9 @@ int rmm_el3_ifc_legacy_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
 				  unsigned long ide_sub_sid,
 				  unsigned long ide_sid);
 
-/* Activate a FIRME keyset without asynchronous tracking; return an RMM errno. */
-int rmm_el3_ifc_firme_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
-				 unsigned long kslot, unsigned long kdir,
-				 unsigned long ide_sub_sid,
-				 unsigned long ide_sid);
+/* Activate a FIRME keyset with the caller-provided handle; return an RMM errno. */
+int rmm_el3_ifc_firme_ide_key_go(unsigned long ecam_addr, unsigned long keyset_id,
+				 unsigned long handle);
 
 /* Stop a legacy Root Port keyset; return the raw legacy RMM status. */
 int rmm_el3_ifc_legacy_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
@@ -880,11 +888,10 @@ int rmm_el3_ifc_legacy_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id
 				    unsigned long ide_sub_sid,
 				    unsigned long ide_sid);
 
-/* Stop a FIRME keyset without asynchronous tracking; return an RMM errno. */
-int rmm_el3_ifc_firme_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
-				   unsigned long kslot, unsigned long kdir,
-				   unsigned long ide_sub_sid,
-				   unsigned long ide_sid);
+/* Stop a FIRME keyset with the caller-provided handle; return an RMM errno. */
+int rmm_el3_ifc_firme_ide_key_stop(unsigned long ecam_addr,
+				   unsigned long keyset_id,
+				   unsigned long handle);
 
 /*
  * Check whether @segment matches the PCIe segment identifier of the Root

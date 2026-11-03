@@ -29,6 +29,13 @@ static unsigned int firme_el3_svc_version[FIRME_NUM_SERVICES];
 static unsigned long firme_el3_svc_present_abis[FIRME_NUM_SERVICES];
 static unsigned long firme_el3_svc_feat_reg1[FIRME_NUM_SERVICES];
 
+/* Return whether discovery found all required IDE key management ABIs. */
+bool firme_supports_ide_service(void)
+{
+	return (firme_el3_svc_present_abis[FIRME_IDE_SERVICE_ID] &
+		FIRME_IDE_FR0_DEFAULT) == FIRME_IDE_FR0_DEFAULT;
+}
+
 static bool firme_feature_discovery(unsigned int svc_id)
 {
 	unsigned long res;
@@ -47,13 +54,13 @@ static bool firme_feature_discovery(unsigned int svc_id)
 	/* Read base service feature reg 1 to see if the service is supported. */
 	/* cppcheck-suppress misra-c2012-9.3 */
 	struct smc_args smc_args_1 = SMC_ARGS_2(FIRME_BASE_SERVICE_ID, 1U);
-	monitor_call_with_arg_res(SMC_FIRME_BASE_FEATURES, &smc_args_1, &smc_res);
+	monitor_call_with_arg_res(SMC_FIRME_SERVICE_FEATURES, &smc_args_1, &smc_res);
 	if ((smc_res.x[0] != FIRME_SUCCESS) || ((smc_res.x[1] & svc_id_bit) == 0UL)) {
 		return false;
 	}
 
 	/* Get service version. */
-	res = monitor_call(SMC_FIRME_BASE_VERSION, svc_id, 0UL, 0UL, 0UL, 0UL, 0UL);
+	res = monitor_call(SMC_FIRME_SERVICE_VERSION, svc_id, 0UL, 0UL, 0UL, 0UL, 0UL);
 	if (res == FIRME_NOT_SUPPORTED) {
 		return false;
 	}
@@ -72,7 +79,7 @@ static bool firme_feature_discovery(unsigned int svc_id)
 	 */
 	/* cppcheck-suppress misra-c2012-9.3 */
 	struct smc_args smc_args_2 = SMC_ARGS_2(svc_id, 0U);
-	monitor_call_with_arg_res(SMC_FIRME_BASE_FEATURES, &smc_args_2, &smc_res);
+	monitor_call_with_arg_res(SMC_FIRME_SERVICE_FEATURES, &smc_args_2, &smc_res);
 	if (smc_res.x[0] != FIRME_SUCCESS) {
 		return false;
 	}
@@ -82,7 +89,7 @@ static bool firme_feature_discovery(unsigned int svc_id)
 	/* cppcheck-suppress misra-c2012-9.3 */
 	struct smc_args smc_args_3 = SMC_ARGS_2(svc_id, 1U);
 
-	monitor_call_with_arg_res(SMC_FIRME_BASE_FEATURES, &smc_args_3, &smc_res);
+	monitor_call_with_arg_res(SMC_FIRME_SERVICE_FEATURES, &smc_args_3, &smc_res);
 	if (smc_res.x[0] == FIRME_SUCCESS) {
 		firme_el3_svc_feat_reg1[svc_id] = smc_res.x[1];
 	} else if (svc_id == FIRME_MECID_SERVICE_ID) {
@@ -104,7 +111,7 @@ bool firme_init(void)
 	unsigned long res;
 
 	/* Check FIRME base version support. */
-	res = monitor_call(SMC_FIRME_BASE_VERSION, FIRME_BASE_SERVICE_ID,
+	res = monitor_call(SMC_FIRME_SERVICE_VERSION, FIRME_BASE_SERVICE_ID,
 				0UL, 0UL, 0UL, 0UL, 0UL);
 	if (res == SMC_UNKNOWN) {
 		INFO("FIRME is not supported by EL3\n");

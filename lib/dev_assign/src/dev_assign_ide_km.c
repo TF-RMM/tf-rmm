@@ -19,8 +19,12 @@ int dev_assign_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
 	int rc;
 
 	if (firme_supports_ide_service()) {
-		rc = rmm_el3_ifc_firme_ide_key_prog(ecam_addr, rp_id, kslot, kdir,
-					   ide_sub_sid, ide_sid, key);
+		unsigned long keyset_id = FIRME_IDE_MAKE_KEYSET_ID(
+			(uint8_t)kslot, (uint8_t)kdir, (uint8_t)ide_sub_sid,
+			(uint8_t)ide_sid, (uint16_t)rp_id, (uint8_t)0);
+
+		rc = rmm_el3_ifc_firme_ide_key_prog(ecam_addr, keyset_id,
+						 key, 0UL);
 
 		if ((rc == E_RMM_OK) || (rc == E_RMM_INVAL) ||
 		    (rc == E_RMM_NOTSUP) || (rc == E_RMM_BUSY)) {
@@ -58,8 +62,12 @@ int dev_assign_ide_key_set_go(unsigned long ecam_addr, unsigned long rp_id,
 	int rc;
 
 	if (firme_supports_ide_service()) {
-		rc = rmm_el3_ifc_firme_ide_key_go(ecam_addr, rp_id, kslot, kdir,
-					 ide_sub_sid, ide_sid);
+		unsigned long keyset_id = FIRME_IDE_MAKE_KEYSET_ID(
+			(uint8_t)kslot, (uint8_t)kdir, (uint8_t)ide_sub_sid,
+			(uint8_t)ide_sid, (uint16_t)rp_id, (uint8_t)0);
+
+		rc = rmm_el3_ifc_firme_ide_key_go(ecam_addr, keyset_id,
+						 0UL);
 
 		if ((rc == E_RMM_OK) || (rc == E_RMM_INVAL) ||
 		    (rc == E_RMM_NOTSUP) || (rc == E_RMM_BUSY) ||
@@ -98,8 +106,12 @@ int dev_assign_ide_key_set_stop(unsigned long ecam_addr, unsigned long rp_id,
 	int rc;
 
 	if (firme_supports_ide_service()) {
-		rc = rmm_el3_ifc_firme_ide_key_stop(ecam_addr, rp_id, kslot, kdir,
-					   ide_sub_sid, ide_sid);
+		unsigned long keyset_id = FIRME_IDE_MAKE_KEYSET_ID(
+			(uint8_t)kslot, (uint8_t)kdir, (uint8_t)ide_sub_sid,
+			(uint8_t)ide_sid, (uint16_t)rp_id, (uint8_t)0);
+
+		rc = rmm_el3_ifc_firme_ide_key_stop(ecam_addr, keyset_id,
+						 0UL);
 
 		if ((rc == E_RMM_OK) || (rc == E_RMM_INVAL) ||
 		    (rc == E_RMM_NOTSUP) || (rc == E_RMM_BUSY) ||
