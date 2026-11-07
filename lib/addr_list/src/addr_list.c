@@ -88,13 +88,17 @@ static bool add_block_to_current_idx(struct addr_list *list,
 }
 
 /* cppcheck-suppress misra-c2012-8.7 */
-void addr_list_init(struct addr_list *list, enum list_type type,
+void addr_list_init(struct addr_list *list, unsigned long *range_desc,
+		    enum list_type type,
 		    unsigned int max_count)
 {
 	assert(list != NULL);
+	assert(range_desc != NULL);
 	assert(max_count > 0U);
 	assert(max_count <= (unsigned int)ADDR_LIST_MAX_RANGES);
 	(void)memset(list, 0, sizeof(struct addr_list));
+	list->range_desc = range_desc;
+	(void)memset(range_desc, 0, max_count * sizeof(range_desc[0]));
 	list->type = type;
 	list->max_count = max_count;
 }
@@ -361,7 +365,7 @@ bool addr_list_validate(struct addr_list *list, bool is_contig,
 	       (state == RMI_OP_MEM_UNDELEGATED) ||
 	       (state == RMI_OP_MEM_CONDITIONAL));
 
-	assert(list->count <= (unsigned int)ADDR_LIST_MAX_RANGES);
+	assert(list->count <= list->max_count);
 
 	unsigned int valid_count = 0U;
 	unsigned long total_mem = 0UL;
@@ -500,13 +504,41 @@ bool addr_list_copy_from_host(struct addr_list *list,
 	assert((ns_list_offset + ns_list_count) <= (unsigned int)ADDR_LIST_MAX_RANGES);
 	assert(ALIGNED(ns_list_addr, sizeof(unsigned long)));
 
-	if (!ns_buffer_read_addr(SLOT_NS, ns_list_addr & GRANULE_MASK,
+	/* If the whole list fits in the provided buffer, do a single-copy */
+	if (ns_list_count <= list->max_count) {
+		if (!ns_buffer_read_addr(SLOT_NS, ns_list_addr & GRANULE_MASK,
 			(unsigned int)(ns_list_offset * sizeof(unsigned long)),
-			(ns_list_count * sizeof(unsigned long)),
-			(void *)&list->range_desc[0])) {
-		return false;
+			ns_list_count * sizeof(unsigned long), list->range_desc)) {
+			return false;
+		}
+		list->count = ns_list_count;
+		return true;
 	}
 
-	list->count = ns_list_count;
+	/*
+	 * A bounded list may receive a full Host granule with sparse entries.
+	 * Snapshot it in small batches, preserving raw nonempty descriptors so
+	 * validation still checks every format before any memory is accepted.
+	 */
+	for (unsigned int i = 0U; i < ns_list_count;) {
+		unsigned long descriptors[8];
+		unsigned int count = MIN(ns_list_count - i, ARRAY_SIZE(descriptors));
+
+		if (!ns_buffer_read_addr(SLOT_NS, ns_list_addr & GRANULE_MASK,
+			(unsigned int)((ns_list_offset + i) * sizeof(unsigned long)),
+			count * sizeof(unsigned long), descriptors)) {
+			return false;
+		}
+		for (unsigned int j = 0U; j < count; j++) {
+			if (get_cnt_from_desc(descriptors[j]) == 0UL) {
+				continue;
+			}
+			if (list->count == list->max_count) {
+				return false;
+			}
+			list->range_desc[list->count++] = descriptors[j];
+		}
+		i += count;
+	}
 	return true;
 }

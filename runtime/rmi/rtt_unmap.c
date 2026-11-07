@@ -1543,7 +1543,7 @@ void smc_rtt_data_unmap(unsigned long rd_addr,
 		max_count = (unsigned int)ADDR_LIST_MAX_RANGES;
 		break;
 	}
-	addr_list_init(&sro->addr_list, LIST_TYPE_OUTPUT, max_count);
+	addr_list_init(&sro->addr_list, sro->range_desc, LIST_TYPE_OUTPUT, max_count);
 
 
 	step = rtt_unmap_run(g_rd, rd, ctx, top, &sro->addr_list, res);
@@ -1673,7 +1673,7 @@ void smc_rtt_unprot_unmap(unsigned long rd_addr,
 		max_count = (unsigned int)ADDR_LIST_MAX_RANGES;
 		break;
 	}
-	addr_list_init(&sro->addr_list, LIST_TYPE_OUTPUT, max_count);
+	addr_list_init(&sro->addr_list, sro->range_desc, LIST_TYPE_OUTPUT, max_count);
 
 	step = rtt_unmap_run(g_rd, rd, ctx, top, &sro->addr_list, res);
 
@@ -1807,7 +1807,7 @@ void smc_rtt_dev_unmap(unsigned long rd_addr,
 		max_count = (unsigned int)ADDR_LIST_MAX_RANGES;
 		break;
 	}
-	addr_list_init(&sro->addr_list, LIST_TYPE_OUTPUT, max_count);
+	addr_list_init(&sro->addr_list, sro->range_desc, LIST_TYPE_OUTPUT, max_count);
 
 	step = rtt_unmap_run(g_rd, rd, ctx, top, &sro->addr_list, res);
 

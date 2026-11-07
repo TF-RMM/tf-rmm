@@ -346,6 +346,7 @@ struct sro_context {
 
 	/* SRO Address List for the ongoing operation */
 	struct addr_list addr_list;
+	unsigned long range_desc[ADDR_LIST_MAX_RANGES];
 
 	/* Whether the command can be cancelled */
 	bool can_cancel;
