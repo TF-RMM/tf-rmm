@@ -103,6 +103,12 @@ rmm_build_unittest(NAME psmmu_sro_tests
                    SOURCES "tests/psmmu_sro_tests.cpp"
                    ITERATIONS 1)
 
+rmm_build_unittest(NAME device_sro_tests
+                   LIBRARIES rmm-platform
+                   TARGET rmm-runtime
+                   SOURCES "tests/device_sro_tests.cpp"
+                   ITERATIONS 1)
+
 rmm_build_unittest(NAME vdev_range_slot_tests
                    LIBRARIES rmm-platform
                    TARGET rmm-runtime

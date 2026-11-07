@@ -363,11 +363,6 @@ struct addr_list *sro_ctx_addr_list(void)
 	return &ctx->addr_list;
 }
 
-struct sro_aux_op_ctx *my_sro_aux_op_ctx(void)
-{
-	assert(!sro_ctx_is_aux());
-	return &my_sro_ctx()->aux_op_ctx;
-}
 
 /* Return the handle of the current CPU's SRO context. */
 unsigned int sro_ctx_my_handle(void)

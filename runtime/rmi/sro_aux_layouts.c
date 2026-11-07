@@ -3,6 +3,7 @@
  * SPDX-FileCopyrightText: Copyright TF-RMM Contributors.
  */
 
+#include <dev.h>
 #include <granule.h>
 #include <realm.h>
 #include <rec.h>
@@ -26,6 +27,14 @@ static const struct sro_aux_layout sro_aux_layouts[] = {
 		.destroy_fid = SMC_RMI_REC_DESTROY,
 		.create = rec_create_continue,
 		.release = sro_rec_release
+	},
+	[SRO_OBJECT_HANDLE_TYPE_PDEV] = {
+		.aux_state = GRANULE_STATE_PDEV_AUX,
+		.handle_type = SRO_OBJECT_HANDLE_TYPE_PDEV,
+		.create_fid = SMC_RMI_PDEV_CREATE,
+		.destroy_fid = SMC_RMI_PDEV_DESTROY,
+		.create = pdev_create_continue_ep,
+		.release = sro_pdev_release
 	},
 };
 

@@ -12,8 +12,6 @@
 #include <smc-rmi.h>
 #include <smc.h>
 #include <smmuv3.h>
-#include <sro_aux.h>
-#include <sro_aux_object.h>
 #include <sro_object.h>
 #include <xlat_defs.h>
 
@@ -110,21 +108,6 @@ struct sro_smmu_ctx {
 
 	/* Error condition in case operation fails */
 	unsigned long ret_err;
-};
-
-/*
- * Data structure with the information to continue a PDEV related operation.
- */
-struct sro_pdev_ctx {
-	/* Parameters for PDEV creation */
-	unsigned long flags;
-	unsigned long hb_base;
-	unsigned long pdev_id;
-	uint16_t routing_id;
-	unsigned long id_index;
-	unsigned int rid_base;
-	unsigned int rid_top;
-	unsigned char hash_algo;
 };
 
 struct granule;
@@ -319,13 +302,10 @@ struct sro_context {
 	struct sro_protocol protocol;
 	struct addr_list addr_list;
 	unsigned long range_desc[ADDR_LIST_MAX_RANGES];
-	/* Legacy object adapters retain global pool AUX state until converted. */
-	struct sro_aux_op_ctx aux_op_ctx;
 
 	/* Union with a structure for all the possible SRO commands */
 	union {
 		struct sro_smmu_ctx smmu_ctx;
-		struct sro_pdev_ctx pdev_ctx;
 		struct sro_unmap_ctx unmap_ctx;
 		struct sro_map_ctx map_ctx;
 		struct sro_tracking_ctx tracking_ctx;

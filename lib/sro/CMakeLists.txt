@@ -32,7 +32,6 @@ target_link_libraries(rmm-lib-sro
 target_sources(rmm-lib-sro
     PRIVATE "src/sro.c"
             "src/sro_aux.c"
-            "src/sro_aux_legacy.c"
             "src/sro_aux_object.c"
             "src/sro_context.c")
 

@@ -18,8 +18,9 @@
 #include <sizes.h>
 #include <smc-handler.h>
 #include <smc-rmi.h>
-#include <sro.h>
+#include <sro_aux_object.h>
 #include <sro_context.h>
+#include <status.h>
 #include <string.h>
 #include <utils_def.h>
 
@@ -261,8 +262,6 @@ static unsigned int pdev_get_vdev_range_aux_count(unsigned int max_num_vdevs)
 static unsigned long
 pdev_create_continue_rp(unsigned long pdev_addr, struct rmi_pdev_params *pdev_params);
 
-static void pdev_create_continue_ep(unsigned long fid, struct smc_result *res);
-
 /*
  * smc_pdev_create
  *
@@ -273,7 +272,7 @@ void smc_pdev_create(unsigned long pdev_addr,
 		     unsigned long pdev_params_addr,
 		     struct smc_result *res)
 {
-	struct sro_context *sro;
+	struct pdev *pd;
 	struct granule *gr;
 	struct rmi_pdev_params pdev_params; /* this consumes 4k of stack */
 	bool ns_access_ok;
@@ -315,9 +314,8 @@ void smc_pdev_create(unsigned long pdev_addr,
 	}
 
 	/*
-	 * Granules for the app, one page for stream objects associated with
-	 * this EP PDEV, and enough pages to store cached VDEV ranges for the
-	 * RID span associated with this PDEV. Initiate SRO to get that memory.
+	 * Granules for the app, one page for stream
+	 * objects, and enough pages to cache VDEV ranges for the RID span.
 	 */
 	max_num_vdevs = pdev_get_max_num_vdevs(pdev_params.rid_base,
 						 pdev_params.rid_top);
@@ -342,51 +340,43 @@ void smc_pdev_create(unsigned long pdev_addr,
 		return;
 	}
 
-	ret = sro_ctx_reserve(SMC_RMI_PDEV_CREATE, aux_count * GRANULE_SIZE,
-			      false, false, SMC_RMI_OP_MEM_DONATE);
+	pd = buffer_granule_map_zeroed(gr, SLOT_PDEV);
+	ret = sro_aux_begin(gr, &pd->sro, SMC_RMI_PDEV_CREATE);
 	if (ret != RMI_SUCCESS) {
+		buffer_unmap(pd);
 		granule_unlock(gr);
 		res->x[0] = ret;
 		return;
 	}
 
-	sro = my_sro_ctx();
-	assert(sro != NULL);
-
-
-	/*
-	 * The first step of PDEV_CREATE will be to request memory for
-	 * the aux granules.
-	 */
-	/* Initialize the sro context for the command */
-	sro->pdev_ctx.flags = pdev_params.flags;
-	sro->pdev_ctx.hb_base = pdev_params.hb_base;
-	sro->pdev_ctx.pdev_id = pdev_params.pdev_id;
-	sro->pdev_ctx.routing_id = (uint16_t)pdev_params.routing_id;
-	sro->pdev_ctx.id_index = pdev_params.id_index;
-	sro->pdev_ctx.rid_base = pdev_params.rid_base;
-	sro->pdev_ctx.rid_top = pdev_params.rid_top;
-	sro->pdev_ctx.hash_algo = pdev_params.hash_algo;
-
-	granule_unlock_transition(gr, GRANULE_STATE_PARTIAL);
-
-	sro_aux_op_init_donate(sro, res, pdev_addr,
-			       aux_count,
-			       GRANULE_STATE_PDEV_AUX);
+	/* Snapshot immutable device configuration before requesting AUX pages. */
+	pd->g_pdev = gr;
+	pd->rmi_flags = pdev_params.flags;
+	pd->rmi_hash_algo = pdev_params.hash_algo;
+	pd->max_num_vdevs = max_num_vdevs;
+	pd->dev.bdf = pdev_params.pdev_id;
+	pd->dev.ecam_addr = pdev_params.hb_base;
+	pd->dev.segment_id = (uint16_t)pdev_params.routing_id;
+	pd->dev.cert_slot_id = pdev_params.id_index;
+	pd->dev.rid_base = pdev_params.rid_base;
+	pd->dev.rid_top = pdev_params.rid_top;
+	sro_aux_init_create(&pd->sro, (unsigned int)aux_count, res);
+	buffer_unmap(pd);
+	granule_unlock_transition(gr, GRANULE_STATE_PARTIAL_SRO);
+	res->x[1] = sro_aux_yield();
 }
 
 /*
  * Complete PDEV creation after donation and report the RMI result via @res.
- * The assigned SRO owns the PARTIAL PDEV and its PDEV_AUX pages, keeping
+ * The assigned SRO owns the PARTIAL_SRO PDEV and its PDEV_AUX pages, keeping
  * their fine struct granule objects alive until publication or rollback.
  */
-static void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
+void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
 {
 	struct granule *g_pdev;
 	struct granule *all_aux_granules[MAX_PDEV_PARAM_AUX_GRANULES];
 	uintptr_t *all_aux_granule_pas;
 	struct pdev *pd;
-	struct sro_pdev_ctx *sro_ctx;
 	unsigned long ecam_addr;
 	unsigned long bdf;
 	struct dev_assign_params dparams;
@@ -394,38 +384,21 @@ static void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
 	int rc;
 	unsigned int num_aux_granules;
 	void *aux_mapped_addr;
-	struct sro_context *sro = my_sro_ctx();
 	unsigned int num_app_aux_granules;
 	unsigned int num_vdev_range_aux_granules;
 	unsigned int app_aux_start_idx;
 	unsigned int max_num_vdevs;
 
-	assert(sro != NULL);
 	assert(fid == SMC_RMI_OP_CONTINUE);
 
 	(void)fid;
 
 	/* Ensure all requested aux granules have been transferred */
-	assert(sro->aux_op_ctx.total_transferred ==
-		sro->aux_op_ctx.requested_aux_granules);
+	assert(my_sro_aux_object()->total_transferred ==
+		my_sro_aux_object()->requested_aux_granules);
 
-	sro_ctx = &sro->pdev_ctx;
-	num_aux_granules = (unsigned int)sro->aux_op_ctx.requested_aux_granules;
-	all_aux_granule_pas = sro->aux_op_ctx.aux_granules_pa;
-	max_num_vdevs = pdev_get_max_num_vdevs(sro_ctx->rid_base,
-						 sro_ctx->rid_top);
-	num_vdev_range_aux_granules = pdev_get_vdev_range_aux_count(max_num_vdevs);
-	app_aux_start_idx = PDEV_VDEV_RANGES_AUX_GRANULE_IDX +
-		num_vdev_range_aux_granules;
-
-	if (num_aux_granules < app_aux_start_idx) {
-		smc_rc = RMI_ERROR_INPUT;
-		goto out_restore_pdev_aux_granule_state;
-	}
-
-	num_app_aux_granules = num_aux_granules - app_aux_start_idx;
-	assert(num_app_aux_granules <= ARRAY_SIZE(pd->g_app_aux));
-
+	num_aux_granules = (unsigned int)my_sro_aux_object()->requested_aux_granules;
+	all_aux_granule_pas = my_sro_aux_object()->aux_granules_pa;
 	for (unsigned int i = 0U; i < num_aux_granules; i++) {
 		unsigned long addr = all_aux_granule_pas[i];
 
@@ -436,23 +409,34 @@ static void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
 		assert(granule_unlocked_state(all_aux_granules[i]) == GRANULE_STATE_PDEV_AUX);
 	}
 
-	/* The SRO-owned PARTIAL state pins the fine struct granule. */
-	g_pdev = tr_addr_to_granule(sro->aux_op_ctx.obj_addr);
-	granule_lock(g_pdev, GRANULE_STATE_PARTIAL);
+	/* The SRO-owned PARTIAL_SRO state pins the fine struct granule. */
+	g_pdev = my_sro_aux_object()->g_object;
+	granule_lock(g_pdev, GRANULE_STATE_PARTIAL_SRO);
 
-	pd = buffer_granule_map_zeroed(g_pdev, SLOT_PDEV);
+	pd = buffer_granule_map(g_pdev, SLOT_PDEV);
 	assert(pd != NULL);
 
-	ecam_addr = sro_ctx->hb_base;
-	bdf = sro_ctx->pdev_id;
+	max_num_vdevs = pd->max_num_vdevs;
+	num_vdev_range_aux_granules = pdev_get_vdev_range_aux_count(max_num_vdevs);
+	app_aux_start_idx = PDEV_VDEV_RANGES_AUX_GRANULE_IDX +
+		num_vdev_range_aux_granules;
+
+	/* The initial handler computed this count from the validated parameters. */
+	assert(num_aux_granules >= app_aux_start_idx);
+
+	num_app_aux_granules = num_aux_granules - app_aux_start_idx;
+	assert(num_app_aux_granules <= ARRAY_SIZE(pd->g_app_aux));
+
+	ecam_addr = pd->dev.ecam_addr;
+	bdf = pd->dev.bdf;
 
 	/* Call init routine to initialize device class specific state */
 	dparams.dev_handle = (void *)pd;
-	dparams.rmi_hash_algo = sro_ctx->hash_algo;
-	dparams.cert_slot_id = (uint8_t)sro_ctx->id_index;
+	dparams.rmi_hash_algo = pd->rmi_hash_algo;
+	dparams.cert_slot_id = (uint8_t)pd->dev.cert_slot_id;
 	dparams.bdf = bdf;
 
-	if (PDEV_CATEGORY_FROM_FLAGS(sro_ctx->flags) == RMI_PDEV_ENDPOINT_ACCEL_OFF_CHIP) {
+	if (PDEV_CATEGORY_FROM_FLAGS(pd->rmi_flags) == RMI_PDEV_ENDPOINT_ACCEL_OFF_CHIP) {
 		dparams.has_ide = true;
 		dparams.ecam_addr = ecam_addr;
 	} else {
@@ -499,10 +483,8 @@ static void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
 		/* Initialize PDEV */
 		pdev_comm_init(pd);
 		pd->g_pdev = g_pdev;
-		pd->rmi_flags = sro_ctx->flags;
 		pd->num_vdevs = 0;
 		pd->max_num_vdevs = (uint32_t)max_num_vdevs;
-		pd->rmi_hash_algo = sro_ctx->hash_algo;
 		pd->num_app_aux = num_app_aux_granules;
 		pd->g_stream_aux = all_aux_granules[PDEV_STREAM_AUX_GRANULE_IDX];
 		(void)memcpy((void *)pd->g_vdevs_ranges_aux,
@@ -512,14 +494,6 @@ static void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
 			     (void *)(&all_aux_granules[app_aux_start_idx]),
 			     pd->num_app_aux * sizeof(struct granule *));
 
-		/* Initialize PDEV pcie device */
-		pd->dev.bdf = bdf;
-		pd->dev.segment_id = sro_ctx->routing_id;
-		pd->dev.ecam_addr = ecam_addr;
-		pd->dev.cert_slot_id = sro_ctx->id_index;
-		pd->dev.rid_base = sro_ctx->rid_base;
-		pd->dev.rid_top = sro_ctx->rid_top;
-
 		smc_rc = RMI_SUCCESS;
 	} else {
 		smc_rc = RMI_ERROR_INPUT;
@@ -527,29 +501,16 @@ static void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
 
 	buffer_pdev_app_aux_unmap(aux_mapped_addr, num_app_aux_granules);
 
-	/*
-	 * Unlock and transit the PDEV granule state to GRANULE_STATE_PARTIAL.
-	 */
 	buffer_unmap(pd);
+	/* The terminal handler clears the binding before publishing the PDEV. */
+	granule_unlock(g_pdev);
 
-	if (smc_rc == RMI_SUCCESS) {
-		granule_unlock_transition(g_pdev, GRANULE_STATE_PDEV);
-	} else {
-		granule_unlock(g_pdev);
-	}
-
-out_restore_pdev_aux_granule_state:
 	if (smc_rc != RMI_SUCCESS) {
 		/*
 		 * The command failed, so request the host to reclaim the
 		 * donated memory and return.
 		 */
-		sro_aux_op_start_reclaim(sro, res,
-					 sro->aux_op_ctx.obj_addr,
-					 false,
-					 smc_rc,
-					 sro->aux_op_ctx.total_transferred,
-					 GRANULE_STATE_PDEV_AUX);
+		sro_aux_start_reclaim(res, smc_rc);
 	} else {
 		/* Finish the command with SUCCESS */
 		res->x[0] = smc_rc;
@@ -605,21 +566,20 @@ static unsigned long pdev_create_continue_rp(unsigned long pdev_addr,
 	return RMI_SUCCESS;
 }
 
-void pdev_continue_handler(unsigned long fid, struct smc_result *res)
+void sro_pdev_release(bool created)
 {
-	/* List of handlers that can be invoked from here */
-	const sro_handle_cb sro_callbacks[] = {
-		[SRO_OBJ_MEM_RECLAIM] = sro_aux_op_memory_reclaim,
-		[SRO_OBJ_MEM_DONATE] = sro_aux_op_memory_donate,
-		[SRO_OBJ_CREATE_CONTINUE] = pdev_create_continue_ep,
-		[SRO_OBJ_DESTROY_FINISH] = sro_aux_op_reclaim_finish
-	};
-	struct sro_context *sro = my_sro_ctx();
+	struct granule *g_pdev = my_sro_aux_object()->g_object;
+	struct pdev *pd;
 
-	assert(sro != NULL);
-	assert((size_t)(sro->aux_op_ctx.cb_id) < ARRAY_SIZE(sro_callbacks));
-
-	sro_callbacks[sro->aux_op_ctx.cb_id](fid, res);
+	granule_lock(g_pdev, GRANULE_STATE_PARTIAL_SRO);
+	pd = buffer_granule_map(g_pdev, SLOT_PDEV);
+	sro_aux_finish(&pd->sro);
+	buffer_unmap(pd);
+	if (created) {
+		granule_unlock_transition(g_pdev, GRANULE_STATE_PDEV);
+	} else {
+		granule_unlock_transition_to_delegated(g_pdev);
+	}
 }
 
 /*
@@ -754,7 +714,6 @@ static int copy_vdev_cached_digest(struct vdev *vdev, struct app_data_cfg *app_d
 	assert(false);
 	return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 }
-
 
 static int pdev_dispatch_cmd_ready_rp(struct pdev *pd,
 	struct rmi_dev_comm_enter *enter_args, struct rmi_dev_comm_exit *exit_args)
@@ -1649,7 +1608,7 @@ void smc_pdev_destroy(unsigned long pdev_addr, struct smc_result *res)
 	int rc __unused;
 	struct granule *g_pdev;
 	struct pdev *pd;
-	struct sro_context *sro;
+	struct granule *g_aux[MAX_PDEV_PARAM_AUX_GRANULES];
 	unsigned long ret;
 	size_t num_vdev_range_aux_granules;
 	size_t app_aux_start_idx;
@@ -1675,7 +1634,7 @@ void smc_pdev_destroy(unsigned long pdev_addr, struct smc_result *res)
 	pd = buffer_granule_map(g_pdev, SLOT_PDEV);
 	assert(pd != NULL);
 
-	if ((pd->rmi_state != RMI_PDEV_STATE_STOPPED)) {
+	if ((pd->rmi_state != RMI_PDEV_STATE_STOPPED) || (pd->num_vdevs != 0U)) {
 		buffer_unmap(pd);
 		granule_unlock(g_pdev);
 		res->x[0] = RMI_ERROR_DEVICE;
@@ -1691,7 +1650,7 @@ void smc_pdev_destroy(unsigned long pdev_addr, struct smc_result *res)
 		return;
 	}
 
-	ret = sro_ctx_reserve(SMC_RMI_PDEV_DESTROY, 0UL, false, false, SMC_RMI_OP_MEM_RECLAIM);
+	ret = sro_aux_begin(g_pdev, &pd->sro, SMC_RMI_PDEV_DESTROY);
 	if (ret != RMI_SUCCESS) {
 		buffer_unmap(pd);
 		granule_unlock(g_pdev);
@@ -1708,35 +1667,25 @@ void smc_pdev_destroy(unsigned long pdev_addr, struct smc_result *res)
 	(void)dev_assign_app_delete(&pd->da_app_data);
 
 	/* Memory to reclaim */
-	sro = my_sro_ctx();
-	assert(sro != NULL);
 	num_vdev_range_aux_granules = PDEV_VDEV_RANGE_AUX_COUNT_FROM_SLOT_COUNT(pd->max_num_vdevs);
 	app_aux_start_idx = PDEV_VDEV_RANGES_AUX_GRANULE_IDX +
 		num_vdev_range_aux_granules;
 
-	sro->aux_op_ctx.aux_granules_pa[PDEV_STREAM_AUX_GRANULE_IDX] =
-		tr_granule_addr(pd->g_stream_aux);
+	g_aux[PDEV_STREAM_AUX_GRANULE_IDX] = pd->g_stream_aux;
 	for (unsigned int i = 0U; i < num_vdev_range_aux_granules; i++) {
-		sro->aux_op_ctx.aux_granules_pa[PDEV_VDEV_RANGES_AUX_GRANULE_IDX + i] =
-			tr_granule_addr(pd->g_vdevs_ranges_aux[i]);
+		g_aux[PDEV_VDEV_RANGES_AUX_GRANULE_IDX + i] = pd->g_vdevs_ranges_aux[i];
 	}
 	for (unsigned int i = 0U; i < pd->num_app_aux; i++) {
-		sro->aux_op_ctx.aux_granules_pa[app_aux_start_idx + i] =
-			tr_granule_addr(pd->g_app_aux[i]);
+		g_aux[app_aux_start_idx + i] = pd->g_app_aux[i];
 	}
-	sro->aux_op_ctx.requested_aux_granules = app_aux_start_idx + pd->num_app_aux;
+	sro_aux_init_destroy(&pd->sro, g_aux,
+			     (unsigned int)app_aux_start_idx + pd->num_app_aux, res);
 
 	buffer_unmap(pd);
 
-	granule_unlock_transition(g_pdev, GRANULE_STATE_PARTIAL);
+	granule_unlock_transition(g_pdev, GRANULE_STATE_PARTIAL_SRO);
 
-	/* Inform the host that can request a memory reclaim for the aux granules */
-	sro_aux_op_start_reclaim(sro, res,
-				 pdev_addr,
-				 true,
-				 RMI_SUCCESS,
-				 sro->aux_op_ctx.requested_aux_granules,
-				 GRANULE_STATE_PDEV_AUX);
+	res->x[1] = sro_aux_yield();
 }
 
 /*
@@ -2032,7 +1981,6 @@ void smc_pdev_stream_disconnect(unsigned long pdev1_addr,
 	unsigned long rmi_rc;
 	unsigned char stream_type = RMI_PDEV_STREAM_TYPE_COUNT;
 	unsigned long handle_pdev1_addr;
-
 
 	if (!is_rmi_feat_da_enabled()) {
 		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
