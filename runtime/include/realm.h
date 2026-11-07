@@ -18,6 +18,7 @@
 #include <s2tt.h>
 #include <sarray.h>
 #include <smmuv3.h>
+#include <sro_aux_object.h>
 
 #define REALM_NEW		0U
 #define REALM_ACTIVE		1U
@@ -51,6 +52,9 @@ COMPILER_ASSERT(MAX_RD_AUX_GRANULES >=
 
 /* struct rd is protected by the rd granule lock */
 struct rd {
+	/* Common header for PARTIAL_SRO lookup; protected by the object lock. */
+	struct sro_aux_object sro;
+
 	/*
 	 * 'state_and_count' packs realm state (upper 2 bits) and
 	 * active_rec_count (lower 62 bits) into a single 64-bit word.
@@ -166,6 +170,7 @@ struct rd {
 	/* Incomplete REC-bound operations; protected by the RD lock. */
 	unsigned int num_rec_sros;
 };
+COMPILER_ASSERT(offsetof(struct rd, sro) == 0U);
 COMPILER_ASSERT((U(offsetof(struct rd, measurement)) & 7U) == 0U);
 COMPILER_ASSERT((U(offsetof(struct rd, smmu_cmd_sync.completion)) & 3U) == 0U);
 COMPILER_ASSERT(sizeof(struct rd) <= GRANULE_SIZE);
@@ -237,7 +242,10 @@ static inline bool rd_cas_state_if_count_zero(struct rd *rd,
  * Dispatch a Realm create or destroy SRO continuation using the
  * restored SRO context.
  */
-void realm_continue_handler(unsigned long fid, struct smc_result *res);
+void realm_create_continue(unsigned long fid, struct smc_result *res);
+
+/* Publish the created RD or return it to DELEGATED after final reclaim. */
+void sro_realm_release(bool created);
 
 /*
  * Atomically increments active_rec_count only if the realm state is ACTIVE.

@@ -259,13 +259,6 @@ struct sro_map_ctx {
 	bool rollback;			/* Rollback in progress */
 };
 
-/*
- * Data structure with the information to continue a Realm related operation.
- */
-struct sro_realm_ctx {
-	unsigned long realm_params_addr;
-};
-
 /* PAS transition state for one tracking-metadata page retained across yields. */
 struct sro_tracking_gpi_ctx {
 	struct rmm_el3_gpi_state el3;	/* Current metadata page's EL3 operation. */
@@ -335,7 +328,6 @@ struct sro_context {
 		struct sro_pdev_ctx pdev_ctx;
 		struct sro_unmap_ctx unmap_ctx;
 		struct sro_map_ctx map_ctx;
-		struct sro_realm_ctx realm_ctx;
 		struct sro_tracking_ctx tracking_ctx;
 		struct sro_granule_delegate_ctx granule_delegate_ctx;
 		struct sro_granule_undelegate_ctx granule_undelegate_ctx;
