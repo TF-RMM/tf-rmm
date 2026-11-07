@@ -177,5 +177,8 @@ void host_util_set_cpuid(unsigned int cpuid)
 	assert(cpuid < MAX_CPUS);
 
 	current_cpuid = cpuid;
+#ifndef CBMC
+	host_util_slot_switch(cpuid);
+#endif
 }
 
