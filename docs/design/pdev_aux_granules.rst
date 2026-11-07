@@ -22,11 +22,13 @@ connects a rootport and an endpoint PDEV, so stream information is stored in
 the endpoint (pdev1) stream objects granule. Auxiliary granules are split into:
 
 - A single "stream objects" granule used to store PDEV stream state.
+- Pages of cached device address ranges, sized for the PDEV's RID span.
 - The remaining "app" auxiliary granules used as per-instance memory for the
   device-assignment app instance, as described in :doc:`el0-app`.
 
 PDEV auxiliary granules are tracked in the PDEV structure and are mapped into
-slot buffers as needed. The stream objects granule is mapped through
+slot buffers as needed. All SRO state is embedded in the PDEV owner.
+The stream objects granule is mapped through
 ``SLOT_PDEV_STREAM``. The app auxiliary granules are mapped as a contiguous
 range starting at ``SLOT_PDEV_APP_AUX0``.
 
@@ -39,10 +41,32 @@ During PDEV creation, the auxiliary granules are:
 - Transitioned to the PDEV auxiliary granule state.
 - Zeroed and then recorded in the PDEV structure.
 
-The first auxiliary granule (index 0) is reserved for stream objects and holds
-an array of per-stream entries.
+The first auxiliary granule (index 0) holds the stream entries.
+Cached range pages follow it, starting at index 1.
 
 The remaining auxiliary granules are passed to the device-assignment EL0 app.
+
+************************
+SRO creation and reclaim
+************************
+
+Endpoint PDEV creation and reclaim use the shared AUX SRO framework
+described in :doc:`aux-sro`.
+
+The PDEV Object-bound SRO resides in ``struct sro_aux_object`` within
+``struct pdev``. Endpoint creation snapshots
+the validated parameters in the PDEV and leaves its granule in PARTIAL_SRO state.
+Its continuation, AUX address array and bounded descriptor list are embedded
+in the PDEV. Creation requests only the stream, range and app pages, up to 72
+in total. It uses no global pool entry or SRO storage donation.
+
+The binding stays active until terminal continuation publishes the PDEV.
+Destroy and failed creation keep pending output descriptors in the owner while
+returning AUX pages. A failed Host copy can be retried after any returned page
+has been reused. Only after output drains can final continuation release the
+PDEV granule to DELEGATED.
+
+Rootports have no owned AUX pages and still create and destroy synchronously.
 
 ************************
 PDEV stream interactions
