@@ -57,7 +57,7 @@ void sro_aux_op_reclaim_finish(unsigned long fid, struct smc_result *res)
  * SRO handle callback for RMI_OP_MEM_RECLAIM.
  */
 /* cppcheck-suppress misra-c2012-8.7 */
-void sro_obj_memory_reclaim(unsigned long fid, struct smc_result *res)
+void sro_aux_op_memory_reclaim(unsigned long fid, struct smc_result *res)
 {
 	struct sro_context *sro = my_sro_ctx();
 	unsigned long to_reclaim;
@@ -114,7 +114,7 @@ void sro_obj_memory_reclaim(unsigned long fid, struct smc_result *res)
  * SRO handle callback for RMI_OP_MEM_DONATE during object creation.
  */
 /* cppcheck-suppress misra-c2012-8.7 */
-void sro_obj_memory_donate(unsigned long fid, struct smc_result *res)
+void sro_aux_op_memory_donate(unsigned long fid, struct smc_result *res)
 {
 	struct sro_context *sro = my_sro_ctx();
 	unsigned long donated_granules = 0UL;

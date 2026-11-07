@@ -80,12 +80,12 @@ void sro_aux_op_start_reclaim(struct sro_context *sro,
 /*
  * SRO handle callback for RMI_OP_MEM_RECLAIM.
  */
-void sro_obj_memory_reclaim(unsigned long fid, struct smc_result *res);
+void sro_aux_op_memory_reclaim(unsigned long fid, struct smc_result *res);
 
 /*
  * SRO handle callback for RMI_OP_MEM_DONATE during object creation.
  */
-void sro_obj_memory_donate(unsigned long fid, struct smc_result *res);
+void sro_aux_op_memory_donate(unsigned long fid, struct smc_result *res);
 
 /*
  * Complete an auxiliary-granule flow with the stored error status.

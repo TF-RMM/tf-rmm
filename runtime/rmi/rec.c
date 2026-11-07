@@ -576,8 +576,8 @@ void rec_continue_handler(unsigned long fid, struct smc_result *res)
 {
 	/* List of handlers that can be invoked from here */
 	const sro_handle_cb sro_callbacks[] = {
-		[SRO_OBJ_MEM_RECLAIM] = sro_obj_memory_reclaim,
-		[SRO_OBJ_MEM_DONATE] = sro_obj_memory_donate,
+		[SRO_OBJ_MEM_RECLAIM] = sro_aux_op_memory_reclaim,
+		[SRO_OBJ_MEM_DONATE] = sro_aux_op_memory_donate,
 		[SRO_OBJ_CREATE_CONTINUE] = rec_create_continue,
 		[SRO_OBJ_DESTROY_FINISH] = sro_aux_op_reclaim_finish
 	};
