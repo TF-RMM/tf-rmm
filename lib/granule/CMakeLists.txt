@@ -11,7 +11,7 @@ target_link_libraries(rmm-lib-granule
     PRIVATE rmm-lib-debug
             rmm-lib-rmm_el3_ifc
             rmm-lib-smc
-            rmm-lib-sro_context
+            rmm-lib-sro
             rmm-lib-xlat
             rmm-lib-xlat_low_va)
 

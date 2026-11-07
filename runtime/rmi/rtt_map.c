@@ -1076,7 +1076,7 @@ void data_map_continue_handler(unsigned long fid,
 
 	assert(sro != NULL);
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert(sro->init_command == SMC_RMI_RTT_DATA_MAP);
+	assert(sro->protocol.init_command == SMC_RMI_RTT_DATA_MAP);
 	(void)fid;
 
 	ctx = &sro->map_ctx;
@@ -1946,7 +1946,7 @@ void dev_map_continue_handler(unsigned long fid,
 
 	assert(sro != NULL);
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert(sro->init_command == SMC_RMI_RTT_DEV_MAP);
+	assert(sro->protocol.init_command == SMC_RMI_RTT_DEV_MAP);
 	(void)fid;
 
 	ctx = &sro->map_ctx;

@@ -20,6 +20,7 @@
 #include <smc-handler.h>
 #include <smc-rmi.h>
 #include <smc.h>
+#include <sro.h>
 #include <sro_context.h>
 #include <status.h>
 #include <stdbool.h>

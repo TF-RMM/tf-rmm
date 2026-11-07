@@ -12,6 +12,7 @@
 
 static struct sro_ctx_pool *pool;
 static struct sro_cpu_ctx_ref cpu_sro_ctx[MAX_CPUS];
+/* Spinlock protecting access to the global SRO context pool. */
 static spinlock_t sro_spinlock;
 
 /*
@@ -26,7 +27,7 @@ bool sro_ctx_is_idle(void)
 	assert((pool != NULL) && pool->init);
 	spinlock_acquire(&sro_spinlock);
 	for (unsigned long i = 0UL; i < pool->ctx_count; i++) {
-		if (pool->ctxs[i].state != SRO_STATE_FREE) {
+		if (pool->ctxs[i].protocol.state != SRO_STATE_FREE) {
 			idle = false;
 			break;
 		}
@@ -70,7 +71,7 @@ void sro_ctx_init(uintptr_t va, size_t sz)
 
 	/* Initialize all context states to free */
 	for (unsigned long i = 0UL; i < pool->ctx_count; i++) {
-		pool->ctxs[i].state = SRO_STATE_FREE;
+		pool->ctxs[i].protocol.state = SRO_STATE_FREE;
 	}
 
 	pool->init = true;
@@ -81,8 +82,10 @@ void sro_ctx_reset(void)
 	/* Clear per-CPU context references */
 	(void)memset(cpu_sro_ctx, 0, sizeof(cpu_sro_ctx));
 
-	/* Reset pool pointer so sro_ctx_init() can re-initialize after the
-	 * caller zeroes the backing glob_data memory. */
+	/*
+	 * Reset the pool pointer so sro_ctx_init() can reinitialize it after
+	 * the caller zeroes the backing glob_data memory.
+	 */
 	pool = NULL;
 }
 
@@ -102,26 +105,26 @@ unsigned long sro_ctx_reserve(unsigned long command, unsigned long xfer,
 	unsigned long ret = RMI_BUSY;
 
 	assert((pool != NULL) && pool->init);
-	assert (cpu_sro_ctx[cpuid].ctx == NULL);
+	assert(cpu_sro_ctx[cpuid].ctx == NULL);
 
 	spinlock_acquire(&sro_spinlock);
 
 	for (unsigned long i = 0UL; i < pool->ctx_count; i++) {
-		if (pool->ctxs[i].state == SRO_STATE_FREE) {
+		if (pool->ctxs[i].protocol.state == SRO_STATE_FREE) {
 			cpu_sro_ctx[cpuid].ctx = &pool->ctxs[i];
 			cpu_sro_ctx[cpuid].op_handler = (unsigned int)i;
 			sro_ctx_zero(cpuid);
-			pool->ctxs[i].state = SRO_STATE_RESERVED;
-			pool->ctxs[i].init_command = command;
-			pool->ctxs[i].can_cancel = can_cancel;
-			pool->ctxs[i].is_contig = is_contig;
-			pool->ctxs[i].transfer_req = xfer;
-			pool->ctxs[i].expected_fid = expected_fid;
-			pool->ctxs[i].reclaim_res = SRO_INVALID_RESULT;
+			pool->ctxs[i].protocol.state = SRO_STATE_RESERVED;
+			pool->ctxs[i].protocol.init_command = command;
+			pool->ctxs[i].protocol.can_cancel = can_cancel;
+			pool->ctxs[i].protocol.is_contig = is_contig;
+			pool->ctxs[i].protocol.transfer_req = xfer;
+			pool->ctxs[i].protocol.expected_fid = expected_fid;
+			pool->ctxs[i].protocol.reclaim_res = SRO_INVALID_RESULT;
 
 			ret = RMI_SUCCESS;
 			break;
-		} else if (pool->ctxs[i].state == SRO_STATE_SEALED) {
+		} else if (pool->ctxs[i].protocol.state == SRO_STATE_SEALED) {
 			sealed++;
 		}
 	}
@@ -148,9 +151,9 @@ unsigned int sro_ctx_seal(void)
 	index = current_cpu_ctx->op_handler;
 
 	spinlock_acquire(&sro_spinlock);
-	assert(pool->ctxs[index].state != SRO_STATE_FREE);
+	assert(pool->ctxs[index].protocol.state != SRO_STATE_FREE);
 
-	pool->ctxs[index].state = SRO_STATE_SEALED;
+	pool->ctxs[index].protocol.state = SRO_STATE_SEALED;
 	spinlock_release(&sro_spinlock);
 
 	current_cpu_ctx->ctx = NULL;
@@ -179,12 +182,12 @@ bool sro_ctx_find(unsigned long op_handle)
 
 	}
 
-	if (pool->ctxs[op_handle].state != SRO_STATE_SEALED) {
+	if (pool->ctxs[op_handle].protocol.state != SRO_STATE_SEALED) {
 		ret = false;
 		goto out;
 	}
 
-	pool->ctxs[op_handle].state = SRO_STATE_RESERVED;
+	pool->ctxs[op_handle].protocol.state = SRO_STATE_RESERVED;
 	current_cpu_ctx->ctx = &pool->ctxs[op_handle];
 	current_cpu_ctx->op_handler = (unsigned int)op_handle;
 	ret = true;
@@ -205,6 +208,7 @@ struct sro_context *my_sro_ctx(void)
 	return cpu_sro_ctx[cpuid].ctx;
 }
 
+/* Return the handle of the current CPU's SRO context. */
 unsigned int sro_ctx_my_handle(void)
 {
 	unsigned int cpuid = my_cpuid();
@@ -229,11 +233,24 @@ void sro_ctx_release(void)
 
 	spinlock_acquire(&sro_spinlock);
 
-	assert(pool->ctxs[index].state == SRO_STATE_RESERVED);
+	assert(pool->ctxs[index].protocol.state == SRO_STATE_RESERVED);
 
-	pool->ctxs[index].state = SRO_STATE_FREE;
+	pool->ctxs[index].protocol.state = SRO_STATE_FREE;
 	current_cpu_ctx->ctx = NULL;
 
 	spinlock_release(&sro_spinlock);
 }
 
+
+struct sro_protocol *my_sro_protocol(void)
+{
+	return &my_sro_ctx()->protocol;
+}
+
+struct addr_list *sro_ctx_addr_list(void)
+{
+	struct sro_context *ctx = my_sro_ctx();
+
+	ctx->addr_list.range_desc = ctx->range_desc;
+	return &ctx->addr_list;
+}

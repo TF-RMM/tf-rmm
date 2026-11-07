@@ -661,7 +661,7 @@ void granule_delegate_continue(unsigned long fid,
 	struct sro_granule_delegate_ctx *ctx;
 
 	assert((sro != NULL) && (fid == SMC_RMI_OP_CONTINUE));
-	assert(sro->init_command == SMC_RMI_GRANULE_RANGE_DELEGATE);
+	assert(sro->protocol.init_command == SMC_RMI_GRANULE_RANGE_DELEGATE);
 	(void)fid;
 	ctx = &sro->granule_delegate_ctx;
 
@@ -1174,7 +1174,7 @@ void granule_undelegate_continue(unsigned long fid,
 	struct sro_context *sro __unused = my_sro_ctx();
 
 	assert((sro != NULL) && (fid == SMC_RMI_OP_CONTINUE));
-	assert(sro->init_command == SMC_RMI_GRANULE_RANGE_UNDELEGATE);
+	assert(sro->protocol.init_command == SMC_RMI_GRANULE_RANGE_UNDELEGATE);
 	(void)fid;
 
 	granule_range_undelegate_run(false, res);

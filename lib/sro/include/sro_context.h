@@ -13,6 +13,7 @@
 #include <smc.h>
 #include <smmuv3.h>
 #include <sro_aux.h>
+#include <sro_object.h>
 #include <xlat_defs.h>
 
 /*
@@ -116,17 +117,6 @@ struct sro_smmu_ctx {
 	unsigned long ret_err;
 };
 
-/* State of an SRO context */
-enum sro_state {
-	/* SRO is available */
-	SRO_STATE_FREE,
-
-	/* SRO is in used by a running RMI handler */
-	SRO_STATE_RESERVED,
-
-	/* SRO is reserved after exit to Host */
-	SRO_STATE_SEALED
-};
 
 /*
  * Data structure with the information to continue a PDEV related operation.
@@ -338,53 +328,9 @@ struct sro_granule_undelegate_ctx {
 };
 
 struct sro_context {
-	/* State of this context */
-	enum sro_state state;
-
-	/* Initiating RMI command */
-	unsigned long init_command;
-
-	/* SRO Address List for the ongoing operation */
+	struct sro_protocol protocol;
 	struct addr_list addr_list;
 	unsigned long range_desc[ADDR_LIST_MAX_RANGES];
-
-	/* Whether the command can be cancelled */
-	bool can_cancel;
-
-	/* Whether the donated memory needs to be contiguous */
-	bool is_contig;
-
-	/* The state of the memory associated with donate or reclaim */
-	unsigned long mem_state;
-
-	/* FID of the expected SRO RMI that should be invoked */
-	unsigned long expected_fid;
-
-	/*
-	 * Amount of memory that the handle needs to transfer.
-	 * This is setup by the ongoing SRO command when the context is created
-	 * and automatically updated by RMI_OP_MEM_DONATE/RMI_OP_MEM_RECLAIM
-	 * to ensure we do not request larger transfers than needed.
-	 */
-	unsigned long transfer_req;
-
-	/*
-	 * Keep a copy of the RmiResult for the current reclaim operation
-	 * in case the copy to NS memory fails and we need to retry.
-	 */
-	unsigned long reclaim_res;
-
-	/* Previous expected FID for the reclaim operation */
-	unsigned long prev_exp_fid;
-
-	/* Flags passed by the caller for continue operation */
-	unsigned long flags;
-
-	/*
-	 * Number of `ranges` allowed on the list if list_type is output
-	 * Else the number of valid `ranges` on the list if list_type is input.
-	 */
-	unsigned long range_desc_count;
 
 	/*
 	 * Common state for aux granule transfer handling
@@ -466,7 +412,7 @@ static inline unsigned long rmi_op_donate_req_encode(unsigned long size_bytes,
 /*
  * Returns the number of `ranges` entries in the list which can be utilized by the callback.
  */
-static inline unsigned long sro_ctx_range_desc_count(const struct sro_context *sro)
+static inline unsigned long sro_ctx_range_desc_count(const struct sro_protocol *sro)
 {
 	assert(sro != NULL);
 	return sro->range_desc_count;
@@ -549,6 +495,10 @@ bool sro_ctx_find(unsigned long op_handle);
  * Return a pointer to the SRO context currently assigned to the calling CPU.
  */
 struct sro_context *my_sro_ctx(void);
+
+/* Protocol and address-list storage for the currently assigned operation. */
+struct sro_protocol *my_sro_protocol(void);
+struct addr_list *sro_ctx_addr_list(void);
 
 /*
  * Return the global pool index (handle) of the SRO context currently

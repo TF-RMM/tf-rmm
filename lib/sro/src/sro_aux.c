@@ -68,7 +68,7 @@ void sro_obj_memory_reclaim(unsigned long fid, struct smc_result *res)
 	(void)fid;
 
 	to_reclaim = MIN(sro->aux_op_ctx.requested_aux_granules,
-			sro_ctx_range_desc_count(sro));
+			sro_ctx_range_desc_count(&sro->protocol));
 
 	for (unsigned long i = 0UL; i < to_reclaim; i++) {
 		bool ret __unused;
@@ -91,7 +91,7 @@ void sro_obj_memory_reclaim(unsigned long fid, struct smc_result *res)
 
 	/* RmiResult with RmiResultDataIncomplete */
 	res->x[0] = pack_return_code_incomplete(
-			RMI_OP_MEM_REQ_NONE, SRO_CAN_CANCEL_FLAG(sro));
+			RMI_OP_MEM_REQ_NONE, SRO_CAN_CANCEL_FLAG(&sro->protocol));
 
 	if (sro->aux_op_ctx.requested_aux_granules == 0UL) {
 		/* All granules added to the reclaim list */
@@ -189,12 +189,12 @@ void sro_obj_memory_donate(unsigned long fid, struct smc_result *res)
 
 		 /* RmiResult with RmiResultDataIncomplete */
 		res->x[0] = pack_return_code_incomplete(
-				RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(sro));
+				RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(&sro->protocol));
 
 		/* RmiOpMemDonateReq */
 		res->x[2] = rmi_op_donate_req_encode(
 					pending * GRANULE_SIZE,
-					SRO_CONTIG_FLAG(sro),
+					SRO_CONTIG_FLAG(&sro->protocol),
 					RMI_OP_MEM_DELEGATED);
 
 		sro->aux_op_ctx.cb_id = SRO_OBJ_MEM_DONATE;
@@ -203,7 +203,7 @@ void sro_obj_memory_donate(unsigned long fid, struct smc_result *res)
 
 		/* RmiResult with RmiResultDataIncomplete */
 		res->x[0] = pack_return_code_incomplete(
-				RMI_OP_MEM_REQ_NONE, SRO_CAN_CANCEL_FLAG(sro));
+				RMI_OP_MEM_REQ_NONE, SRO_CAN_CANCEL_FLAG(&sro->protocol));
 
 		res->x[2] = 0UL;
 
@@ -234,10 +234,10 @@ void sro_aux_op_init_donate(struct sro_context *sro,
 	ctx->obj_addr = obj_addr;
 
 	res->x[0] = pack_return_code_incomplete(
-			RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(sro));
+			RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(&sro->protocol));
 	res->x[2] = (INPLACE(RMI_OP_DONATE_BLK_SIZE, RMI_PAGE_L3) |
 		     INPLACE(RMI_OP_DONATE_BLK_COUNT, ctx->requested_aux_granules) |
-		     INPLACE(RMI_OP_DONATE_MEM_CONTIG, SRO_CONTIG_FLAG(sro)) |
+		     INPLACE(RMI_OP_DONATE_MEM_CONTIG, SRO_CONTIG_FLAG(&sro->protocol)) |
 		     INPLACE(RMI_OP_DONATE_MEM_STATE, RMI_OP_MEM_DELEGATED));
 	res->x[1] = sro_ctx_seal();
 }
@@ -278,7 +278,7 @@ void sro_aux_op_start_reclaim(struct sro_context *sro,
 
 	/* RmiResult with RmiResultDataIncomplete */
 	res->x[0] = pack_return_code_incomplete(
-			RMI_OP_MEM_REQ_RECLAIM, SRO_CAN_CANCEL_FLAG(sro));
+			RMI_OP_MEM_REQ_RECLAIM, SRO_CAN_CANCEL_FLAG(&sro->protocol));
 	res->x[1] = 0UL;
 	res->x[2] = 0UL;
 

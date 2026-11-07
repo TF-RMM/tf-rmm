@@ -9,6 +9,7 @@
 #include <dev_assign_layout.h>
 #include <smc-rmi.h>
 #include <smc.h>
+#include <sro.h>
 #include <stdbool.h>
 
 /*
@@ -21,10 +22,6 @@ COMPILER_ASSERT(MAX_SRO_AUX_GRANULES >= MAX_REC_AUX_GRANULES);
 COMPILER_ASSERT(MAX_SRO_AUX_GRANULES >= MAX_PDEV_PARAM_AUX_GRANULES);
 
 struct sro_context;
-
-/* Prototype of the handles to use for SRO operations */
-/* cppcheck-suppress misra-c2012-2.3 */
-typedef void (*sro_handle_cb)(unsigned long fid, struct smc_result *res);
 
 enum sro_obj_cb_id {
 	SRO_OBJ_MEM_RECLAIM,

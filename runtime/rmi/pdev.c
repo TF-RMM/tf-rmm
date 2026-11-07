@@ -18,6 +18,7 @@
 #include <sizes.h>
 #include <smc-handler.h>
 #include <smc-rmi.h>
+#include <sro.h>
 #include <sro_context.h>
 #include <string.h>
 #include <utils_def.h>
