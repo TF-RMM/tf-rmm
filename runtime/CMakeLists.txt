@@ -115,6 +115,7 @@ target_sources(rmm-runtime
             "rmi/arch_dev.c"
             "rmi/run.c"
             "rmi/sro.c"
+            "rmi/sro_aux_layouts.c"
             "rmi/sro_smmu.c"
             "rmi/vdev.c"
             "rmi/version.c")

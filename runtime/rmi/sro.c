@@ -7,7 +7,6 @@
 #include <dev.h>
 #include <granule_sro.h>
 #include <realm.h>
-#include <rec.h>
 #include <smc-handler.h>
 #include <smc-rmi.h>
 #include <smc.h>
@@ -34,8 +33,6 @@ static struct rmi_handles sro_handles[] = {
 	SRO_HANDLE(PDEV_DESTROY, pdev_continue_handler),
 	SRO_HANDLE(REALM_CREATE, realm_continue_handler),
 	SRO_HANDLE(REALM_DESTROY, realm_continue_handler),
-	SRO_HANDLE(REC_CREATE, rec_continue_handler),
-	SRO_HANDLE(REC_DESTROY, rec_continue_handler),
 	SRO_HANDLE(PSMMU_ACTIVATE, smmu_continue_handler),
 	SRO_HANDLE(PSMMU_DEACTIVATE, smmu_continue_handler),
 	SRO_HANDLE(PSMMU_ST_L2_CREATE, smmu_continue_handler),

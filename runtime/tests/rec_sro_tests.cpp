@@ -27,6 +27,7 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 #include <test_helpers.h>
+#include <tracking_region.h>
 #include <utils_def.h>
 }
 
@@ -51,6 +52,7 @@ static unsigned long encode_addr_desc(uintptr_t base, unsigned long count,
 static bool delegate_range(uintptr_t start, uintptr_t end)
 {
 	struct smc_result res = {};
+
 	uintptr_t cur = start;
 
 	while (cur < end) {
@@ -66,36 +68,36 @@ static bool delegate_range(uintptr_t start, uintptr_t end)
 	return true;
 }
 
+#define INITIAL_AUX_BATCH 1U
+
 struct test_realm {
 	uintptr_t rd;
 	uintptr_t rec;
 	uintptr_t rec_params;
 	uintptr_t addr_list;  /* NS granule for address descriptor list */
+	uintptr_t initial_aux[INITIAL_AUX_BATCH];
 };
 
-/*
- * Set up a minimal context for donation tests. smc_rec_create only reserves
- * an SRO context and stores addresses; it validates the Realm during
- * OP_CONTINUE. These tests stop before that phase, so no Realm is required.
- */
+/* Create a NEW Realm through RMI and prepare host inputs for REC_CREATE. */
 static bool create_test_context(struct test_realm *r)
 {
-	r->rd = test_helpers_allocate_granules(1);
+	struct rmi_test_realm realm;
+
+	rmi_test_realm_prepare(&realm);
+	rmi_test_realm_create(&realm);
+	r->rd = realm.rd;
+	r->addr_list = realm.addr_list;
 	r->rec = test_helpers_allocate_granules(1);
 	r->rec_params = test_helpers_allocate_granules(1);
-	r->addr_list = test_helpers_allocate_granules(1);
+	(void)memset((void *)r->rec_params, 0, sizeof(struct rmi_rec_params));
 
 	/* smc_rec_create requires the rec granule to be DELEGATED */
-	if (!delegate_range(r->rec, r->rec + GRANULE_SIZE)) {
-		return false;
-	}
-
-	return true;
+	return delegate_range(r->rec, r->rec + GRANULE_SIZE);
 }
 
 /*
  * Initiate RMI_REC_CREATE which returns INCOMPLETE requesting aux donation.
- * Returns the SRO handle and donate_req on success.
+ * Donate one ordinary AUX page and return the handle and remaining request.
  */
 static bool initiate_rec_create(struct test_realm *r,
 				unsigned long *handle,
@@ -116,6 +118,20 @@ static bool initiate_rec_create(struct test_realm *r,
 	}
 
 	*handle = res.x[1];
+	/* Accept one ordinary AUX page before the test supplies the remainder. */
+	uintptr_t base = test_helpers_allocate_granules(INITIAL_AUX_BATCH);
+
+	CHECK_EQUAL(MAX_REC_AUX_GRANULES * GRANULE_SIZE, RMI_OP_DONATE_TRANSFER_SIZE(res.x[2]));
+	for (unsigned int i = 0U; i < INITIAL_AUX_BATCH; i++) {
+		r->initial_aux[i] = base + i * GRANULE_SIZE;
+		CHECK_TRUE(delegate_range(r->initial_aux[i],
+					  r->initial_aux[i] + GRANULE_SIZE));
+		((unsigned long *)r->addr_list)[i] = encode_addr_desc(r->initial_aux[i],
+								  1UL, RMI_OP_MEM_DELEGATED);
+	}
+	smc_op_mem_donate(*handle, r->addr_list, INITIAL_AUX_BATCH, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(INITIAL_AUX_BATCH, res.x[1]);
 	*donate_req = res.x[2];
 	return true;
 }
@@ -144,7 +160,7 @@ TEST_GROUP(rec_sro_tests) {
 		destroy_realm = {};
 		destroy_rec = {};
 		test_helpers_init();
-		test_helpers_rmm_start(false);
+		test_helpers_rmm_start(true);
 		host_util_set_cpuid(0U);
 		test_helpers_expect_assert_fail(false);
 	}
@@ -171,10 +187,22 @@ TEST_GROUP(rec_sro_tests) {
 };
 
 /*
- * TC1: Happy path - donate exactly MAX_REC_AUX_GRANULES with CNT=1.
- *      The donation phase should complete and request OP_CONTINUE.
- *      Stop before OP_CONTINUE to isolate the donation handshake. The
- *      realm_sro_tests lifecycle test covers completion with real apps.
+ * TC1: Complete the REC AUX donation phase.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that donating the requested AUX pages makes REC creation ready for
+ *   continuation.
+ *
+ * Method:
+ *   Create a Realm through RMI, start REC creation and donate one AUX page.
+ *   Donate the remaining requested pages using one descriptor per page.
+ *
+ * Expected results:
+ *   Every descriptor is consumed. Donation returns RMI_INCOMPLETE with
+ *   RMI_OP_MEM_REQ_NONE.
  */
 TEST(rec_sro_tests, rec_create_sro_happy_path)
 {
@@ -205,6 +233,7 @@ TEST(rec_sro_tests, rec_create_sro_happy_path)
 	}
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, realm.addr_list, requested_count, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -219,10 +248,23 @@ TEST(rec_sro_tests, rec_create_sro_happy_path)
 }
 
 /*
- * TC2: Submit more descriptors than MAX_REC_AUX_GRANULES
- *      with CNT=0. Zero-count entries are silently skipped by RMM,
- *      so no granules are donated. RMM returns INCOMPLETE requesting
- *      another DONATE round with the full count still pending.
+ * TC2: Skip excess zero-count donation descriptors.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that extra descriptors with CNT=0 do not consume pages or reduce
+ *   the outstanding donation request.
+ *
+ * Method:
+ *   Start REC creation in a real Realm and donate one AUX page. Submit more
+ *   descriptors than the remaining requested count, with CNT=0 in every
+ *   descriptor.
+ *
+ * Expected results:
+ *   Donation returns RMI_INCOMPLETE with zero descriptors consumed and the
+ *   unchanged DONATE request.
  */
 TEST(rec_sro_tests, rec_create_sro_zero_count_oob)
 {
@@ -249,6 +291,7 @@ TEST(rec_sro_tests, rec_create_sro_zero_count_oob)
 	}
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, realm.addr_list, oob_count, &res);
 
 	/*
@@ -266,11 +309,23 @@ TEST(rec_sro_tests, rec_create_sro_zero_count_oob)
 }
 
 /*
- * TC3: Submit a mix of valid (CNT=1) and zero-count (CNT=0) entries.
- *      Zero-count entries are silently skipped, so only the valid
- *      entries contribute granules. With the last entry zero-count
- *      the donation comes up one short, and RMM requests 1 more via
- *      DONATE.
+ * TC3: Accept valid entries alongside a zero-count descriptor.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that only nonzero descriptor counts contribute to the AUX
+ *   donation.
+ *
+ * Method:
+ *   Start REC creation and donate one AUX page. Submit the remaining
+ *   requested number of descriptors, using CNT=1 except for a final CNT=0
+ *   entry.
+ *
+ * Expected results:
+ *   All nonzero entries are consumed. The operation returns RMI_INCOMPLETE
+ *   and requests one more AUX page.
  */
 TEST(rec_sro_tests, rec_create_sro_mixed_zero_and_valid_count)
 {
@@ -298,6 +353,7 @@ TEST(rec_sro_tests, rec_create_sro_mixed_zero_and_valid_count)
 	}
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, realm.addr_list, list_count, &res);
 
 	/*
@@ -314,10 +370,21 @@ TEST(rec_sro_tests, rec_create_sro_mixed_zero_and_valid_count)
 }
 
 /*
- * TC4: Donate more total memory than requested (transfer_req exceeded).
- *      Each entry has CNT=2, so each descriptor covers 2 * GRANULE_SIZE.
- *      Submitting as many entries as RMM requested doubles the total
- *      memory transferred, exceeding transfer_req.
+ * TC4: Reject donations larger than the requested transfer.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that descriptor counts cannot exceed the outstanding AUX transfer
+ *   size.
+ *
+ * Method:
+ *   Start REC creation and donate one AUX page. Submit as many descriptors as
+ *   the remaining requested page count, with CNT=2 in every descriptor.
+ *
+ * Expected results:
+ *   Donation returns RMI_ERROR_INPUT.
  */
 TEST(rec_sro_tests, rec_create_sro_transfer_exceeds_request)
 {
@@ -342,6 +409,7 @@ TEST(rec_sro_tests, rec_create_sro_transfer_exceeds_request)
 	}
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, realm.addr_list, list_count, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -349,9 +417,24 @@ TEST(rec_sro_tests, rec_create_sro_transfer_exceeds_request)
 }
 
 /*
- * TC5: First donated granule is not in delegated but the range describes it
- *      as delegated. RMM should detect this mismatch and trigger reclaim
- *      and return error.
+ * TC5: Retry donation after an undelegated first donor.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that an invalid first donor preserves the donation contract and
+ *   allows corrected input.
+ *
+ * Method:
+ *   Start REC creation in a real Realm and donate one AUX page. Submit NS
+ *   pages described as delegated, then delegate those pages and retry the
+ *   same list.
+ *
+ * Expected results:
+ *   The invalid donation returns RMI_ERROR_INPUT with zero entries consumed.
+ *   The corrected donation consumes every entry and returns RMI_INCOMPLETE
+ *   with RMI_OP_MEM_REQ_NONE.
  */
 TEST(rec_sro_tests, rec_create_sro_first_granule_not_delegated)
 {
@@ -374,24 +457,37 @@ TEST(rec_sro_tests, rec_create_sro_first_granule_not_delegated)
 	}
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, realm.addr_list, requested_count, &res);
 
-	/*
-	 * The first granule is NS (not delegated), so rec_create_request_aux_mem
-	 * should call rec_start_memory_reclaim -> return INCOMPLETE with RECLAIM.
-	 */
-	return_code_t rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
-	unsigned long mem_req = EXTRACT(RMI_OP_MEM_REQ, res.x[0]);
-	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, mem_req);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	CHECK_TRUE(delegate_range(aux_base, aux_base + requested_count * GRANULE_SIZE));
+	smc_op_mem_donate(handle, realm.addr_list, requested_count, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(requested_count, res.x[1]);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 }
 
 /*
- * TC5b: A middle (non-first) entry in the donation list is not in delegated
- *       state. RMM partially accepts entries 0..k-1, stops at entry k, and
- *       requests more granules via DONATE. The subsequent batch then starts
- *       with a non-delegated granule, causing rec_create_request_aux_mem to
- *       call rec_start_memory_reclaim -> INCOMPLETE + RECLAIM.
+ * TC6: Retain an accepted prefix when a later donor is invalid.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that partial donation progress survives a later invalid donor and
+ *   accepts corrected input.
+ *
+ * Method:
+ *   Start REC creation and donate one AUX page. Submit a delegated page
+ *   followed by an NS page. Retry with an invalid first donor, then delegate
+ *   that donor and retry again.
+ *
+ * Expected results:
+ *   The first batch accepts one entry and requests the remainder. The invalid
+ *   retry returns RMI_ERROR_INPUT with zero entries consumed. The corrected
+ *   retry accepts one entry and updates the remaining donation request.
  */
 TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 {
@@ -428,6 +524,7 @@ TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 	}
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, realm.addr_list, requested_count, &res);
 
 	/*
@@ -444,9 +541,8 @@ TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 	CHECK_EQUAL(requested_count - 1UL, remaining);
 
 	/*
-	 * Send a single non-delegated granule as the next batch. This hits
-	 * the i==0 failure path in rec_create_request_aux_mem, which calls
-	 * rec_start_memory_reclaim -> INCOMPLETE + RECLAIM.
+	 * Send a single non-delegated granule as the next batch, then
+	 * correct its state and retry without losing the accepted prefix.
 	 */
 	uintptr_t bad_granule = test_helpers_allocate_granules(1);
 	/* Do NOT delegate bad_granule - it stays in NS state */
@@ -454,15 +550,31 @@ TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 
 	smc_op_mem_donate(handle, realm.addr_list, 1, &res);
 
-	rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
-	mem_req = EXTRACT(RMI_OP_MEM_REQ, res.x[0]);
-	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, mem_req);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	CHECK_TRUE(delegate_range(bad_granule, bad_granule + GRANULE_SIZE));
+	smc_op_mem_donate(handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(1UL, res.x[1]);
+	CHECK_EQUAL((remaining == 1UL) ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_DONATE,
+		    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 }
 
 /*
- * TC6: Invalid (bogus) handle passed to OP_MEM_DONATE.
- *      Should return RMI_ERROR_INPUT.
+ * TC7: Reject an invalid donation handle.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that donation requires a valid operation handle.
+ *
+ * Method:
+ *   Start REC creation in a real Realm. Prepare a delegated donor and call
+ *   smc_op_mem_donate() with handle 0xDEADBEEF.
+ *
+ * Expected results:
+ *   Donation returns RMI_ERROR_INPUT.
  */
 TEST(rec_sro_tests, rec_create_sro_invalid_handle)
 {
@@ -482,6 +594,7 @@ TEST(rec_sro_tests, rec_create_sro_invalid_handle)
 	addr_list[0] = encode_addr_desc(aux_base, 1UL, RMI_OP_MEM_DELEGATED);
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(bad_handle, realm.addr_list, 1, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -489,8 +602,21 @@ TEST(rec_sro_tests, rec_create_sro_invalid_handle)
 }
 
 /*
- * TC7: Send OP_CONTINUE when OP_MEM_DONATE is expected (wrong FID sequence).
- *      The SRO dispatch should return RMI_ERROR_INPUT.
+ * TC8: Reject continuation while creation still needs donation.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that REC creation enforces its expected donation phase.
+ *
+ * Method:
+ *   Start REC creation, donate one AUX page and call smc_op_continue() while
+ *   further AUX pages are still requested.
+ *
+ * Expected results:
+ *   Continuation returns RMI_ERROR_INPUT and clears the handle result
+ *   register.
  */
 TEST(rec_sro_tests, rec_create_sro_wrong_fid_sequence)
 {
@@ -506,6 +632,7 @@ TEST(rec_sro_tests, rec_create_sro_wrong_fid_sequence)
 	 * Send OP_CONTINUE instead.
 	 */
 	struct smc_result res = {};
+
 	smc_op_continue(handle, 0UL, &res);
 
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
@@ -513,9 +640,23 @@ TEST(rec_sro_tests, rec_create_sro_wrong_fid_sequence)
 }
 
 /*
- * TC8: Incremental donation - donate one granule at a time, each time the
- *      SRO flow should request remaining and eventually transition to
- *      CONTINUE.
+ * TC9: Donate REC AUX pages one at a time.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that each accepted page reduces the outstanding donation request
+ *   by one.
+ *
+ * Method:
+ *   Start REC creation and donate one AUX page. Supply each remaining
+ *   requested page in a separate donation call and inspect every response.
+ *
+ * Expected results:
+ *   Each call consumes one entry and returns RMI_INCOMPLETE. DONATE reports
+ *   the remaining count until the final page changes the memory request to
+ *   NONE.
  */
 TEST(rec_sro_tests, rec_create_sro_incremental_donation)
 {
@@ -533,6 +674,7 @@ TEST(rec_sro_tests, rec_create_sro_incremental_donation)
 
 	unsigned long *addr_list = (unsigned long *)realm.addr_list;
 	struct smc_result res = {};
+
 	unsigned long donated_so_far = 0;
 
 	for (unsigned long batch = 0; batch < requested_count; batch++) {
@@ -570,9 +712,20 @@ TEST(rec_sro_tests, rec_create_sro_incremental_donation)
 }
 
 /*
- * TC9: Unaligned list address passed to OP_MEM_DONATE.
- *      The list_addr must be 8-byte aligned. Passing an odd address
- *      should return RMI_ERROR_INPUT.
+ * TC10: Reject an unaligned donation list.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify alignment validation for the donation descriptor list.
+ *
+ * Method:
+ *   Start REC creation and donate one AUX page. Call smc_op_mem_donate() with
+ *   the NS list address offset by three bytes.
+ *
+ * Expected results:
+ *   Donation returns RMI_ERROR_INPUT.
  */
 TEST(rec_sro_tests, rec_create_sro_unaligned_list_addr)
 {
@@ -587,6 +740,7 @@ TEST(rec_sro_tests, rec_create_sro_unaligned_list_addr)
 	uintptr_t unaligned_addr = realm.addr_list + 3;
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, unaligned_addr, 1, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -594,9 +748,22 @@ TEST(rec_sro_tests, rec_create_sro_unaligned_list_addr)
 }
 
 /*
- * TC10: Donate with list_count=0.
- *       Returns INCOMPLETE with the previous donate request so the
- *       host can retry.
+ * TC11: Preserve the donation request for an empty list.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate().
+ *
+ * Aim:
+ *   Verify that a zero-entry donation makes no progress and preserves the
+ *   transfer request.
+ *
+ * Method:
+ *   Start REC creation, donate one AUX page and call smc_op_mem_donate() with
+ *   list_count=0.
+ *
+ * Expected results:
+ *   Donation returns RMI_INCOMPLETE with zero entries consumed,
+ *   RMI_OP_MEM_REQ_DONATE and the unchanged transfer descriptor.
  */
 TEST(rec_sro_tests, rec_create_sro_zero_list_count)
 {
@@ -608,6 +775,7 @@ TEST(rec_sro_tests, rec_create_sro_zero_list_count)
 	CHECK_TRUE(initiate_rec_create(&realm, &handle, &donate_req));
 
 	struct smc_result res = {};
+
 	smc_op_mem_donate(handle, realm.addr_list, 0, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -619,7 +787,7 @@ TEST(rec_sro_tests, rec_create_sro_zero_list_count)
 }
 
 /* ================================================================
- * Helper: trigger reclaim by donating a single non-delegated granule
+ * Helper: trigger reclaim by donating a PA without active tracking
  * after successfully donating 'good_count' delegated granules.
  *
  * On return the SRO context is in the reclaim phase. The handle
@@ -630,10 +798,12 @@ TEST(rec_sro_tests, rec_create_sro_zero_list_count)
  * ================================================================
  */
 static unsigned long trigger_reclaim(struct test_realm *r,
-				     unsigned long *handle)
+				     unsigned long *handle,
+				     unsigned long *error)
 {
 	unsigned long donate_req = 0;
 	struct smc_result res = {};
+
 	return_code_t rc;
 	unsigned long mem_req;
 
@@ -666,29 +836,47 @@ static unsigned long trigger_reclaim(struct test_realm *r,
 	mem_req = EXTRACT(RMI_OP_MEM_REQ, res.x[0]);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE, mem_req);
 
-	/*
-	 * Now send a non-delegated granule as the next batch.
-	 * This triggers the i==0 failure path -> rec_start_memory_reclaim.
-	 */
-	uintptr_t bad = test_helpers_allocate_granules(1);
+	/* A first-donor tracking error aborts and reclaims earlier donations. */
+	unsigned int region_pages = (unsigned int)(tracking_region_get_size() / GRANULE_SIZE);
+	uintptr_t bad = test_helpers_allocate_granules_aligned(region_pages);
+
+	CHECK_EQUAL(RMI_SUCCESS, tracking_region_set_tracking(bad,
+			RMI_MEM_CATEGORY_CONVENTIONAL, RMI_TRACKING_NONE));
 	addr_list[0] = encode_addr_desc(bad, 1UL, RMI_OP_MEM_DELEGATED);
 
 	smc_op_mem_donate(*handle, r->addr_list, 1, &res);
+	CHECK_EQUAL(RMI_SUCCESS, tracking_region_set_tracking(bad,
+			RMI_MEM_CATEGORY_CONVENTIONAL, RMI_TRACKING_FINE));
+	*error = pack_return_code_level_addr(RMI_ERROR_TRACKING, 0U, bad);
 	rc = unpack_return_code(res.x[0]);
 	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
 
 	mem_req = EXTRACT(RMI_OP_MEM_REQ, res.x[0]);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, mem_req);
 
-	return good_count;
+	return good_count + INITIAL_AUX_BATCH;
 }
 
 /*
- * TC11: Full reclaim in a single batch after donation failure.
- *       Donate (requested-1) granules, trigger reclaim, then issue
- *       smc_op_mem_reclaim with a buffer large enough to hold all
- *       entries. After reclaim completes, OP_CONTINUE finishes the
- *       SRO flow.
+ * TC12: Reclaim accepted AUX pages after a tracking error.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_mem_reclaim(),
+ *   smc_op_continue().
+ *
+ * Aim:
+ *   Verify that a donation tracking error rolls back accepted pages and
+ *   preserves the terminal error.
+ *
+ * Method:
+ *   Start REC creation, donate all but one requested AUX page and attempt to
+ *   donate a page from an untracked region. Restore tracking, reclaim the
+ *   accepted pages in one batch and continue.
+ *
+ * Expected results:
+ *   The failed donation requests RECLAIM. Reclamation reaches
+ *   RMI_OP_MEM_REQ_NONE, and continuation returns the original
+ *   RMI_ERROR_TRACKING with the failing address.
  */
 TEST(rec_sro_tests, rec_create_sro_reclaim_single_batch)
 {
@@ -696,11 +884,13 @@ TEST(rec_sro_tests, rec_create_sro_reclaim_single_batch)
 	CHECK_TRUE(create_test_context(&realm));
 
 	unsigned long handle = 0;
-	unsigned long reclaimed = trigger_reclaim(&realm, &handle);
+	unsigned long error;
+	unsigned long reclaimed = trigger_reclaim(&realm, &handle, &error);
 	CHECK_TRUE(reclaimed > 0UL);
 
 	/* Reclaim all entries in one smc_op_mem_reclaim call */
 	struct smc_result res = {};
+
 	smc_op_mem_reclaim(handle, realm.addr_list, reclaimed, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -708,8 +898,10 @@ TEST(rec_sro_tests, rec_create_sro_reclaim_single_batch)
 	/* res.x[1] is the number of descriptors written */
 	CHECK_TRUE(res.x[1] >= 1UL);
 
-	unsigned long mem_req = EXTRACT(RMI_OP_MEM_REQ, res.x[0]);
-	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, mem_req);
+
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(error, res.x[0]);
 }
 
 /* ================================================================
@@ -741,26 +933,18 @@ static void drain_reclaim(unsigned long handle,
 {
 	unsigned long remaining = total;
 	unsigned long verified = 0UL;
+	bool seen[MAX_REC_AUX_GRANULES] = {};
 	struct smc_result res = {};
 
 	CHECK_TRUE(ALIGNED(ns_buf, GRANULE_SIZE));
 	CHECK_TRUE(batch_size > 0UL);
+	CHECK_TRUE(total <= MAX_REC_AUX_GRANULES);
 
 	while (remaining > 0UL) {
-		unsigned long batch = MIN(batch_size, remaining);
-		smc_op_mem_reclaim(handle, ns_buf, batch, &res);
+		smc_op_mem_reclaim(handle, ns_buf, batch_size, &res);
 
 		return_code_t rc = unpack_return_code(res.x[0]);
 		CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
-
-		unsigned long mem_req =
-			EXTRACT(RMI_OP_MEM_REQ, res.x[0]);
-
-		if (remaining > batch) {
-			CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, mem_req);
-		} else {
-			CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, mem_req);
-		}
 
 		/* Verify the descriptors written to ns_buf */
 		unsigned long num_descs = res.x[1];
@@ -783,6 +967,8 @@ static void drain_reclaim(unsigned long handle,
 
 				for (unsigned long e = 0UL; e < total; e++) {
 					if ((unsigned long)expected_pa[e] == pa) {
+						CHECK_FALSE(seen[e]);
+						seen[e] = true;
 						found = true;
 						break;
 					}
@@ -792,28 +978,55 @@ static void drain_reclaim(unsigned long handle,
 			}
 		}
 
-		remaining -= batch;
+		remaining = total - verified;
+		CHECK_EQUAL((remaining == 0UL) ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_RECLAIM,
+			    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		CHECK_TRUE(num_descs > 0UL);
 	}
 
 	CHECK_EQUAL(total, verified);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_01: Unaligned REC address → RMI_ERROR_INPUT (no SRO).
- * ----------------------------------------------------------------
+/*
+ * TC13: Reject an unaligned REC address.
+ *
+ * Public APIs tested:
+ *   smc_rec_destroy().
+ *
+ * Aim:
+ *   Verify alignment validation before starting REC destruction.
+ *
+ * Method:
+ *   Call smc_rec_destroy() with a newly allocated granule address offset by
+ *   one byte.
+ *
+ * Expected results:
+ *   Destruction returns RMI_ERROR_INPUT.
  */
 TEST(rec_sro_tests, rec_destroy_invalid_address)
 {
 	uintptr_t unaligned = test_helpers_allocate_granules(1U) + 1U;
 	struct smc_result res = {};
+
 	smc_rec_destroy(unaligned, &res);
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_02: Granule is in DELEGATED state, not REC.
- *                the REC state lookup fails → RMI_ERROR_INPUT.
- * ----------------------------------------------------------------
+/*
+ * TC14: Reject destruction of a delegated granule.
+ *
+ * Public APIs tested:
+ *   smc_rec_destroy().
+ *
+ * Aim:
+ *   Verify that REC destruction requires a granule in REC state.
+ *
+ * Method:
+ *   Allocate and delegate a granule, then pass its address to
+ *   smc_rec_destroy() without creating a REC.
+ *
+ * Expected results:
+ *   Destruction returns RMI_ERROR_INPUT.
  */
 TEST(rec_sro_tests, rec_destroy_granule_not_in_rec_state)
 {
@@ -821,15 +1034,27 @@ TEST(rec_sro_tests, rec_destroy_granule_not_in_rec_state)
 	CHECK_TRUE(delegate_range(delegated_pa, delegated_pa + GRANULE_SIZE));
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(delegated_pa, &res);
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_03: REC is currently running (refcount != 0).
- *                the REC has a nonzero reference count →
- *                RMI_ERROR_REC.
- * ----------------------------------------------------------------
+/*
+ * TC15: Reject destruction of a REC with an active reference.
+ *
+ * Public APIs tested:
+ *   smc_rec_destroy().
+ *
+ * Aim:
+ *   Verify that a busy REC cannot enter the destruction protocol.
+ *
+ * Method:
+ *   Create a Realm and REC through RMI. Hold one REC granule reference to
+ *   model a running REC, attempt destruction and release the simulated
+ *   reference.
+ *
+ * Expected results:
+ *   Destruction returns RMI_ERROR_REC.
  */
 TEST(rec_sro_tests, rec_destroy_busy_rec)
 {
@@ -851,18 +1076,25 @@ TEST(rec_sro_tests, rec_destroy_busy_rec)
 	granule_unlock(g_rec);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_04: Happy path — destroy a REC that has
- *                MAX_REC_AUX_GRANULES aux granules.
+/*
+ * TC16: Destroy a REC and reclaim all AUX pages in one batch.
  *
- *  smc_rec_destroy  → INCOMPLETE + RECLAIM + handle
- *  OP_MEM_RECLAIM   → INCOMPLETE + NONE   (all in one batch)
- *  OP_CONTINUE      → RMI_SUCCESS
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
  *
- *  After the sequence:
- *   • the REC granule is in DELEGATED state.
- *   • every auxiliary granule is in DELEGATED state.
- * ----------------------------------------------------------------
+ * Aim:
+ *   Verify the complete destruction sequence and the final states of the REC
+ *   and its AUX granules.
+ *
+ * Method:
+ *   Create a Realm and REC through RMI. Start destruction, check the REC
+ *   state, reclaim all recorded AUX pages with sufficient output capacity and
+ *   continue.
+ *
+ * Expected results:
+ *   Destruction returns RMI_INCOMPLETE with a RECLAIM request and leaves the
+ *   REC in PARTIAL_SRO. Continuation succeeds after reclamation, and the REC
+ *   and all AUX pages are DELEGATED.
  */
 TEST(rec_sro_tests, rec_destroy_single_batch_reclaim)
 {
@@ -870,6 +1102,7 @@ TEST(rec_sro_tests, rec_destroy_single_batch_reclaim)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -877,19 +1110,17 @@ TEST(rec_sro_tests, rec_destroy_single_batch_reclaim)
 	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM,
 		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 
-	/* REC granule is in PARTIAL state during the SRO flow */
-	CHECK_EQUAL(GRANULE_STATE_PARTIAL,
+	/* REC granule is in PARTIAL_SRO state during the SRO flow */
+	CHECK_EQUAL(GRANULE_STATE_PARTIAL_SRO,
 		    (unsigned long)granule_unlocked_state(tr_find_fine_granule(rec_pa)));
 
 	unsigned long handle = res.x[1];
-	/* handle is the pool index; 0 is a valid first-slot handle */
 
-	/* Reclaim all aux granules in one call */
-	smc_op_mem_reclaim(handle, ns_buf, destroy_rec.num_aux, &res);
-	rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
-	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE,
-		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	/* The Object-bound handle identifies the REC and its SRO type. */
+
+	/* Return all live-object AUX; the SRO state remains in the REC. */
+	drain_reclaim(handle, ns_buf, destroy_rec.num_aux,
+		      MAX_REC_AUX_GRANULES, destroy_rec.aux);
 
 	/* Finish */
 	smc_op_continue(handle, 0UL, &res);
@@ -907,21 +1138,32 @@ TEST(rec_sro_tests, rec_destroy_single_batch_reclaim)
 	}
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_05: Multi-batch reclaim — reclaim one aux granule per
- *                OP_MEM_RECLAIM call.
+/*
+ * TC17: Reclaim REC AUX pages across multiple calls.
  *
- *  smc_rec_destroy  → INCOMPLETE + RECLAIM + handle
- *  OP_MEM_RECLAIM×N → interleaved RECLAIM / NONE responses
- *  OP_CONTINUE      → RMI_SUCCESS
- * ----------------------------------------------------------------
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that destruction retains progress when the output holds only one
+ *   descriptor.
+ *
+ * Method:
+ *   Create a real REC with non-consecutive AUX pages to prevent descriptor
+ *   coalescing. Start destruction and reclaim one descriptor per call,
+ *   checking every returned page before continuing.
+ *
+ * Expected results:
+ *   Each batch returns one expected page and requests RECLAIM until the final
+ *   batch requests NONE. Continuation returns RMI_SUCCESS.
  */
 TEST(rec_sro_tests, rec_destroy_multi_batch_reclaim)
 {
-	uintptr_t rec_pa = create_rec_for_destroy(&destroy_realm, &destroy_rec);
+	uintptr_t rec_pa = create_rec_for_destroy(&destroy_realm, &destroy_rec, true);
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -938,12 +1180,22 @@ TEST(rec_sro_tests, rec_destroy_multi_batch_reclaim)
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_06: Bogus handle passed to OP_MEM_RECLAIM while a
- *                genuine reclaim is in progress on a different handle.
- *                sro_ctx_find() fails → RMI_ERROR_INPUT.
- *                The genuine handle is unaffected.
- * ----------------------------------------------------------------
+/*
+ * TC18: Reject an invalid reclaim handle and retain the real operation.
+ *
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that an invalid handle does not disrupt a pending destruction.
+ *
+ * Method:
+ *   Start destruction of a real REC. Attempt reclamation with handle
+ *   0xDEADBEEF, then reclaim using the genuine handle and continue.
+ *
+ * Expected results:
+ *   The invalid handle returns RMI_ERROR_INPUT. All AUX pages remain
+ *   reclaimable through the genuine handle, and continuation succeeds.
  */
 TEST(rec_sro_tests, rec_destroy_reclaim_invalid_handle)
 {
@@ -951,6 +1203,7 @@ TEST(rec_sro_tests, rec_destroy_reclaim_invalid_handle)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 	unsigned long real_handle = res.x[1];
 
@@ -967,13 +1220,24 @@ TEST(rec_sro_tests, rec_destroy_reclaim_invalid_handle)
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_07: Unaligned NS output buffer in OP_MEM_RECLAIM.
+/*
+ * TC19: Retry reclamation after an unaligned output address.
  *
- *  Alignment check fires before any granule transition →
- *  RMI_ERROR_INPUT; no entries are written and the SRO context
- *  remains in reclaim state so a valid retry succeeds.
- * ----------------------------------------------------------------
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify output alignment validation and recovery of the pending reclaim
+ *   operation.
+ *
+ * Method:
+ *   Start destruction of a real REC. Attempt reclamation with an NS buffer
+ *   offset by three bytes, then reclaim through the aligned buffer and
+ *   continue.
+ *
+ * Expected results:
+ *   The unaligned call returns RMI_ERROR_INPUT. The aligned retry returns all
+ *   expected AUX pages, and continuation succeeds.
  */
 TEST(rec_sro_tests, rec_destroy_reclaim_unaligned_output)
 {
@@ -981,6 +1245,7 @@ TEST(rec_sro_tests, rec_destroy_reclaim_unaligned_output)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 	unsigned long handle = res.x[1];
 
@@ -998,12 +1263,24 @@ TEST(rec_sro_tests, rec_destroy_reclaim_unaligned_output)
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_08: Tracking state does not gate an NS output buffer.
+/*
+ * TC20: Use architectural NS access for the reclaim output.
  *
- *  Architectural NS access is authoritative, so the tracking granule
- *  is not consulted when copying the output list.
- * ----------------------------------------------------------------
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that the output buffer tracking state does not override
+ *   architectural NS accessibility.
+ *
+ * Method:
+ *   Create a real REC and delegate a separate output buffer while leaving it
+ *   architecturally NS. Destroy the REC, reclaim through that buffer and
+ *   continue.
+ *
+ * Expected results:
+ *   Reclamation returns every expected AUX page through the delegated buffer,
+ *   and continuation returns RMI_SUCCESS.
  */
 TEST(rec_sro_tests, rec_destroy_reclaim_ignores_output_tracking_state)
 {
@@ -1011,26 +1288,38 @@ TEST(rec_sro_tests, rec_destroy_reclaim_ignores_output_tracking_state)
 
 	/* Give the buffer a non-NS tracking state. */
 	uintptr_t bad_buf = test_helpers_allocate_granules(1U);
+
 	CHECK_TRUE(delegate_range(bad_buf, bad_buf + GRANULE_SIZE));
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 	unsigned long handle = res.x[1];
 
-	smc_op_mem_reclaim(handle, bad_buf,
-			   (unsigned long)destroy_rec.num_aux, &res);
-	return_code_t rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
-	CHECK_EQUAL(1UL, res.x[1]);
+	drain_reclaim(handle, bad_buf, destroy_rec.num_aux,
+		      destroy_rec.num_aux, destroy_rec.aux);
 
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_09: Wrong FID — host issues OP_CONTINUE when
- *                OP_MEM_RECLAIM is expected.
- * ----------------------------------------------------------------
+/*
+ * TC21: Reject continuation before REC AUX reclamation.
+ *
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that destruction enforces reclamation before terminal
+ *   continuation.
+ *
+ * Method:
+ *   Start destruction of a real REC and call smc_op_continue() while RECLAIM
+ *   is expected. Then reclaim all AUX pages and retry continuation.
+ *
+ * Expected results:
+ *   Premature continuation returns RMI_ERROR_INPUT. Reclamation remains
+ *   available, and the final continuation succeeds.
  */
 TEST(rec_sro_tests, rec_destroy_wrong_fid_continue_before_reclaim)
 {
@@ -1038,6 +1327,7 @@ TEST(rec_sro_tests, rec_destroy_wrong_fid_continue_before_reclaim)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 	unsigned long handle = res.x[1];
 
@@ -1052,21 +1342,31 @@ TEST(rec_sro_tests, rec_destroy_wrong_fid_continue_before_reclaim)
 	 * The context is still alive — proceed with the correct
 	 * reclaim sequence.
 	 */
-	smc_op_mem_reclaim(handle, ns_buf,
-			   (unsigned long)destroy_rec.num_aux, &res);
-	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	drain_reclaim(handle, ns_buf, destroy_rec.num_aux,
+		      destroy_rec.num_aux, destroy_rec.aux);
 	res = {};
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_10: OP_CANCEL is rejected because REC_DESTROY is
- *                non-cancellable (can_cancel == false).
+/*
+ * TC22: Reject cancellation of REC destruction.
  *
- *  smc_op_cancel() returns RMI_ERROR_INPUT; the SRO context remains
- *  sealed so the reclaim sequence can still be completed.
- * ----------------------------------------------------------------
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_cancel(), smc_op_mem_reclaim(),
+ *   smc_op_continue().
+ *
+ * Aim:
+ *   Verify that REC destruction remains non-cancellable and can finish after
+ *   a cancellation attempt.
+ *
+ * Method:
+ *   Start destruction of a real REC, attempt cancellation, then reclaim all
+ *   expected AUX pages and continue.
+ *
+ * Expected results:
+ *   Cancellation returns RMI_ERROR_INPUT. The original operation remains
+ *   usable, and terminal continuation returns RMI_SUCCESS.
  */
 TEST(rec_sro_tests, rec_destroy_cancel_not_allowed)
 {
@@ -1074,6 +1374,7 @@ TEST(rec_sro_tests, rec_destroy_cancel_not_allowed)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 	unsigned long handle = res.x[1];
 
@@ -1090,16 +1391,25 @@ TEST(rec_sro_tests, rec_destroy_cancel_not_allowed)
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DESTROY_11: Partial reclaim with an oversized batch.
+/*
+ * TC23: Accept reclaim capacity above the descriptor-list limit.
  *
- *  The output buffer is a single 4 KB granule.  ADDR_LIST_MAX_RANGES
- *  caps the number of entries per call; when the caller requests more
- *  than available the framework clamps list_count automatically and
- *  returns INCOMPLETE + RECLAIM until the tail is exhausted.
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
  *
- *  Pass ADDR_LIST_MAX_RANGES + 1 as the count to verify the clamping path.
- * ----------------------------------------------------------------
+ * Aim:
+ *   Verify that an oversized output capacity is bounded by the address-list
+ *   limit.
+ *
+ * Method:
+ *   Start destruction of a real REC. Reclaim with capacity
+ *   ADDR_LIST_MAX_RANGES + 1, validate the returned AUX addresses and
+ *   continue.
+ *
+ * Expected results:
+ *   Reclamation returns the expected AUX pages without rejecting the
+ *   oversized capacity. The final memory request is NONE, and continuation
+ *   succeeds.
  */
 TEST(rec_sro_tests, rec_destroy_reclaim_oversized_batch_clamped)
 {
@@ -1107,32 +1417,36 @@ TEST(rec_sro_tests, rec_destroy_reclaim_oversized_batch_clamped)
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 	unsigned long handle = res.x[1];
 
-	/*
-	 * Request more than ADDR_LIST_MAX_RANGES in a single call.
-	 * The framework silently clamps list_count to ADDR_LIST_MAX_RANGES.
-	 * The REC's auxiliary pages fit in the clamped list, so mem_req
-	 * transitions to NONE immediately.
-	 */
-	smc_op_mem_reclaim(handle, ns_buf,
-			   ADDR_LIST_MAX_RANGES + 1UL, &res);
-	return_code_t rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
-	CHECK_TRUE(res.x[1] >= 1UL); /* clamped path returned ≥1 descriptor */
-	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE,
-		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	drain_reclaim(handle, ns_buf, destroy_rec.num_aux,
+		      ADDR_LIST_MAX_RANGES + 1UL, destroy_rec.aux);
 
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
 /*
- * Copy one descriptor through a delegated output buffer, leaving the remaining
- * entries pending. Retry through an ordinary NS buffer and complete reclaim.
- * Non-consecutive AUX pages prevent descriptor coalescing, exercising the
- * memmove of pending entries with a REC created through RMI.
+ * TC24: Preserve pending descriptors after copying a prefix.
+ *
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify retention of remaining reclaim descriptors after a partial output
+ *   copy.
+ *
+ * Method:
+ *   Create a real REC with non-consecutive AUX pages. Destroy it, copy one
+ *   descriptor through a delegated but architecturally NS buffer, then copy
+ *   the remaining descriptors through an ordinary NS buffer and continue.
+ *
+ * Expected results:
+ *   The first call returns one descriptor and requests RECLAIM. The next call
+ *   returns all remaining descriptors and requests NONE; continuation
+ *   succeeds.
  */
 TEST(rec_sro_tests, rec_destroy_reclaim_pending_entries_memmove)
 {
@@ -1141,11 +1455,13 @@ TEST(rec_sro_tests, rec_destroy_reclaim_pending_entries_memmove)
 
 	/* A delegated granule must not prevent architectural NS access. */
 	uintptr_t bad_buf = test_helpers_allocate_granules(1U);
+
 	CHECK_TRUE(delegate_range(bad_buf, bad_buf + GRANULE_SIZE));
 
 	uintptr_t ns_buf = test_helpers_allocate_granules(1U); /* stays in NS state */
 
 	struct smc_result res = {};
+
 	smc_rec_destroy(rec_pa, &res);
 
 	return_code_t rc = unpack_return_code(res.x[0]);
@@ -1170,10 +1486,9 @@ TEST(rec_sro_tests, rec_destroy_reclaim_pending_entries_memmove)
 	rc = unpack_return_code(res.x[0]);
 	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
 	CHECK_EQUAL(destroy_rec.num_aux - 1U, res.x[1]);
-	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE,
-		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 
-	/* Finish the destroy after reclaiming every auxiliary page. */
+	/* Step 6: finish the destroy */
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }

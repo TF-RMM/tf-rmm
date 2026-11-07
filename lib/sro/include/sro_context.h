@@ -66,15 +66,6 @@
 #define SRO_SMMU_RANGES		3U
 
 /*
- * Data structure with the information to continue a REC related operation.
- */
-struct sro_rec_ctx {
-	/* Parameters for REC creation */
-	unsigned long rd_addr;
-	unsigned long rec_params_addr;
-};
-
-/*
  * Data structures with the information to continue a SMMU related operation.
  */
 struct smmuv3_dev;
@@ -340,7 +331,6 @@ struct sro_context {
 
 	/* Union with a structure for all the possible SRO commands */
 	union {
-		struct sro_rec_ctx rec_ctx;
 		struct sro_smmu_ctx smmu_ctx;
 		struct sro_pdev_ctx pdev_ctx;
 		struct sro_unmap_ctx unmap_ctx;

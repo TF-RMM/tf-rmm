@@ -162,6 +162,9 @@ struct rd {
 	 * LFA policy for the Realm.
 	 */
 	unsigned int lfa_policy;
+
+	/* Incomplete REC-bound operations; protected by the RD lock. */
+	unsigned int num_rec_sros;
 };
 COMPILER_ASSERT((U(offsetof(struct rd, measurement)) & 7U) == 0U);
 COMPILER_ASSERT((U(offsetof(struct rd, smmu_cmd_sync.completion)) & 3U) == 0U);

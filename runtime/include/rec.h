@@ -22,6 +22,7 @@
 #include <simd.h>
 #include <sizes.h>
 #include <smc-rmi.h>
+#include <sro_aux_object.h>
 #include <timers.h>
 #include <utils_def.h>
 
@@ -90,7 +91,7 @@ COMPILER_ASSERT((sizeof(struct pmu_state) * MAX_TOTAL_PLANES) <= REC_PMU_SIZE);
 #define REC_SYSREGS_SIZE	(REC_SYSREGS_PAGES * SZ_4K)
 
 /* Number of aux granules pages per REC to be used */
-#define REC_NUM_PAGES		(1U)
+#define REC_NUM_PAGES		1U
 #endif /* CBMC */
 
 /* Type of REC pending operation. */
@@ -312,8 +313,13 @@ struct rec_rd_rec_lock_set {
 };
 
 struct rec { /* NOLINT: Suppressing optin.performance.Padding as fields are in logical order */
+	/* Common header for PARTIAL_SRO lookup; protected by the object lock. */
+	struct sro_aux_object sro;
+
 	struct granule *g_rec;	/* the granule in which this REC lives */
 	unsigned long mpidr;	/* MPIDR assigned by the Host */
+	/* Host flags retained until successful creation measures the saved inputs. */
+	unsigned long create_flags;
 	bool runnable;
 
 	unsigned int pending_op; /* Type of COMPLETE operation pending */
@@ -379,6 +385,7 @@ struct rec { /* NOLINT: Suppressing optin.performance.Padding as fields are in l
 	 * Common values across all RECs in a Realm.
 	 */
 	struct {
+		/* Parent RD retained from creation begin through final REC release. */
 		struct granule *g_rd;
 		unsigned long cached_rsi_feature_reg0;
 		bool pmu_enabled;
@@ -420,6 +427,7 @@ struct rec { /* NOLINT: Suppressing optin.performance.Padding as fields are in l
 	/* GIC Owner plane id */
 	unsigned int gic_owner;
 };
+COMPILER_ASSERT(offsetof(struct rec, sro) == 0U);
 COMPILER_ASSERT(sizeof(struct rec) <= GRANULE_SIZE);
 
 /*
@@ -582,7 +590,9 @@ void emulate_stage2_data_abort(struct rmi_rec_exit *rec_exit,
 void rec_set_pending_op(struct rec *rec, unsigned int pending_op);
 void rec_update_pending_op(struct rec *rec, unsigned int pending_op);
 unsigned long realm_vtcr(struct rd *rd);
-void rec_continue_handler(unsigned long fid, struct smc_result *res);
+void rec_create_continue(unsigned long fid, struct smc_result *res);
+/* Complete a REC SRO, releasing its retained parent when needed. */
+void sro_rec_release(bool created);
 
 #endif /* __ASSEMBLER__ */
 #endif /* REC_H */

@@ -55,11 +55,13 @@ void smc_realm_activate(unsigned long rd_addr, struct smc_result *res)
 	rd = buffer_granule_map(g_rd, SLOT_RD);
 	assert(rd != NULL);
 
-	if (get_rd_state_locked(rd) == REALM_NEW) {
+	if (get_rd_state_locked(rd) != REALM_NEW) {
+		ret = RMI_ERROR_REALM;
+	} else if (rd->num_rec_sros != 0U) {
+		ret = RMI_BLOCKED;
+	} else {
 		set_rd_state(rd, REALM_ACTIVE);
 		ret = RMI_SUCCESS;
-	} else {
-		ret = RMI_ERROR_REALM;
 	}
 	buffer_unmap(rd);
 

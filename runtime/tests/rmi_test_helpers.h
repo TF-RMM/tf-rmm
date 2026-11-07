@@ -94,40 +94,43 @@ static inline unsigned int rmi_test_complete_create(struct smc_result res,
 {
 	unsigned long handle = res.x[1];
 	unsigned long *descs = (unsigned long *)list;
-	unsigned int count;
+	unsigned int total = 0U;
 
-	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
-	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE,
-		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
-	CHECK_EQUAL(RMI_PAGE_L3,
-		    (unsigned long)EXTRACT(RMI_OP_DONATE_BLK_SIZE, res.x[2]));
-	count = (unsigned int)EXTRACT(RMI_OP_DONATE_BLK_COUNT, res.x[2]);
-	CHECK_TRUE((count > 0U) && (count <= capacity));
+	do {
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE,
+			    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		CHECK_EQUAL(RMI_PAGE_L3,
+			    (unsigned long)EXTRACT(RMI_OP_DONATE_BLK_SIZE, res.x[2]));
+		unsigned int count = (unsigned int)EXTRACT(RMI_OP_DONATE_BLK_COUNT, res.x[2]);
 
-	for (unsigned int i = 0U; i < count; i++) {
-		aux[i] = allocate(1U);
-		rmi_test_delegate(aux[i], 1U);
-		descs[i] = INPLACE(RMI_ADDR_RDESC_4K_SZ, RMI_PAGE_L3) |
-			   INPLACE(RMI_ADDR_RDESC_4K_CNT, 1UL) |
-			   INPLACE(RMI_ADDR_RDESC_4K_ADDR, aux[i] >> GRANULE_SHIFT) |
-			   INPLACE(RMI_ADDR_RDESC_4K_ST, RMI_OP_MEM_DELEGATED);
-		if (separated && ((i + 1U) < count)) {
-			(void)allocate(1U);
+		CHECK_TRUE((count > 0U) && (total + count <= capacity));
+		for (unsigned int i = 0U; i < count; i++) {
+			aux[total + i] = allocate(1U);
+			rmi_test_delegate(aux[total + i], 1U);
+			descs[i] = INPLACE(RMI_ADDR_RDESC_4K_SZ, RMI_PAGE_L3) |
+				   INPLACE(RMI_ADDR_RDESC_4K_CNT, 1UL) |
+				   INPLACE(RMI_ADDR_RDESC_4K_ADDR,
+					   aux[total + i] >> GRANULE_SHIFT) |
+				   INPLACE(RMI_ADDR_RDESC_4K_ST, RMI_OP_MEM_DELEGATED);
+			if (separated) {
+				(void)allocate(1U);
+			}
 		}
-	}
-
-	res = {};
-	smc_op_mem_donate(handle, list, count, &res);
-	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		res = {};
+		smc_op_mem_donate(handle, list, count, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(count, res.x[1]);
+		total += count;
+	} while (EXTRACT(RMI_OP_MEM_REQ, res.x[0]) == RMI_OP_MEM_REQ_DONATE);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE,
 		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
-	CHECK_EQUAL(count, res.x[1]);
 
 	/* Direct handler calls need the fresh result registers supplied by dispatch. */
 	res = {};
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
-	return count;
+	return total;
 }
 
 /* Create a prepared Realm through RMI, with optional gaps between AUX pages. */
@@ -169,8 +172,11 @@ static inline void rmi_test_reclaim(unsigned long handle, uintptr_t list,
 {
 	struct smc_result res = {};
 
-	smc_op_mem_reclaim(handle, list, capacity, &res);
-	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	do {
+		smc_op_mem_reclaim(handle, list, capacity, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_TRUE(res.x[1] > 0UL);
+	} while (EXTRACT(RMI_OP_MEM_REQ, res.x[0]) == RMI_OP_MEM_REQ_RECLAIM);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE,
 		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 	res = {};
