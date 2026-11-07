@@ -84,3 +84,9 @@ int glob_data_lfa_disallow_put(void)
 	ASSERT(false, "glob_data_lfa_disallow_put");
 	return 0;
 }
+
+unsigned long *glob_data_get_sro_object_count(void)
+{
+	ASSERT(false, "glob_data_get_sro_object_count");
+	return NULL;
+}

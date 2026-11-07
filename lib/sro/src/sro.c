@@ -6,7 +6,9 @@
 #include <addr_list.h>
 #include <assert.h>
 #include <sro.h>
+#include <sro_aux_object.h>
 #include <sro_context.h>
+#include <sro_private.h>
 #include <status.h>
 #include <utils_def.h>
 
@@ -29,6 +31,11 @@ void sro_dispatch(unsigned long fid, sro_handle_cb callback,
 	callback(fid, res);
 
 	return_code = unpack_return_code(res->x[0]);
+
+	if ((fid == SMC_RMI_OP_MEM_DONATE) && (return_code.status == RMI_ERROR_INPUT)) {
+		/* Keep the donation contract so the Host can retry rejected input. */
+		return;
+	}
 
 	if (return_code.status == RMI_INCOMPLETE) {
 		unsigned long mem_op = return_code.data.incomplete.mem;
@@ -94,7 +101,8 @@ void sro_mem_donate(unsigned long list_addr, unsigned long list_count,
 {
 	struct sro_protocol *sro = my_sro_protocol();
 	struct addr_list *list = sro_ctx_addr_list();
-	unsigned int capacity = (unsigned int)ADDR_LIST_MAX_RANGES;
+	unsigned int capacity = sro_ctx_is_aux() ? MAX_SRO_AUX_GRANULES :
+		(unsigned int)ADDR_LIST_MAX_RANGES;
 	unsigned long list_offset;
 	unsigned long total_mem = 0UL;
 	unsigned long mem_req = RMI_OP_MEM_REQ_NONE;
@@ -190,7 +198,8 @@ void sro_mem_reclaim(unsigned long list_addr, unsigned long list_count,
 	unsigned long list_offset;
 	struct sro_protocol *sro = my_sro_protocol();
 	struct addr_list *list = sro_ctx_addr_list();
-	unsigned int capacity = (unsigned int)ADDR_LIST_MAX_RANGES;
+	unsigned int capacity = sro_ctx_is_aux() ? MAX_SRO_AUX_GRANULES :
+		(unsigned int)ADDR_LIST_MAX_RANGES;
 	bool ret;
 
 	assert(sro != NULL);

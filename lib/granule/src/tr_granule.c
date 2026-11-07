@@ -846,6 +846,7 @@ static unsigned int tr_granule_lock_order(unsigned char state)
 	case GRANULE_STATE_RD_AUX:
 		return 13U;
 	case GRANULE_STATE_PARTIAL:
+	case GRANULE_STATE_PARTIAL_SRO:
 		return 14U;
 	default:
 		assert(false);

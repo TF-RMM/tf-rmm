@@ -43,6 +43,9 @@ struct glob_data {
 	uintptr_t sro_ctxs_va;
 	uintptr_t sro_ctxs_sz;
 
+	/* Unfinished Object-bound SROs, independent of the global pool. */
+	unsigned long sro_object_count;
+
 	/* Memory for VMID bitmap */
 	unsigned long vmid_bitmap[VMID_ARRAY_LONG_SIZE];
 
@@ -81,6 +84,7 @@ enum rmm_state glob_data_get_rmm_state(void);
 bool glob_data_transition_rmm_state(enum rmm_state expected,
 				    enum rmm_state new_state);
 uintptr_t glob_data_get_sro_ctx_va(size_t *alloc_size);
+unsigned long *glob_data_get_sro_object_count(void);
 unsigned long glob_data_get_fw_img_sequence(void);
 
 /*

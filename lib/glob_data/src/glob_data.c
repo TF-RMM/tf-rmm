@@ -141,6 +141,16 @@ uintptr_t glob_data_get_sro_ctx_va(size_t *alloc_size)
 
 }
 
+unsigned long *glob_data_get_sro_object_count(void)
+{
+	if (glob == NULL) {
+		ERROR("Global data not initialized\n");
+		return NULL;
+	}
+
+	return &glob->sro_object_count;
+}
+
 unsigned long glob_data_get_fw_img_sequence(void)
 {
 	if (glob == NULL) {
@@ -232,6 +242,7 @@ uintptr_t glob_data_init(struct glob_data *gl)
 
 	/* Initialize RMM state */
 	new_gl->rmm_state = RMM_STATE_INIT;
+	new_gl->sro_object_count = 0UL;
 
 	new_gl->glob_data_pa = buf_pa;
 	new_gl->glob_data_va = va;

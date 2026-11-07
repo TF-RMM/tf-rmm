@@ -26,6 +26,7 @@ enum buffer_slot {
 	SLOT_REC,
 	SLOT_REC2,		/* Some commands access two REC granules at a time*/
 	SLOT_REC_TARGET,	/* Target REC for interrupts */
+	SLOT_SRO_OBJECT,	/* Object-bound SRO owner, mapped for one RMI call */
 	SLOT_REC_AUX0,		/* Reserve slots for max rec auxiliary granules
 				 * so that all of them can be mapped at once.
 				 * If the max aux granules is 0, no slots will

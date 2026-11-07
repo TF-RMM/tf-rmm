@@ -42,6 +42,7 @@
  * - GRANULE_STATE_PSMMU_ST_L2
  * - GRANULE_STATE_RD_AUX
  * - GRANULE_STATE_PARTIAL
+ * - GRANULE_STATE_PARTIAL_SRO
  *
  * The following locking rules must be followed:
  *
@@ -68,7 +69,7 @@
  *    5. `INTERNAL`
  *    6. `PSMMU_ST_L2`
  *    7. `RD_AUX`
- *    8. `PARTIAL`
+ *    8. `PARTIAL` and `PARTIAL_SRO`
  *
  * 5. Granules in the same `internal` state must be locked in the order defined
  *    below for that specific state.
@@ -269,7 +270,14 @@
 /* RD_AUX - Realm Descriptor auxiliary granule (internal) */
 #define GRANULE_STATE_RD_AUX		14U
 
-#define GRANULE_STATE_LAST		GRANULE_STATE_RD_AUX
+/*
+ * PARTIAL_SRO - An RMM-owned object with struct sro_aux_object at offset zero.
+ * The common record identifies its type before any object-specific access.
+ * Unlike PARTIAL, this state never describes memory undergoing a PAS change.
+ */
+#define GRANULE_STATE_PARTIAL_SRO	15U
+
+#define GRANULE_STATE_LAST		GRANULE_STATE_PARTIAL_SRO
 
 /*
  * struct granule bit fields:

@@ -9,6 +9,9 @@
 #include <status.h>
 #include <utils_def.h>
 
+#define SRO_CONTIG_FLAG(_sro) \
+	(((_sro)->is_contig) ? RMI_OP_MEM_CONTIG : RMI_OP_MEM_NON_CONTIG)
+
 /*
  * Return an auxiliary granule owned by this SRO to DELEGATED. Its auxiliary
  * state pins fine metadata until this transition, including while SET_TRACKING
