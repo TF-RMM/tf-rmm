@@ -36,6 +36,7 @@
 #define SRO_OBJECT_HANDLE_TYPE_REC	UL(2)
 #define SRO_OBJECT_HANDLE_TYPE_PDEV	UL(3)
 #define SRO_OBJECT_HANDLE_TYPE_VDEV	UL(4)
+#define SRO_OBJECT_HANDLE_TYPE_PSMMU	UL(5)
 
 /*
  * An Object-bound SRO binding. Zero initialization leaves it idle.

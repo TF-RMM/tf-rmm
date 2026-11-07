@@ -11,6 +11,7 @@
 #include <sro_context.h>
 #include <sro_smmu.h>
 #include <status.h>
+#include <string.h>
 #include <xlat_defs.h>
 
 /*
@@ -60,6 +61,60 @@ void smc_psmmu_info(unsigned long psmmu_ptr, unsigned long info_ptr,
 	res->x[0] = RMI_SUCCESS;
 }
 
+/* Begin an Object-bound SRO while holding the PSMMU lock. */
+static unsigned long psmmu_sro_begin(struct smmuv3_dev *smmu, unsigned long psmmu_ptr,
+				     unsigned long command,
+				     unsigned long transfer, const struct psmmu_params *params)
+{
+	bool activating = command == SMC_RMI_PSMMU_ACTIVATE;
+	bool l2 = (command == SMC_RMI_PSMMU_ST_L2_CREATE) ||
+		  (command == SMC_RMI_PSMMU_ST_L2_DESTROY);
+	bool donating = activating || (command == SMC_RMI_PSMMU_ST_L2_CREATE);
+	unsigned int expected = activating ? PSMMU_INACTIVE : PSMMU_ACTIVE;
+	unsigned int state;
+	struct sro_smmu_object *object;
+	unsigned long ret = RMI_ERROR_INPUT;
+
+	assert(activating || (command == SMC_RMI_PSMMU_DEACTIVATE) || l2);
+	object = smmuv3_psmmu_sro_lock(smmu, &state);
+	/* A sealed operation awaits the host. A reserved one belongs to a CPU. */
+	if (sro_object_is_incomplete(&object->binding)) {
+		ret = (object->protocol.state == SRO_STATE_SEALED) ? RMI_BLOCKED : RMI_BUSY;
+		goto out;
+	}
+	if (state != expected) {
+		goto out;
+	}
+	/* A rejected activation must not replace a running operation's parameters. */
+	if (activating && !smmuv3_psmmu_validate_params(smmu, params)) {
+		goto out;
+	}
+	assert((psmmu_ptr & ~MASK(SRO_OBJECT_HANDLE_PA)) == 0UL);
+
+	/* Store the handle plus one so zero denotes an unbound PSMMU. */
+	(void)memset(object, 0, sizeof(*object));
+	object->binding.handle_plus_one = (SRO_OBJECT_HANDLE_FLAG_BIT | psmmu_ptr |
+		INPLACE(SRO_OBJECT_HANDLE_TYPE, SRO_OBJECT_HANDLE_TYPE_PSMMU)) + 1UL;
+	object->ctx.smmu_ptr = smmu;
+	object->ctx.sid = UL(-1);
+
+	/* Attach the SRO to this CPU and set up the first memory transfer. */
+	sro_ctx_begin_smmu(object, command);
+	object->protocol.transfer_req = transfer;
+	object->protocol.is_contig = true;
+	object->protocol.expected_fid = donating ?
+		SMC_RMI_OP_MEM_DONATE : SMC_RMI_OP_MEM_RECLAIM;
+
+	ret = RMI_SUCCESS;
+	/* L2 operations keep the hardware active while holding the SRO binding. */
+	if (!l2) {
+		state = PSMMU_BUSY;
+	}
+out:
+	smmuv3_psmmu_sro_unlock(smmu, state);
+	return ret;
+}
+
 /*
  * Activate a PSMMU.
  *
@@ -77,7 +132,7 @@ void smc_psmmu_activate(unsigned long psmmu_ptr, unsigned long params_ptr,
 {
 	struct psmmu_params params;
 	struct smmuv3_dev *smmu;
-	struct sro_context *sro;
+	struct sro_smmu_ctx *ctx;
 	unsigned long cmdq_grans, evtq_grans, l1st_grans;
 	unsigned long ret;
 
@@ -102,18 +157,6 @@ void smc_psmmu_activate(unsigned long psmmu_ptr, unsigned long params_ptr,
 		return;
 	}
 
-	/* Validate PSMMU parameters */
-	/* coverity[uninit_use_in_call:SUPPRESS] */
-	if (!smmuv3_psmmu_validate_params(smmu, &params)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	if (!smmuv3_psmmu_set_busy(smmu, PSMMU_INACTIVE)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
 	/*
 	 * Calculate the number of granules required for CMDQ, EVTQ
 	 * and the L1 Stream Table.
@@ -127,37 +170,31 @@ void smc_psmmu_activate(unsigned long psmmu_ptr, unsigned long params_ptr,
 	 * The operaton cannot be cancelled.
 	 * The requested memory is contiguous.
 	 */
-	ret = sro_ctx_reserve(SMC_RMI_PSMMU_ACTIVATE,
-				l1st_grans * GRANULE_SIZE,
-				false, true,
-				SMC_RMI_OP_MEM_DONATE);
+	/* coverity[uninit_use_in_call:SUPPRESS] */
+	ret = psmmu_sro_begin(smmu, psmmu_ptr, SMC_RMI_PSMMU_ACTIVATE,
+			      l1st_grans * GRANULE_SIZE, &params);
 	if (ret != RMI_SUCCESS) {
-		smmuv3_psmmu_set_inactive(smmu);
 		res->x[0] = ret;
 		return;
 	}
 
-	sro = my_sro_ctx();
-	assert(sro != NULL);
-
-	sro->smmu_ctx.smmu_ptr = smmu;
-	sro->smmu_ctx.sid = UL(-1);
+	ctx = sro_ctx_smmu();
 
 	/* Prepare memory donation ranges */
 
 	/* L1 Stream Table */
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].requested = l1st_grans;
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].contig =
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].requested = l1st_grans;
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].contig =
 									RMI_OP_MEM_CONTIG;
 	/* Command queue */
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].requested = cmdq_grans;
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].contig =
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].requested = cmdq_grans;
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].contig =
 									RMI_OP_MEM_CONTIG;
 	/* Event queue */
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].requested = evtq_grans;
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].contig =
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].requested = evtq_grans;
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].contig =
 									RMI_OP_MEM_CONTIG;
-	smmu_prepare_donate(sro, SRO_ACTIVATE_START, res);
+	smmu_prepare_donate(SRO_ACTIVATE_START, res);
 }
 
 /**************************************************************************
@@ -172,15 +209,14 @@ void smc_psmmu_activate(unsigned long psmmu_ptr, unsigned long params_ptr,
 void psmmu_activate_start(unsigned long fid, struct smc_result *res)
 {
 	(void)fid;
-	struct sro_context *sro = my_sro_ctx();
+	struct sro_smmu_ctx *ctx = sro_ctx_smmu();
 	unsigned int range_idx;
 	int ret;
 
 	/* Validate that this was invoked from RMI_OP_MEM_DONATE */
 	assert(fid == SMC_RMI_OP_MEM_DONATE);
-	assert(sro != NULL);
 
-	ret = smmu_memory_donate(sro, res);
+	ret = smmu_memory_donate(res);
 	if (ret == 0) {
 		/* Empty donation; request more memory from the host */
 		return;
@@ -191,24 +227,24 @@ void psmmu_activate_start(unsigned long fid, struct smc_result *res)
 		 * The command failed, so request the host to reclaim
 		 * the donated memory and return.
 		 */
-		smmu_prepare_reclaim(sro, SRO_RECLAIM_START,
-				     sro->smmu_ctx.ret_err, false, res);
+		smmu_prepare_reclaim(SRO_RECLAIM_START,
+				     ctx->ret_err, false, res);
 		return;
 	}
 
 	/* Index of the range to donate */
-	range_idx = sro->smmu_ctx.range_idx;
+	range_idx = ctx->range_idx;
 
 	if (++range_idx < (unsigned int)PSMMU_MEM_RANGE_NUM) {
 		/* Next memory range */
-		unsigned long requested = sro->smmu_ctx.smmu_range[range_idx].requested;
-		unsigned long contig = sro->smmu_ctx.smmu_range[range_idx].contig;
+		unsigned long requested = ctx->smmu_range[range_idx].requested;
+		unsigned long contig = ctx->smmu_range[range_idx].contig;
 
-		sro->smmu_ctx.range_idx = range_idx;
+		ctx->range_idx = range_idx;
 
 		/* Initialize the SRO context for the next interation */
-		sro->smmu_ctx.requested = requested;
-		sro->smmu_ctx.transferred = 0UL;
+		ctx->requested = requested;
+		ctx->transferred = 0UL;
 
 		/* RmiResult with RmiResultDataIncomplete */
 		res->x[0] = pack_return_code_incomplete(
@@ -223,7 +259,7 @@ void psmmu_activate_start(unsigned long fid, struct smc_result *res)
 	}
 
 	/* Setup the callback for the next stage */
-	sro->smmu_ctx.cb_id = (unsigned int)SRO_ACTIVATE_FINISH;
+	ctx->cb_id = (unsigned int)SRO_ACTIVATE_FINISH;
 
 	/* RmiResult with RmiResultDataIncomplete */
 	res->x[0] = pack_return_code_incomplete(
@@ -237,35 +273,34 @@ void psmmu_activate_start(unsigned long fid, struct smc_result *res)
 void psmmu_activate_finish(unsigned long fid, struct smc_result *res)
 {
 	(void)fid;
-	struct sro_context *sro = my_sro_ctx();
+	struct sro_smmu_ctx *ctx = sro_ctx_smmu();
 	struct smmuv3_dev *smmu;
 	int ret;
 
 	/* Validate that this was invoked from RMI_OP_CONTINUE */
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert(sro != NULL);
 
-	smmu = sro->smmu_ctx.smmu_ptr;
+	smmu = ctx->smmu_ptr;
 	assert(smmu != NULL);
 
 	res->x[2] = 0UL;
 
 	ret = smmuv3_psmmu_register_st_l1(smmu,
-			sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].base);
+			ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].base);
 	if (ret != 0) {
 		goto unmap_reclaim;
 	}
 
 	ret = smmuv3_psmmu_register_queues(smmu,
-			sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].base,
-			sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].base);
+			ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].base,
+			ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].base);
 	if (ret != 0) {
 		goto unmap_reclaim;
 	}
 
 	/*
 	 * Initialize and enable the SMMUv3 device.
-	 * Set state to PSMMU_ACTIVE.
+	 * Terminal SRO release will publish PSMMU_ACTIVE.
 	 */
 	ret = smmuv3_psmmu_activate(smmu);
 	if (ret == 0) {
@@ -275,7 +310,7 @@ void psmmu_activate_finish(unsigned long fid, struct smc_result *res)
 
 unmap_reclaim:
 	smmuv3_psmmu_unmap(smmu);
-	smmu_prepare_reclaim(sro, SRO_RECLAIM_START, RMI_ERROR_INPUT, false, res);
+	smmu_prepare_reclaim(SRO_RECLAIM_START, RMI_ERROR_INPUT, false, res);
 }
 
 /*
@@ -292,7 +327,7 @@ unmap_reclaim:
 void smc_psmmu_deactivate(unsigned long psmmu_ptr, struct smc_result *res)
 {
 	struct smmuv3_dev *smmu;
-	struct sro_context *sro;
+	struct sro_smmu_ctx *ctx;
 	uintptr_t bases[SRO_SMMU_RANGES];
 	unsigned long sizes[SRO_SMMU_RANGES];
 	unsigned long total = 0UL;
@@ -309,35 +344,23 @@ void smc_psmmu_deactivate(unsigned long psmmu_ptr, struct smc_result *res)
 		return;
 	}
 
-	if (!smmuv3_psmmu_set_busy(smmu, PSMMU_ACTIVE)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
 	/*
 	 * Reserve an SRO context handle.
 	 * The operaton cannot be cancelled.
 	 */
-	ret = sro_ctx_reserve(SMC_RMI_PSMMU_DEACTIVATE, 0UL,
-			      false, true, SMC_RMI_OP_MEM_RECLAIM);
+	ret = psmmu_sro_begin(smmu, psmmu_ptr, SMC_RMI_PSMMU_DEACTIVATE, 0UL, NULL);
 	if (ret != RMI_SUCCESS) {
-		smmuv3_psmmu_set_active(smmu);
 		res->x[0] = ret;
 		return;
 	}
 
 	if (smmuv3_psmmu_deactivate(smmu) != 0) {
-		smmuv3_psmmu_set_active(smmu);
-		sro_ctx_release();
+		sro_smmu_release(RMI_ERROR_INPUT);
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
 
-	sro = my_sro_ctx();
-	assert(sro != NULL);
-
-	sro->smmu_ctx.smmu_ptr = smmu;
-	sro->smmu_ctx.sid = UL(-1);
+	ctx = sro_ctx_smmu();
 
 	/*
 	 * Retrieve the base PA and size of each donated range from the
@@ -347,23 +370,23 @@ void smc_psmmu_deactivate(unsigned long psmmu_ptr, struct smc_result *res)
 	smmuv3_psmmu_get_donated(smmu, bases, sizes);
 
 	for (unsigned int i = 0U; i < (unsigned int)PSMMU_MEM_RANGE_NUM; i++) {
-		sro->smmu_ctx.smmu_range[i].base = bases[i];
-		sro->smmu_ctx.smmu_range[i].requested = sizes[i];
+		ctx->smmu_range[i].base = bases[i];
+		ctx->smmu_range[i].requested = sizes[i];
 		total += sizes[i];
 	}
 
 	/* Set contig flags for reclaim path */
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].contig =
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_L1_ST].contig =
 								RMI_OP_MEM_CONTIG;
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].contig =
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_CMDQ].contig =
 								RMI_OP_MEM_CONTIG;
-	sro->smmu_ctx.smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].contig =
+	ctx->smmu_range[(unsigned int)PSMMU_MEM_RANGE_EVTQ].contig =
 								RMI_OP_MEM_CONTIG;
 
-	sro->smmu_ctx.total_transferred = total;
-	sro->smmu_ctx.range_idx = (unsigned int)PSMMU_MEM_RANGE_NUM - 1U;
+	ctx->total_transferred = total;
+	ctx->range_idx = (unsigned int)PSMMU_MEM_RANGE_NUM - 1U;
 
-	smmu_prepare_reclaim(sro, SRO_DEACTIVATE_START, RMI_SUCCESS, true, res);
+	smmu_prepare_reclaim(SRO_DEACTIVATE_START, RMI_SUCCESS, true, res);
 }
 
 /**************************************************************************
@@ -389,18 +412,9 @@ void psmmu_deactivate_start(unsigned long fid, struct smc_result *res)
 void psmmu_deactivate_finish(unsigned long fid, struct smc_result *res)
 {
 	(void)fid;
-	struct sro_context *sro = my_sro_ctx();
-	struct smmuv3_dev *smmu;
 
 	/* Validate that this was invoked from RMI_OP_CONTINUE */
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert(sro != NULL);
-
-	smmu = sro->smmu_ctx.smmu_ptr;
-	assert(smmu != NULL);
-
-	smmuv3_psmmu_set_inactive(smmu);
-
 	res->x[0] = RMI_SUCCESS;
 }
 
@@ -420,7 +434,7 @@ void smc_psmmu_st_l2_create(unsigned long psmmu_ptr, unsigned long sid,
 				struct smc_result *res)
 {
 	struct smmuv3_dev *smmu;
-	struct sro_context *sro;
+	struct sro_smmu_ctx *ctx;
 	unsigned long ret;
 
 	if (!is_rmi_feat_da_enabled()) {
@@ -444,24 +458,22 @@ void smc_psmmu_st_l2_create(unsigned long psmmu_ptr, unsigned long sid,
 	 * The operaton cannot be cancelled.
 	 * The requested memory is contiguous.
 	 */
-	ret = sro_ctx_reserve(SMC_RMI_PSMMU_ST_L2_CREATE, GRANULE_SIZE,
-			      false, true, SMC_RMI_OP_MEM_DONATE);
+	ret = psmmu_sro_begin(smmu, psmmu_ptr, SMC_RMI_PSMMU_ST_L2_CREATE,
+			      GRANULE_SIZE, NULL);
 	if (ret != RMI_SUCCESS) {
 		res->x[0] = ret;
 		return;
 	}
 
-	sro = my_sro_ctx();
-	assert(sro != NULL);
+	ctx = sro_ctx_smmu();
 
-	sro->smmu_ctx.smmu_ptr = smmu;
-	sro->smmu_ctx.sid = sid;
+	ctx->sid = sid;
 
 	/* Prepare memory donation block for L2 Stream Table */
-	sro->smmu_ctx.smmu_range[0].requested = 1UL;
-	sro->smmu_ctx.smmu_range[0].contig = RMI_OP_MEM_CONTIG;
+	ctx->smmu_range[0].requested = 1UL;
+	ctx->smmu_range[0].contig = RMI_OP_MEM_CONTIG;
 
-	smmu_prepare_donate(sro, SRO_CREATE_L2_START, res);
+	smmu_prepare_donate(SRO_CREATE_L2_START, res);
 }
 
 /**************************************************************************
@@ -476,14 +488,13 @@ void smc_psmmu_st_l2_create(unsigned long psmmu_ptr, unsigned long sid,
 void psmmu_create_l2_start(unsigned long fid, struct smc_result *res)
 {
 	(void)fid;
-	struct sro_context *sro = my_sro_ctx();
+	struct sro_smmu_ctx *ctx = sro_ctx_smmu();
 	int ret;
 
 	/* Validate that this was invoked from RMI_OP_MEM_DONATE */
 	assert(fid == SMC_RMI_OP_MEM_DONATE);
-	assert(sro != NULL);
 
-	ret = smmu_memory_donate(sro, res);
+	ret = smmu_memory_donate(res);
 	if (ret == 0) {
 		/* Empty donation; request more memory from the host */
 		return;
@@ -496,11 +507,11 @@ void psmmu_create_l2_start(unsigned long fid, struct smc_result *res)
 		 * Setup the callback for the next stage.
 		 * There is nothing to reclaim, exit command with an error.
 		 */
-		sro->smmu_ctx.cb_id = (unsigned int)SRO_RECLAIM_FINISH;
+		ctx->cb_id = (unsigned int)SRO_RECLAIM_FINISH;
 		res->x[1] = 0UL;
 	} else {
 		/* Setup the callback for the next stage */
-		sro->smmu_ctx.cb_id = (unsigned int)SRO_CREATE_L2_FINISH;
+		ctx->cb_id = (unsigned int)SRO_CREATE_L2_FINISH;
 	}
 
 	/* RmiResult with RmiResultDataIncomplete */
@@ -517,21 +528,20 @@ void psmmu_create_l2_start(unsigned long fid, struct smc_result *res)
 void psmmu_create_l2_finish(unsigned long fid, struct smc_result *res)
 {
 	(void)fid;
-	struct sro_context *sro = my_sro_ctx();
+	struct sro_smmu_ctx *ctx = sro_ctx_smmu();
 	struct smmuv3_dev *smmu;
 	unsigned long sid;
 	int ret;
 
 	/* Validate that this was invoked from RMI_OP_CONTINUE */
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert(sro != NULL);
 
-	smmu = sro->smmu_ctx.smmu_ptr;
+	smmu = ctx->smmu_ptr;
 	assert(smmu != NULL);
 
-	sid = sro->smmu_ctx.sid;
+	sid = ctx->sid;
 
-	ret = smmuv3_psmmu_register_st_l2(smmu, sid, sro->smmu_ctx.smmu_range[0].base);
+	ret = smmuv3_psmmu_register_st_l2(smmu, sid, ctx->smmu_range[0].base);
 	if (ret == 0) {
 		/* Finish the command with SUCCESS */
 		res->x[0] = RMI_SUCCESS;
@@ -542,7 +552,7 @@ void psmmu_create_l2_finish(unsigned long fid, struct smc_result *res)
 	 * The command failed, so request the host to reclaim
 	 * the donated memory and return.
 	 */
-	smmu_prepare_reclaim(sro, SRO_RECLAIM_START, RMI_ERROR_INPUT, false, res);
+	smmu_prepare_reclaim(SRO_RECLAIM_START, RMI_ERROR_INPUT, false, res);
 }
 
 /*
@@ -561,7 +571,7 @@ void smc_psmmu_st_l2_destroy(unsigned long psmmu_ptr, unsigned long sid,
 				struct smc_result *res)
 {
 	struct smmuv3_dev *smmu;
-	struct sro_context *sro;
+	struct sro_smmu_ctx *ctx;
 	uintptr_t l2tab_pa;
 	unsigned long ret;
 	int rc;
@@ -585,8 +595,8 @@ void smc_psmmu_st_l2_destroy(unsigned long psmmu_ptr, unsigned long sid,
 	 * Reserve an SRO context handle.
 	 * The operaton cannot be cancelled.
 	 */
-	ret = sro_ctx_reserve(SMC_RMI_PSMMU_ST_L2_DESTROY, 0UL,
-			      false, true, SMC_RMI_OP_MEM_RECLAIM);
+	ret = psmmu_sro_begin(smmu, psmmu_ptr, SMC_RMI_PSMMU_ST_L2_DESTROY,
+			      0UL, NULL);
 	if (ret != RMI_SUCCESS) {
 		res->x[0] = ret;
 		return;
@@ -595,21 +605,19 @@ void smc_psmmu_st_l2_destroy(unsigned long psmmu_ptr, unsigned long sid,
 	rc = smmuv3_psmmu_release_st_l2(smmu, sid, &l2tab_pa);
 	if (rc != 0) {
 		res->x[0] = RMI_ERROR_INPUT;
-		sro_ctx_release();
+		sro_smmu_release(RMI_ERROR_INPUT);
 		return;
 	}
 
-	sro = my_sro_ctx();
-	assert(sro != NULL);
+	ctx = sro_ctx_smmu();
 
-	sro->smmu_ctx.smmu_ptr = smmu;
-	sro->smmu_ctx.sid = sid;
-	sro->smmu_ctx.smmu_range[0].requested = 1UL;
-	sro->smmu_ctx.smmu_range[0].base = l2tab_pa;
-	sro->smmu_ctx.range_idx = 0U;
-	sro->smmu_ctx.total_transferred = 1UL;
+	ctx->sid = sid;
+	ctx->smmu_range[0].requested = 1UL;
+	ctx->smmu_range[0].base = l2tab_pa;
+	ctx->range_idx = 0U;
+	ctx->total_transferred = 1UL;
 
-	smmu_prepare_reclaim(sro, SRO_DESTROY_L2_START, RMI_SUCCESS, true, res);
+	smmu_prepare_reclaim(SRO_DESTROY_L2_START, RMI_SUCCESS, true, res);
 }
 
 /**************************************************************************

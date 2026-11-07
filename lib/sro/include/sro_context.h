@@ -12,6 +12,7 @@
 #include <smc-rmi.h>
 #include <smc.h>
 #include <smmuv3.h>
+#include <smmuv3_sro.h>
 #include <sro_object.h>
 #include <xlat_defs.h>
 
@@ -35,7 +36,8 @@
  * Object-bound SROs with AUX storage keep protocol state in their owning object.
  * sro_aux_begin() and sro_aux_resume() attach per-CPU pointers to the owner,
  * which remains mapped until the call yields or finishes.
- * These Object-bound SROs allocate no global pool entry.
+ * Object-bound PSMMU SROs use sro_ctx_begin_smmu() to access their boot-allocated
+ * record directly. Neither flow allocates a global pool entry.
  *
  * Note that the library is agnostic to the actual content of the objects as
  * the content is very specific to each command (or, to a family of commands).
@@ -54,61 +56,6 @@
 #define SRO_CTX_POOL_SIZE \
 	(sizeof(struct sro_ctx_pool) + \
 	 (sizeof(struct sro_context) * (MAX_CPUS * SRO_CTX_PER_CPU)))
-
-/*
- * Number of memory ranges to donate for PSMMU activation:
- *   - L1 Stream Table
- *   - SMMUv3 Command queue
- *   - SMMUv3 Event queue
- */
-#define SRO_SMMU_RANGES		3U
-
-/*
- * Data structures with the information to continue a SMMU related operation.
- */
-struct smmuv3_dev;
-
-struct sro_smmu_range {
-	/* Number of granules in block to donate during SMMU SRO operation */
-	unsigned long requested;
-
-	/* Contiguous flag */
-	unsigned long contig;
-
-	/*
-	 * Base physical address of the donated range.
-	 */
-	uintptr_t base;
-};
-
-struct sro_smmu_ctx {
-	/* Pointer to the SMMUv3 driver structure */
-	struct smmuv3_dev *smmu_ptr;
-
-	/* SID */
-	unsigned long sid;
-
-	/* Index of the callback to invoke */
-	unsigned int cb_id;
-
-	/* Index of the range to donate in smmu_range[] */
-	unsigned int range_idx;
-
-	/* Number of granules requested in the current range */
-	unsigned long requested;
-
-	/* Number of granules donated or reclaimed in the current range */
-	unsigned long transferred;
-
-	/* Number of granules donated or reclaimed so far */
-	unsigned long total_transferred;
-
-	/* Donation ranges */
-	struct sro_smmu_range smmu_range[SRO_SMMU_RANGES];
-
-	/* Error condition in case operation fails */
-	unsigned long ret_err;
-};
 
 struct granule;
 struct dev_granule;
@@ -305,7 +252,6 @@ struct sro_context {
 
 	/* Union with a structure for all the possible SRO commands */
 	union {
-		struct sro_smmu_ctx smmu_ctx;
 		struct sro_unmap_ctx unmap_ctx;
 		struct sro_map_ctx map_ctx;
 		struct sro_tracking_ctx tracking_ctx;
@@ -313,6 +259,9 @@ struct sro_context {
 		struct sro_granule_undelegate_ctx granule_undelegate_ctx;
 	};
 };
+
+/* Return the continuation stored in the Object-bound PSMMU record. */
+struct sro_smmu_ctx *sro_ctx_smmu(void);
 
 /*
  * Compute the total transfer size in bytes from an RmiOpMemDonateReq
@@ -420,6 +369,11 @@ unsigned long sro_ctx_reserve(unsigned long command, unsigned long xfer,
 
 /* Detach the CPU from an Object-bound SRO after sealing its protocol state. */
 void sro_ctx_detach_object(void);
+
+/* The caller holds the PSMMU lock and owns the Object-bound record. */
+void sro_ctx_begin_smmu(struct sro_smmu_object *object, unsigned long command);
+void sro_ctx_load_smmu(struct sro_smmu_object *object);
+struct sro_smmu_object *sro_ctx_smmu_object(void);
 
 /*
  * Release the SRO currently in use by the calling CPU.

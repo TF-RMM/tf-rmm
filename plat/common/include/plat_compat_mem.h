@@ -9,6 +9,7 @@
 #include <glob_data.h>
 #include <granule_types.h>
 #include <rmm_el3_compat.h>
+#include <smmuv3.h>
 #include <sro_context.h>
 #include <tracking_region.h>
 
@@ -17,7 +18,7 @@
 /*
  * Calculate SMMU memory requirements.
  * For each SMMU with max StreamID bits (32), worst case:
- * - Driver + devices: 1 granule (shared across all SMMUs)
+ * - Driver + devices: bounded by SMMUV3_DRIVER_MAX_SIZE(), including SRO payloads
  * - Command queue: 1 granule
  * - Event queue: 1 granule
  * - L1 stream table: up to (2^(32-SMMU_STRTAB_SPLIT) * 8 bytes), rounded to granule alignment
@@ -39,7 +40,7 @@
 
 #define SMMU_MEM_SIZE(num_smmus, streamid_bits, split) \
 	((num_smmus) != 0U ? \
-		(GRANULE_SIZE + /* Driver + devices (shared) */ \
+		(SMMUV3_DRIVER_MAX_SIZE(num_smmus) + /* Driver + embedded device SROs */ \
 		(num_smmus) * ( \
 			(2U * GRANULE_SIZE) + /* Command and Event queues */ \
 			round_up((UL(1) << ((streamid_bits) - (split))) * 8U, GRANULE_SIZE) + /* L1 table */ \

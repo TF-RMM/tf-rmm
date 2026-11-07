@@ -68,7 +68,9 @@ target_link_libraries(rmm-lib-smmuv3
             rmm-lib-s2tt
             rmm-lib-smc
             rmm-lib-xlat
-            rmm-lib-xlat_low_va)
+            rmm-lib-xlat_low_va
+    PUBLIC  rmm-lib-addr_list
+            rmm-lib-sro-headers)
 
 target_include_directories(rmm-lib-smmuv3
     PUBLIC "include"
