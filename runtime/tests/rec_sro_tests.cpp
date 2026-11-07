@@ -10,6 +10,7 @@ extern "C" {
 #include <arch_helpers.h>
 #include <buffer.h>
 #include <debug.h>
+#include <glob_data.h>
 #include <granule.h>
 #include <host_utils.h>
 #include <realm.h>
@@ -22,6 +23,7 @@ extern "C" {
 #include <smc-handler.h>
 #include <smc-rmi.h>
 #include <smc.h>
+#include <sro_aux_object.h>
 #include <sro_context.h>
 #include <status.h>
 #include <stdlib.h>
@@ -95,6 +97,21 @@ static bool create_test_context(struct test_realm *r)
 	return delegate_range(r->rec, r->rec + GRANULE_SIZE);
 }
 
+/* Read the RIM established by Realm creation before testing REC updates. */
+static void read_realm_rim(uintptr_t rd_pa, unsigned char *rim)
+{
+	struct granule *g_rd;
+
+	CHECK_EQUAL(RMI_SUCCESS, tr_find_lock_granule(rd_pa, GRANULE_SIZE,
+			GRANULE_STATE_RD, &g_rd));
+	struct rd *rd = (struct rd *)buffer_granule_map(g_rd, SLOT_RD);
+
+	(void)memcpy(rim, rd->measurement[RIM_MEASUREMENT_SLOT],
+		     measurement_get_size(HASH_SHA_256));
+	buffer_unmap(rd);
+	granule_unlock(g_rd);
+}
+
 /*
  * Initiate RMI_REC_CREATE which returns INCOMPLETE requesting aux donation.
  * Donate one ordinary AUX page and return the handle and remaining request.
@@ -146,6 +163,36 @@ static uintptr_t create_rec_for_destroy(struct rmi_test_realm *realm,
 	return rec->rec;
 }
 
+static bool mapped_slots[NR_CPU_SLOTS];
+
+static void *track_rec_buffer_map(unsigned int slot, unsigned long addr)
+{
+	CHECK_FALSE(mapped_slots[slot]);
+	mapped_slots[slot] = true;
+	return host_util_slot_map(slot, addr);
+}
+
+static void track_rec_buffer_unmap(void *buf)
+{
+	unsigned int slot = host_util_buf_to_slot(buf);
+
+	CHECK_TRUE(mapped_slots[slot]);
+	mapped_slots[slot] = false;
+	host_util_slot_unmap(buf);
+}
+
+static int refcount_at_unlock;
+
+static void record_rec_refcount_on_unmap(void *buf)
+{
+	if ((host_util_buf_to_slot(buf) == SLOT_REC) && (refcount_at_unlock < 0)) {
+		const struct rec *rec = (const struct rec *)buf;
+
+		refcount_at_unlock = granule_refcount_read(rec->g_rec);
+	}
+	track_rec_buffer_unmap(buf);
+}
+
 /* ================================================================
  * Test Group
  * ================================================================
@@ -163,6 +210,12 @@ TEST_GROUP(rec_sro_tests) {
 		test_helpers_rmm_start(true);
 		host_util_set_cpuid(0U);
 		test_helpers_expect_assert_fail(false);
+		union test_harness_cbs cb;
+
+		cb.buffer_map = track_rec_buffer_map;
+		CHECK_EQUAL(0, test_helpers_register_cb(cb, CB_BUFFER_MAP));
+		cb.buffer_unmap = track_rec_buffer_unmap;
+		CHECK_EQUAL(0, test_helpers_register_cb(cb, CB_BUFFER_UNMAP));
 	}
 
 	/* Release the real objects used by destroy tests through their RMI ABIs. */
@@ -183,6 +236,12 @@ TEST_GROUP(rec_sro_tests) {
 		if (destroy_realm.num_aux != 0U) {
 			rmi_test_realm_destroy(&destroy_realm);
 		}
+		for (unsigned int i = 0U; i < NR_CPU_SLOTS; i++) {
+			CHECK_FALSE(mapped_slots[i]);
+		}
+		host_util_set_cpuid(0U);
+		CHECK_EQUAL(0, test_helpers_unregister_cb(CB_BUFFER_MAP));
+		CHECK_EQUAL(0, test_helpers_unregister_cb(CB_BUFFER_UNMAP));
 	}
 };
 
@@ -1103,7 +1162,15 @@ TEST(rec_sro_tests, rec_destroy_single_batch_reclaim)
 
 	struct smc_result res = {};
 
+	/* Observe the refcount just before destroy drops its first REC lock. */
+	union test_harness_cbs cb;
+
+	refcount_at_unlock = -1;
+	cb.buffer_unmap = record_rec_refcount_on_unmap;
+	CHECK_EQUAL(0, test_helpers_register_cb(cb, CB_BUFFER_UNMAP));
 	smc_rec_destroy(rec_pa, &res);
+	cb.buffer_unmap = track_rec_buffer_unmap;
+	CHECK_EQUAL(0, test_helpers_register_cb(cb, CB_BUFFER_UNMAP));
 
 	return_code_t rc = unpack_return_code(res.x[0]);
 	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
@@ -1136,6 +1203,7 @@ TEST(rec_sro_tests, rec_destroy_single_batch_reclaim)
 			    (unsigned long)granule_unlocked_state(
 						tr_find_fine_granule(destroy_rec.aux[i])));
 	}
+	CHECK_EQUAL(0, refcount_at_unlock);
 }
 
 /*
@@ -1491,4 +1559,320 @@ TEST(rec_sro_tests, rec_destroy_reclaim_pending_entries_memmove)
 	/* Step 6: finish the destroy */
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+}
+
+static void expect_rec_parent(uintptr_t rd_pa, unsigned long refs, unsigned int active)
+{
+	struct granule *g_rd;
+
+	CHECK_EQUAL(RMI_SUCCESS, tr_find_lock_granule(rd_pa, GRANULE_SIZE,
+			GRANULE_STATE_RD, &g_rd));
+	struct rd *rd = (struct rd *)buffer_granule_map(g_rd, SLOT_RD);
+
+	UNSIGNED_LONGS_EQUAL(refs, granule_refcount_read(g_rd));
+	UNSIGNED_LONGS_EQUAL(active, rd->num_rec_sros);
+	buffer_unmap(rd);
+	granule_unlock(g_rd);
+}
+
+static void expect_aux_context(unsigned long handle, uintptr_t rec_pa)
+{
+	CHECK_TRUE(sro_aux_resume(handle));
+	CHECK_TRUE(sro_ctx_is_aux());
+	struct sro_aux_object *ctx = my_sro_aux_object();
+
+	POINTERS_EQUAL(tr_find_fine_granule(rec_pa), ctx->g_object);
+	POINTERS_EQUAL(&ctx->protocol, my_sro_protocol());
+	(void)sro_aux_yield();
+}
+
+
+/*
+ * TC25: Retry the final reclaim descriptor after AUX pages are reused.
+ *
+ * Public APIs tested:
+ *   smc_rec_destroy(), smc_op_mem_reclaim(), smc_op_continue(),
+ *   smc_realm_activate(), smc_realm_destroy().
+ *
+ * Aim:
+ *   Verify that the REC retains its final reclaim descriptor and parent
+ *   reference independently of reclaimed AUX contents.
+ *
+ * Method:
+ *   Create a real REC with separated AUX pages and reclaim all but the final
+ *   descriptor. Force an NS copy failure for the final descriptor, overwrite
+ *   the delegated AUX pages and retry from another CPU. Check premature
+ *   continuation, zero-capacity reclaim and parent lifetime before completing
+ *   destruction.
+ *
+ * Expected results:
+ *   The failed copy returns RMI_ERROR_INPUT with zero entries written. The
+ *   final AUX address survives page reuse and CPU migration. Parent
+ *   references remain until successful continuation; activation then succeeds
+ *   and the stale handle is rejected.
+ */
+TEST(rec_sro_tests, destroy_final_page_retry_uses_embedded_record)
+{
+	uintptr_t rec_pa = create_rec_for_destroy(&destroy_realm, &destroy_rec, true);
+	uintptr_t rd_pa = destroy_realm.rd;
+	const uintptr_t *aux_pa = destroy_rec.aux;
+	unsigned int num_aux = destroy_rec.num_aux;
+
+	CHECK_TRUE(num_aux > 1U);
+	uintptr_t ns_buf = test_helpers_allocate_granules(1U);
+	uintptr_t bad_buf = test_helpers_allocate_granules(1U);
+
+	CHECK_TRUE(delegate_range(bad_buf, bad_buf + GRANULE_SIZE));
+	struct smc_result res = {};
+
+	smc_rec_destroy(rec_pa, &res);
+	unsigned long handle = res.x[1];
+
+	expect_rec_parent(rd_pa, 1UL, 1U);
+	smc_realm_activate(rd_pa, &res);
+	CHECK_EQUAL(RMI_BLOCKED, res.x[0]);
+	smc_realm_destroy(rd_pa, &res);
+	CHECK_EQUAL(RMI_ERROR_REALM, res.x[0]);
+
+	smc_op_mem_reclaim(handle, ns_buf, num_aux - 1U, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(num_aux - 1U, res.x[1]);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	for (unsigned int i = 0U; i < num_aux - 1U; i++) {
+		CHECK_EQUAL(aux_pa[i],
+			    RMI_ADDR_RDESC_4K_GET_ADDR(((unsigned long *)ns_buf)[i]));
+	}
+	host_util_pas_enable(true);
+	CHECK_TRUE(host_util_pas_set(bad_buf, 1UL, true));
+	smc_op_mem_reclaim(handle, bad_buf, 512UL, &res);
+	host_util_pas_enable(false);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	for (unsigned int i = 0U; i < num_aux; i++) {
+		CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+			    granule_unlocked_state(tr_find_fine_granule(aux_pa[i])));
+		/* A host may reuse returned pages before finishing the operation. */
+		(void)memset((void *)aux_pa[i], 0xa5, GRANULE_SIZE);
+	}
+	expect_rec_parent(rd_pa, 1UL, 1U);
+	expect_aux_context(handle, rec_pa);
+	host_util_set_cpuid(1U);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	smc_op_mem_reclaim(handle, ns_buf, 0UL, &res);
+	CHECK_EQUAL(0UL, res.x[1]);
+	smc_op_mem_reclaim(handle, ns_buf, 1UL, &res);
+	CHECK_EQUAL(aux_pa[num_aux - 1U],
+		    RMI_ADDR_RDESC_4K_GET_ADDR(*(unsigned long *)ns_buf));
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	expect_rec_parent(rd_pa, 1UL, 1U);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED, granule_unlocked_state(tr_find_fine_granule(rec_pa)));
+	expect_rec_parent(rd_pa, 0UL, 0U);
+	smc_realm_activate(rd_pa, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+}
+
+/*
+ * TC26: Reject invalid REC inputs before allocating an operation.
+ *
+ * Public APIs tested:
+ *   smc_rec_create().
+ *
+ * Aim:
+ *   Verify that invalid MPIDRs and inaccessible NS parameters do not reserve
+ *   parent resources or transition the REC.
+ *
+ * Method:
+ *   Create a real Realm. Attempt REC creation with a reserved MPIDR bit, then
+ *   with the parameter page marked secure in the host PAS model.
+ *
+ * Expected results:
+ *   Both calls return RMI_ERROR_INPUT. The parent has no child SROs or
+ *   references, the SRO system is idle and the REC granule remains DELEGATED.
+ */
+TEST(rec_sro_tests, invalid_create_inputs_are_rejected_before_donation)
+{
+	struct test_realm realm;
+	struct smc_result res = {};
+
+	CHECK_TRUE(create_test_context(&realm));
+	struct rmi_rec_params *params = (struct rmi_rec_params *)realm.rec_params;
+
+	params->mpidr = 1UL << 4U;
+	smc_rec_create(realm.rd, realm.rec, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
+	CHECK_TRUE(sro_ctx_is_idle());
+	params->mpidr = 0UL;
+	host_util_pas_enable(true);
+	CHECK_TRUE(host_util_pas_set(realm.rec_params, 1UL, true));
+	smc_rec_create(realm.rd, realm.rec, realm.rec_params, &res);
+	host_util_pas_enable(false);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
+	CHECK_TRUE(sro_ctx_is_idle());
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    granule_unlocked_state(tr_find_fine_granule(realm.rec)));
+}
+
+
+
+/*
+ * TC27: Retain the parent while failed creation rolls back AUX pages.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_realm_terminate(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify parent lifetime when creation cannot commit because the Realm was
+ *   terminated.
+ *
+ * Method:
+ *   Create a real Realm, start REC creation and donate all requested AUX
+ *   pages. Terminate the Realm before continuation, then reclaim the rollback
+ *   pages and continue again.
+ *
+ * Expected results:
+ *   The first continuation requests RECLAIM. The parent reference and child
+ *   SRO remain until all donated pages are reclaimed and terminal
+ *   continuation returns RMI_ERROR_REALM; both parent counts then reach zero.
+ */
+TEST(rec_sro_tests, create_continue_failure_retains_parent_until_aux_is_reclaimed)
+{
+	struct test_realm realm;
+	unsigned long handle, donate_req;
+	struct smc_result res = {};
+
+	CHECK_TRUE(create_test_context(&realm));
+	CHECK_TRUE(initiate_rec_create(&realm, &handle, &donate_req));
+	unsigned long count = RMI_OP_DONATE_TRANSFER_SIZE(donate_req) / GRANULE_SIZE;
+	uintptr_t aux = test_helpers_allocate_granules((unsigned int)count);
+
+	CHECK_TRUE(delegate_range(aux, aux + count * GRANULE_SIZE));
+	*(unsigned long *)realm.addr_list = encode_addr_desc(aux, count, RMI_OP_MEM_DELEGATED);
+	smc_op_mem_donate(handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	/* A parent may be terminated while creation waits for AUX memory. */
+	smc_realm_terminate(realm.rd, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	expect_rec_parent(realm.rd, 1UL, 1U);
+	uintptr_t expected[MAX_REC_AUX_GRANULES];
+
+	for (unsigned long i = 0UL; i < count; i++) {
+		expected[i] = aux + i * GRANULE_SIZE;
+	}
+	expected[count] = realm.initial_aux[0];
+	drain_reclaim(handle, realm.addr_list, count + INITIAL_AUX_BATCH, 512UL, expected);
+	expect_rec_parent(realm.rd, 1UL, 1U);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_ERROR_REALM, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
+}
+
+/*
+ * TC28: Commit the saved REC payload and transfer the parent reference.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_continue(),
+ *   smc_rec_destroy(), smc_op_mem_reclaim().
+ *
+ * Aim:
+ *   Verify that continuation uses the original REC parameters, extends the
+ *   real Realm RIM and converts the pending reference into REC ownership.
+ *
+ * Method:
+ *   Create a real Realm and calculate the expected RIM extension for a
+ *   runnable REC with MPIDR 1, PC 0x8000 and GPR0 0x1234. Donate all AUX
+ *   pages, overwrite and deny NS access to the parameter page, then continue
+ *   on another CPU. Inspect the REC, RIM and parent counts before destroying
+ *   the REC through RMI.
+ *
+ * Expected results:
+ *   Creation succeeds with the saved register values, flags, AUX pointers and
+ *   expected RIM. The SRO binding is cleared, one REC-owned parent reference
+ *   remains and no child SRO remains. Destruction reclaims every AUX page and
+ *   releases the parent reference.
+ */
+TEST(rec_sro_tests, complete_create_preserves_payload_and_transfers_rd_reference)
+{
+	struct test_realm realm;
+	unsigned long handle, donate_req;
+	struct smc_result res = {};
+
+	CHECK_TRUE(create_test_context(&realm));
+	struct rmi_rec_params *params = (struct rmi_rec_params *)realm.rec_params;
+
+	(void)memset(params, 0, sizeof(*params));
+	params->flags = REC_PARAMS_FLAG_RUNNABLE;
+	params->mpidr = 1UL;
+	params->pc = 0x8000UL;
+	params->gprs[0] = 0x1234UL;
+	unsigned char expected_rim[MAX_MEASUREMENT_SIZE] = {};
+
+	read_realm_rim(realm.rd, expected_rim);
+	measurement_rec_params_measure(expected_rim, HASH_SHA_256, params);
+	CHECK_TRUE(initiate_rec_create(&realm, &handle, &donate_req));
+	unsigned long count = RMI_OP_DONATE_TRANSFER_SIZE(donate_req) / GRANULE_SIZE;
+	uintptr_t aux = test_helpers_allocate_granules((unsigned int)count);
+
+	CHECK_TRUE(delegate_range(aux, aux + count * GRANULE_SIZE));
+	*(unsigned long *)realm.addr_list = encode_addr_desc(aux, count, RMI_OP_MEM_DELEGATED);
+	smc_op_mem_donate(handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	/* Continue must use the saved registers and flags without accessing NS inputs. */
+	(void)memset(params, 0xff, sizeof(*params));
+	host_util_pas_enable(true);
+	CHECK_TRUE(host_util_pas_set(realm.rec_params, 1UL, true));
+	host_util_set_cpuid(1U);
+	res = {};
+	smc_op_continue(handle, 0UL, &res);
+	host_util_pas_enable(false);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_rec_parent(realm.rd, 1UL, 0U);
+
+	struct granule *g_rec;
+
+	CHECK_EQUAL(RMI_SUCCESS, tr_find_lock_granule(realm.rec, GRANULE_SIZE,
+			GRANULE_STATE_REC, &g_rec));
+	struct rec *rec = (struct rec *)buffer_granule_map(g_rec, SLOT_REC);
+	void *rec_aux = buffer_rec_aux_granules_map(rec->g_aux, rec->num_rec_aux);
+
+	UNSIGNED_LONGS_EQUAL(0UL, rec->sro.binding.handle_plus_one);
+	CHECK_EQUAL(1UL, rec->mpidr);
+	CHECK_TRUE(rec->runnable);
+	CHECK_EQUAL(0x8000UL, rec_plane_0(rec)->pc);
+	CHECK_EQUAL(0x1234UL, rec_plane_0(rec)->regs[0]);
+	UNSIGNED_LONGS_EQUAL(0UL, rec->sro.total_transferred);
+	UNSIGNED_LONGS_EQUAL((uintptr_t)rec_aux,
+			    (uintptr_t)REC_GET_SYSREGS_FROM_AUX(rec, 0U)->pmu);
+	buffer_rec_aux_unmap(rec_aux, rec->num_rec_aux);
+	buffer_unmap(rec);
+	granule_unlock(g_rec);
+
+	unsigned char actual_rim[MAX_MEASUREMENT_SIZE] = {};
+
+	read_realm_rim(realm.rd, actual_rim);
+	MEMCMP_EQUAL(expected_rim, actual_rim, measurement_get_size(HASH_SHA_256));
+
+	/* Destroy the actual created REC, including its new AUX layout. */
+	smc_rec_destroy(realm.rec, &res);
+	handle = res.x[1];
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	uintptr_t expected[MAX_REC_AUX_GRANULES];
+
+	for (unsigned long i = 0UL; i < count; i++) {
+		expected[i] = aux + i * GRANULE_SIZE;
+	}
+	expected[count] = realm.initial_aux[0];
+	drain_reclaim(handle, realm.addr_list, MAX_REC_AUX_GRANULES, 512UL, expected);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
 }
