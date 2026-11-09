@@ -181,9 +181,22 @@ TEST(pdev_comm_tests, stream_abort_remains_completable)
 }
 
 /*
- * A pending operation on another VDEV, or on the PDEV, must not unwind the
- * DA app yielded for the first VDEV. The app is deliberately not initialized:
- * calling its abort path here would be invalid and fail the test.
+ * TC1: Preserve the yielded app when aborting a different owner.
+ *
+ * Public APIs tested:
+ *   dev_abort_app_if_owner().
+ *
+ * Aim:
+ *   Keep a VDEV's suspended app intact when another VDEV or the PDEV aborts.
+ *
+ * Method:
+ *   Set the first VDEV as the app owner with APP_EXIT_SVC_YIELD_FLAG. Call
+ *   dev_abort_app_if_owner() for the second VDEV and then the PDEV. Leave
+ *   the app uninitialized so an attempt to enter its abort path fails.
+ *
+ * Expected results:
+ *   Both calls return DEV_ASSIGN_STATUS_SUCCESS. The first VDEV remains
+ *   the owner and the app retains APP_EXIT_SVC_YIELD_FLAG.
  */
 TEST(pdev_comm_tests, abort_non_owner_preserves_yielded_app)
 {
@@ -192,13 +205,13 @@ TEST(pdev_comm_tests, abort_non_owner_preserves_yielded_app)
 	struct granule pdev_granule = {};
 
 	pd.g_pdev = &pdev_granule;
-	pd.da_app_yield_owner = &first_vdev;
+	pd.da_app_owner = &first_vdev;
 	pd.da_app_data.exit_flag = APP_EXIT_SVC_YIELD_FLAG;
 
 	CHECK_EQUAL(DEV_ASSIGN_STATUS_SUCCESS,
 		    dev_abort_app_if_owner(&pd, &second_vdev));
 	CHECK_EQUAL(DEV_ASSIGN_STATUS_SUCCESS,
 		    dev_abort_app_if_owner(&pd, &pdev_granule));
-	POINTERS_EQUAL(&first_vdev, pd.da_app_yield_owner);
+	POINTERS_EQUAL(&first_vdev, pd.da_app_owner);
 	CHECK_EQUAL(APP_EXIT_SVC_YIELD_FLAG, pd.da_app_data.exit_flag);
 }

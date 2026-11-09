@@ -11,13 +11,11 @@
 #include <errno.h>
 #include <library/pci_ide_km_requester_lib.h>
 #include <library/spdm_crypt_lib.h>
+#include <mbedtls/platform_util.h>
 #include <string.h>
 
 /* SUB_STREAM_PR, SUB_STREAM_NPR, SUB_STREAM_CPL */
 #define IDE_SUBSTREAM_MAX		((unsigned char)3)
-
-/* Delay in microseconds for handling busy IDE key operations */
-#define RP_IDE_BUSY_DELAY_US		U(10)
 
 /*
  * PortIndex used in IDE_KM requests. An Endpoint Upstream Port that supports
@@ -42,6 +40,102 @@ static bool ide_init_key_buffer(pci_ide_km_aes_256_gcm_key_buffer_t *key_buffer)
 	return got_rand_number;
 }
 
+/*
+ * Yield the owned app while EL3 work is busy or incomplete, preserving IDE
+ * progress on its stack. Set RSP_WAIT on the endpoint communication exit so
+ * the Host keeps calling COMMUNICATE with status NONE while no endpoint
+ * message needs transport. The caller retains app ownership and rebuilds
+ * shared service data after resuming. The timeout is not a polling interval.
+ * Return -ECANCELED on an error resume, otherwise zero.
+ */
+static int rmm_ide_op_delay(struct dev_assign_info *info)
+{
+	struct dev_comm_exit_shared *ex_shared;
+	struct dev_comm_enter_shared *en_shared;
+
+	(void)memset(&info->exit_args, 0, sizeof(info->exit_args));
+	/* Zero flags would report completion while EL3 work still needs progress. */
+	info->exit_args.flags = RMI_DEV_COMM_EXIT_FLAGS_RSP_WAIT_BIT;
+
+	/* Copy back the exit args to shared buf */
+	assert(info->shared_buf != NULL);
+	ex_shared = (struct dev_comm_exit_shared *)info->shared_buf;
+	ex_shared->rmi_dev_comm_exit = info->exit_args;
+	/* FIRME waits carry no SPDM digest or operation-parameter output. */
+	ex_shared->cached_digest.len = 0U;
+	ex_shared->cached_digest_type = CACHE_TYPE_NONE;
+	ex_shared->dev_assign_op_params.param_type = DEV_ASSIGN_OP_PARAMS_NONE;
+
+	el0_app_yield();
+
+	/* Error resumes supply only the entry header; retain private parameters. */
+	assert(info->shared_buf != NULL);
+	en_shared = (struct dev_comm_enter_shared *)info->shared_buf;
+	info->enter_args = en_shared->rmi_dev_comm_enter;
+	(void)memset(&info->exit_args, 0, sizeof(info->exit_args));
+
+	if (info->enter_args.status == RMI_DEV_COMM_ENTER_STATUS_ERROR) {
+		return -ECANCELED;
+	}
+
+	return 0;
+}
+
+/*
+ * Poll an asynchronous FIRME IDE key management operation immediately, then
+ * yield between retries until completion. A cached result needs no Host wait.
+ *
+ * FIRME 1.0 ALP4, S0223 and R0226: INCOMPLETE means that the operation
+ * has not completed, while BUSY means that the polling service is temporarily
+ * unavailable. Neither status establishes completion of the pending operation.
+ * Their app statuses, -EINPROGRESS and -EBUSY, both yield before another poll.
+ * The caller owns the app across yields. Return zero on completion or a negative
+ * error; an error resume leaves accepted work tracked by EL2 for recovery.
+ */
+static int rmm_rp_ide_poll(struct dev_assign_info *info, uint8_t kslot,
+			   uint8_t sub_stream, uint8_t key_direction)
+{
+	struct service_rp_ide_op_struct *service_params;
+	int svc_rc;
+	bool is_rx;
+
+	is_rx = (key_direction == U(PCI_IDE_KM_KEY_DIRECTION_RX));
+	service_params = get_shared_mem_start();
+
+	while (true) {
+		/* A yield may overwrite shared service parameters; rebuild them. */
+		service_params->ecam_addr = info->ecam_addr;
+		service_params->rp_id = info->rp_id;
+		service_params->ide_sid = info->ide_sid;
+		service_params->owner_id = (uint64_t)info->dev_handle;
+
+		svc_rc = (int)el0_app_service_call(APP_SERVICE_RP_IDE_KEY_SET_POLL,
+						   kslot, (is_rx ? 1U : 0U),
+						   sub_stream, 0);
+		if ((svc_rc != -EBUSY) && (svc_rc != -EINPROGRESS)) {
+			/* Propagate the return status code */
+			return svc_rc;
+		}
+
+		/*
+		 * FIRME_BUSY indicates that the polling service is busy,
+		 * while FIRME_INCOMPLETE indicates that the operation has
+		 * not completed. Neither status is terminal, so yield to
+		 * the Host before retrying.
+		 */
+		if (rmm_ide_op_delay(info) != 0) {
+			return -ECANCELED;
+		}
+	}
+}
+
+/*
+ * Program a Root Port key, preserving parameters across Host reschedules.
+ * For FIRME, EL2 collects and retries once on BUSY. Yield on BUSY without
+ * a lifetime retry limit. On -EINPROGRESS, poll accepted work without
+ * resubmitting it. Return zero on completion or an error on terminal failure
+ * or an error resume.
+ */
 static int rmm_rp_ide_key_prog(struct dev_assign_info *info,
 			       pci_ide_km_aes_256_gcm_key_buffer_t *key_buf,
 			       uint8_t kslot, uint8_t sub_stream,
@@ -61,22 +155,53 @@ static int rmm_rp_ide_key_prog(struct dev_assign_info *info,
 	assert(sizeof(service_params->key) == sizeof(key_buf->key));
 	assert(sizeof(service_params->iv) == sizeof(key_buf->iv));
 
-	(void)memcpy(service_params->key, key_buf->key,
-		     sizeof(service_params->key));
-	(void)memcpy(service_params->iv, key_buf->iv,
-		     sizeof(service_params->iv));
+	/* Try and complete IDE key programming at the RootPort */
+	do {
+		/*
+		 * For each iteration init service_params as the loop may do
+		 * app yield.
+		 */
+		(void)memcpy(service_params->key, key_buf->key,
+			     sizeof(service_params->key));
+		(void)memcpy(service_params->iv, key_buf->iv,
+			     sizeof(service_params->iv));
 
-	service_params->ecam_addr = info->ecam_addr;
-	service_params->rp_id = info->rp_id;
-	service_params->ide_sid = info->ide_sid;
+		service_params->ecam_addr = info->ecam_addr;
+		service_params->rp_id = info->rp_id;
+		service_params->ide_sid = info->ide_sid;
+		service_params->owner_id = (uint64_t)info->dev_handle;
 
-	svc_rc = (int)el0_app_service_call(APP_SERVICE_RP_IDE_KEY_PROGRAM,
-					   kslot, (is_rx ? 1U : 0U),
-					   sub_stream, 0);
+		svc_rc = (int)el0_app_service_call(APP_SERVICE_RP_IDE_KEY_PROGRAM,
+						   kslot, (is_rx ? 1U : 0U),
+						   sub_stream, 0);
+
+		if (svc_rc == -EBUSY) {
+			/* Yield to the NS Host before retrying */
+			if (rmm_ide_op_delay(info) != 0) {
+				svc_rc = -1;
+				break;
+			}
+		}
+	} while (svc_rc == -EBUSY);
+
+	/* Poll for completion */
+	if (svc_rc == -EINPROGRESS) {
+		svc_rc = rmm_rp_ide_poll(info, kslot, sub_stream, key_direction);
+		if (svc_rc != 0) {
+			svc_rc = -1;
+		}
+	}
 
 	return svc_rc;
 }
 
+/*
+ * Activate a Root Port keyset, preserving parameters across Host reschedules.
+ * For FIRME, EL2 collects and retries once on BUSY. Yield on BUSY without
+ * a lifetime retry limit. On -EINPROGRESS, poll accepted work without
+ * resubmitting it. Return zero on completion or an error on terminal failure
+ * or an error resume.
+ */
 static int rmm_rp_ide_key_set_go(struct dev_assign_info *info, uint8_t kslot,
 				 uint8_t sub_stream, uint8_t key_direction)
 {
@@ -92,17 +217,48 @@ static int rmm_rp_ide_key_set_go(struct dev_assign_info *info, uint8_t kslot,
 
 	service_params = get_shared_mem_start();
 
-	service_params->ecam_addr = info->ecam_addr;
-	service_params->rp_id = info->rp_id;
-	service_params->ide_sid = info->ide_sid;
+	/* Try and complete IDE key GO at the RootPort */
+	do {
+		/*
+		 * For each iteration init service_params as the loop may do
+		 * app yield.
+		 */
+		service_params->ecam_addr = info->ecam_addr;
+		service_params->rp_id = info->rp_id;
+		service_params->ide_sid = info->ide_sid;
+		service_params->owner_id = (uint64_t)info->dev_handle;
 
-	svc_rc = (int)el0_app_service_call(APP_SERVICE_RP_IDE_KEY_SET_GO,
-					   kslot, (is_rx ? 1U : 0U),
-					   sub_stream, 0);
+		svc_rc = (int)el0_app_service_call(APP_SERVICE_RP_IDE_KEY_SET_GO,
+						   kslot, (is_rx ? 1U : 0U),
+						   sub_stream, 0);
+
+		if (svc_rc == -EBUSY) {
+			/* Yield to the NS Host before retrying. */
+			if (rmm_ide_op_delay(info) != 0) {
+				svc_rc = -1;
+				break;
+			}
+		}
+	} while (svc_rc == -EBUSY);
+
+	/* Poll for completion */
+	if (svc_rc == -EINPROGRESS) {
+		svc_rc = rmm_rp_ide_poll(info, kslot, sub_stream, key_direction);
+		if (svc_rc != 0) {
+			svc_rc = -1;
+		}
+	}
 
 	return svc_rc;
 }
 
+/*
+ * Stop a Root Port keyset, preserving parameters across Host reschedules.
+ * For FIRME, EL2 collects and retries once on BUSY. Yield on BUSY without
+ * a lifetime retry limit. On -EINPROGRESS, poll accepted work without
+ * resubmitting it. Return zero on completion or an error on terminal failure
+ * or an error resume.
+ */
 static int rmm_rp_ide_key_set_stop(struct dev_assign_info *info,
 				   uint8_t sub_stream, uint8_t key_direction)
 {
@@ -118,14 +274,38 @@ static int rmm_rp_ide_key_set_stop(struct dev_assign_info *info,
 
 	service_params = get_shared_mem_start();
 
-	service_params->ecam_addr = info->ecam_addr;
-	service_params->rp_id = info->rp_id;
-	service_params->ide_sid = info->ide_sid;
+	/* Try and complete IDE key stop at the RootPort */
+	do {
+		/*
+		 * For each iteration init service_params as the loop may do
+		 * app yield.
+		 */
+		service_params->ecam_addr = info->ecam_addr;
+		service_params->rp_id = info->rp_id;
+		service_params->ide_sid = info->ide_sid;
+		service_params->owner_id = (uint64_t)info->dev_handle;
 
-	svc_rc = (int)el0_app_service_call(APP_SERVICE_RP_IDE_KEY_SET_STOP,
-					   info->ide_kslot_cur,
-					   (is_rx ? 1U : 0U),
-					   sub_stream, 0);
+		svc_rc = (int)el0_app_service_call(APP_SERVICE_RP_IDE_KEY_SET_STOP,
+						   info->ide_kslot_cur,
+						   (is_rx ? 1U : 0U),
+						   sub_stream, 0);
+
+		if (svc_rc == -EBUSY) {
+			/* Yield to the NS Host before retrying. */
+			if (rmm_ide_op_delay(info) != 0) {
+				svc_rc = -1;
+				break;
+			}
+		}
+	} while (svc_rc == -EBUSY);
+
+	/* Poll for completion */
+	if (svc_rc == -EINPROGRESS) {
+		svc_rc = rmm_rp_ide_poll(info, info->ide_kslot_cur, sub_stream, key_direction);
+		if (svc_rc != 0) {
+			svc_rc = -1;
+		}
+	}
 
 	return svc_rc;
 }
@@ -228,6 +408,10 @@ ide_km_endpoint_rp_key_set_go(struct dev_assign_info *info, uint8_t kslot,
 	return status;
 }
 
+/*
+ * Generate and program RX/TX keys on the exclusively owned app. Stack keys
+ * survive all yields and are erased before returning success or any failure.
+ */
 static libspdm_return_t
 ide_km_endpoint_rp_key_prog(struct dev_assign_info *info, uint8_t kslot)
 {
@@ -245,12 +429,14 @@ ide_km_endpoint_rp_key_prog(struct dev_assign_info *info, uint8_t kslot)
 
 	result = ide_init_key_buffer(&rx_key_buffer);
 	if (!result) {
-		return LIBSPDM_STATUS_LOW_ENTROPY;
+		status = LIBSPDM_STATUS_LOW_ENTROPY;
+		goto out_erase_keys;
 	}
 
 	result = ide_init_key_buffer(&tx_key_buffer);
 	if (!result) {
-		return LIBSPDM_STATUS_LOW_ENTROPY;
+		status = LIBSPDM_STATUS_LOW_ENTROPY;
+		goto out_erase_keys;
 	}
 
 	/* IDE_KM_KEY_PROG: upstream port RX/TX */
@@ -266,14 +452,15 @@ ide_km_endpoint_rp_key_prog(struct dev_assign_info *info, uint8_t kslot)
 		if (status != LIBSPDM_STATUS_SUCCESS) {
 			ERROR("IDE_KM_KEY_PROG Failed: Endpoint RX id/sub_id: %d/%d\n",
 				stream_id, sub_stream);
-			return status;
+			goto out_erase_keys;
 		}
 
 		/* coverity[uninit_use:SUPPRESS] */
 		if (kp_ack_status != U(PCI_IDE_KM_KP_ACK_STATUS_SUCCESS)) {
 			ERROR("IDE_KM_KEY_PROG Ack failed: Endpoint RX id/sub_id: %d/%d\n",
 				stream_id, sub_stream);
-			return LIBSPDM_STATUS_INVALID_MSG_FIELD;
+			status = LIBSPDM_STATUS_INVALID_MSG_FIELD;
+			goto out_erase_keys;
 		}
 
 		status = pci_ide_km_key_prog(NULL, info->libspdm_ctx,
@@ -285,13 +472,14 @@ ide_km_endpoint_rp_key_prog(struct dev_assign_info *info, uint8_t kslot)
 		if (status != LIBSPDM_STATUS_SUCCESS) {
 			ERROR("IDE_KM_KEY_PROG Failed: Endpoint TX id/sub_id: %d/%d\n",
 			     stream_id, sub_stream);
-			return status;
+			goto out_erase_keys;
 		}
 
 		if (kp_ack_status != U(PCI_IDE_KM_KP_ACK_STATUS_SUCCESS)) {
 			ERROR("IDE_KM_KEY_PROG Ack failed: Endpoint TX id/sub_id: %d/%d\n",
 			     stream_id, sub_stream);
-			return LIBSPDM_STATUS_INVALID_MSG_FIELD;
+			status = LIBSPDM_STATUS_INVALID_MSG_FIELD;
+			goto out_erase_keys;
 		}
 	}
 
@@ -306,7 +494,8 @@ ide_km_endpoint_rp_key_prog(struct dev_assign_info *info, uint8_t kslot)
 		if (rc != 0) {
 			ERROR("EL3_IDE_KEY_PROG Failed: Root Port RX id/sub_id: %d/%d\n",
 				stream_id, sub_stream);
-			return (libspdm_return_t)-1;
+			status = LIBSPDM_STATUS_SEND_FAIL;
+			goto out_erase_keys;
 		}
 
 		rc = rmm_rp_ide_key_prog(info, &tx_key_buffer, kslot, sub_stream,
@@ -314,10 +503,14 @@ ide_km_endpoint_rp_key_prog(struct dev_assign_info *info, uint8_t kslot)
 		if (rc != 0) {
 			ERROR("EL3_IDE_KEY_PROG Failed: Root Port TX id/sub_id: %d/%d\n",
 				stream_id, sub_stream);
-			return (libspdm_return_t)-1;
+			status = LIBSPDM_STATUS_SEND_FAIL;
+			goto out_erase_keys;
 		}
 	}
 
+out_erase_keys:
+	mbedtls_platform_zeroize(&rx_key_buffer, sizeof(rx_key_buffer));
+	mbedtls_platform_zeroize(&tx_key_buffer, sizeof(tx_key_buffer));
 	return status;
 }
 
@@ -372,6 +565,8 @@ krefresh_err_out:
  * host and programming the keys to Root Port uses EL3 interface. The Root Port
  * programming ABIs in EL3 is platform dependent and the communication to the
  * Root Port could be blocking or non-blocking.
+ * The app remains exclusively owned across yields. Return the setup status;
+ * an error resume unwinds without starting another IDE step.
  */
 libspdm_return_t dev_assign_ide_setup(struct dev_assign_info *info)
 {
@@ -384,6 +579,10 @@ libspdm_return_t dev_assign_ide_setup(struct dev_assign_info *info)
 	uint8_t segment;
 	uint8_t max_port_index;
 	int rc;
+
+	if (info->enter_args.status == RMI_DEV_COMM_ENTER_STATUS_ERROR) {
+		return LIBSPDM_STATUS_SEND_FAIL;
+	}
 
 	rc = dvsec_init(info);
 	if (rc != 0) {
@@ -450,6 +649,8 @@ static libspdm_return_t update_teardown_status(libspdm_return_t old_status,
  * 3. Stop IDE at Upstream Port for Rx for each Sub-Stream
  * 4. Use internal interface to stop IDE at Root Port for Rx for each
  *    Sub-Stream
+ * The app remains exclusively owned across yields. Return the first failure,
+ * including an error resume; always attempt DVSEC unlock and deinitialization.
  */
 libspdm_return_t dev_assing_ide_teardown(struct dev_assign_info *info)
 {
@@ -457,12 +658,22 @@ libspdm_return_t dev_assing_ide_teardown(struct dev_assign_info *info)
 	libspdm_return_t status;
 	libspdm_return_t next_status;
 
+	status = LIBSPDM_STATUS_SEND_FAIL;
+	if (info->enter_args.status == RMI_DEV_COMM_ENTER_STATUS_ERROR) {
+		goto out_cleanup;
+	}
+
 	/* Step 1 & 2: Stop IDE at upstream port and root port for TX */
 	status = ide_km_endpoint_rp_key_set_stop(info,
 						 PCI_IDE_KM_KEY_DIRECTION_TX);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("IDE Teardown: Setting stop for TX failed, status=0x%x\n", status);
 		/* Do not return, attempt to continue teardown */
+	}
+
+	/* Abort must leave accepted EL3 work for recovery without starting RX. */
+	if (info->enter_args.status == RMI_DEV_COMM_ENTER_STATUS_ERROR) {
+		goto out_cleanup;
 	}
 
 	/* Step 3 & 4: Stop IDE at upstream port and root port for RX */
@@ -474,6 +685,7 @@ libspdm_return_t dev_assing_ide_teardown(struct dev_assign_info *info)
 	}
 	status = update_teardown_status(status, next_status);
 
+out_cleanup:
 	/* DVSEC unlock stream */
 	rc = dvsec_stream_unlock(info);
 	if (rc != 0) {
@@ -504,13 +716,16 @@ libspdm_return_t dev_assing_ide_teardown(struct dev_assign_info *info)
  *    Stream is in Secure state and enabled.
  * 5. Ensure that the stream is still locked (RMEDA_CTL2.SEL_STR_LOCK==1)
  * 6. Switch the keyslot and call refresh to EP and RP
+ * The app remains exclusively owned across yields. Return SUCCESS only after
+ * the complete refresh, otherwise ERROR with the current slot unchanged.
  */
 int dev_assign_ide_refresh_main(struct dev_assign_info *info)
 {
 	libspdm_return_t status;
 	uint8_t kslot_next;
 
-	if (!info->has_ide) {
+	if (!info->has_ide ||
+	    (info->enter_args.status == RMI_DEV_COMM_ENTER_STATUS_ERROR)) {
 		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 

@@ -688,7 +688,7 @@ static int host_dev_cache_dev_req_resp(struct host_pdev *h_pdev,
 	return rc;
 }
 
-static int host_pdev_spdm_rsp_communicate(struct host_pdev *h_pdev,
+int host_pdev_spdm_rsp_communicate(struct host_pdev *h_pdev,
 					  struct rmi_dev_comm_enter *dcomm_enter,
 					  struct rmi_dev_comm_exit *dcomm_exit)
 {
@@ -733,7 +733,8 @@ static int host_pdev_spdm_rsp_communicate(struct host_pdev *h_pdev,
 
 /*
  * Call either PDEV or VDEV communicate until the target state is reached for
- * either PDEV or VDEV
+ * either PDEV or VDEV. A firmware RSP_WAIT exit needs another communication
+ * call with status NONE and no device response, preserving the pending work.
  */
 int host_dev_communicate(struct host_realm *realm,
 			 struct host_pdev *h_pdev,
@@ -816,6 +817,7 @@ int host_dev_communicate(struct host_realm *realm,
 			}
 		} else {
 			dcomm_enter->status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+			dcomm_enter->resp_len = 0UL;
 		}
 
 		rc = host_dev_get_state(h_pdev, ep_pdev, h_vdev, &state);

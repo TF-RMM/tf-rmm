@@ -8,6 +8,7 @@
 
 #include <app_fw_structures.h>
 #include <dev_assign_defs.h>
+#include <dev_assign_ide.h>
 #include <dev_assign_structs.h>
 #include <smc-rmi.h>
 #include <sro_aux_object.h>
@@ -173,10 +174,13 @@ struct pdev {
 	/* The associated device */
 	struct pcie_dev dev;
 
+	/* Pending IDE request and cached completion. */
+	struct dev_assign_ide_ctx ide_km;
+
 	/* DA app cfg */
 	struct app_data_cfg da_app_data;
-	/* PDEV or VDEV granule whose operation yielded the DA app, or NULL. */
-	struct granule *da_app_yield_owner;
+	/* Owner of pending DA app work or its stream handshake; NULL when available. */
+	struct granule *da_app_owner;
 };
 COMPILER_ASSERT(offsetof(struct pdev, sro) == 0U);
 COMPILER_ASSERT(sizeof(struct pdev) <= GRANULE_SIZE);

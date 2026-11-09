@@ -10,6 +10,7 @@
 #include <debug.h>
 #include <dev.h>
 #include <dev_assign_app.h>
+#include <dev_assign_ide.h>
 #include <feature.h>
 #include <granule.h>
 #include <pcpu_data.h>
@@ -431,7 +432,8 @@ void pdev_create_continue_ep(unsigned long fid, struct smc_result *res)
 	bdf = pd->dev.bdf;
 
 	/* Call init routine to initialize device class specific state */
-	dparams.dev_handle = (void *)pd;
+	/* Use stable object identity, never a transient mapped PDEV pointer */
+	dparams.dev_handle = (void *)tr_granule_addr(g_pdev);
 	dparams.rmi_hash_algo = pd->rmi_hash_algo;
 	dparams.cert_slot_id = (uint8_t)pd->dev.cert_slot_id;
 	dparams.bdf = bdf;
@@ -798,7 +800,11 @@ static int pdev_dispatch_cmd_ready_ep(struct pdev *pd, struct rmi_dev_comm_enter
 	return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 }
 
-/* Dispatch or resume endpoint communication while its PDEV is locked. */
+/*
+ * Dispatch or resume endpoint communication with the PDEV locked; return an
+ * app status. Only an active stream operation uses
+ * the cached stream state to advance the peer handshake.
+ */
 static int pdev_dispatch_cmd_ep(struct pdev *pd, struct rmi_dev_comm_enter *enter_args,
 		struct rmi_dev_comm_exit *exit_args)
 {
@@ -810,19 +816,6 @@ static int pdev_dispatch_cmd_ep(struct pdev *pd, struct rmi_dev_comm_enter *ente
 	if (pd->da_app_data.exit_flag == APP_EXIT_SVC_YIELD_FLAG) {
 		rc = dev_assign_dev_communicate(&pd->da_app_data, enter_args,
 			exit_args, NULL, NULL, DEVICE_ASSIGN_APP_FUNC_ID_RESUME);
-		/* Make the pdev stream_op_state step to
-		 * STREAM_OP_STATE_EP_READY once the app run is finished for
-		 * EP_PDEV. (This code only runs for the EP PDEV for now, as the
-		 * RP_PDEV doesn't call the DA app.)
-		 */
-		if ((rc == DEV_ASSIGN_STATUS_SUCCESS) &&
-		    (pd->rmi_state == RMI_PDEV_STATE_READY) &&
-		    (pd->op.curr != PDEV_OP_NONE) &&
-		    (pd->op.stream_op_state == STREAM_OP_STATE_RP_READY)) {
-			exit_args->flags |= RMI_DEV_COMM_EXIT_FLAGS_STREAM_WAIT_BIT;
-			rc = DEV_ASSIGN_STATUS_COMM_BLOCKED_NO_APP_YIELD;
-			pd->op.stream_op_state = STREAM_OP_STATE_EP_READY;
-		}
 		goto out_handle_app_ret;
 	}
 
@@ -855,6 +848,15 @@ static int pdev_dispatch_cmd_ep(struct pdev *pd, struct rmi_dev_comm_enter *ente
 	}
 
 out_handle_app_ret:
+	/* Normal IDE returns need the same stream handshake as resumed commands. */
+	if ((rc == DEV_ASSIGN_STATUS_SUCCESS) &&
+	    (pd->rmi_state == RMI_PDEV_STATE_READY) &&
+	    pdev_comm_operation_is_stream(pd->op.curr) &&
+	    (pd->op.stream_op_state == STREAM_OP_STATE_RP_READY)) {
+		exit_args->flags |= RMI_DEV_COMM_EXIT_FLAGS_STREAM_WAIT_BIT;
+		rc = DEV_ASSIGN_STATUS_COMM_BLOCKED_NO_APP_YIELD;
+		pd->op.stream_op_state = STREAM_OP_STATE_EP_READY;
+	}
 	if (rc < 0) {
 		goto out;
 	}
@@ -1016,9 +1018,10 @@ static void vdev_set_comm_state(int rc, bool app_unwound, uint32_t *comm_state)
 }
 
 /*
- * Abort the shared DA app only when its yielded operation belongs to owner.
+ * Abort the shared DA app only when its pending operation belongs to owner.
  * The caller holds the PDEV lock and any VDEV lock for owner. Return a DA app
  * status; a failed unwind leaves the owner recorded for a later retry.
+ * Keep the PDEV mapped while the app unwinds so IDE services can access it.
  */
 int dev_abort_app_if_owner(struct pdev *pd, struct granule *owner)
 {
@@ -1027,12 +1030,11 @@ int dev_abort_app_if_owner(struct pdev *pd, struct granule *owner)
 
 	assert((pd != NULL) && (owner != NULL));
 
-	if ((PDEV_CATEGORY(pd) == RMI_PDEV_ROOTPORT) ||
-	    (pd->da_app_data.exit_flag != APP_EXIT_SVC_YIELD_FLAG)) {
-		pd->da_app_yield_owner = NULL;
+	if (PDEV_CATEGORY(pd) == RMI_PDEV_ROOTPORT) {
+		pd->da_app_owner = NULL;
 		return DEV_ASSIGN_STATUS_SUCCESS;
 	}
-	if (pd->da_app_yield_owner != owner) {
+	if (pd->da_app_owner != owner) {
 		return DEV_ASSIGN_STATUS_SUCCESS;
 	}
 
@@ -1047,7 +1049,7 @@ int dev_abort_app_if_owner(struct pdev *pd, struct granule *owner)
 		buffer_pdev_app_aux_unmap(aux_mapped_addr, pd->num_app_aux);
 	}
 	if (rc == DEV_ASSIGN_STATUS_SUCCESS) {
-		pd->da_app_yield_owner = NULL;
+		pd->da_app_owner = NULL;
 	}
 
 	return rc;
@@ -1057,8 +1059,11 @@ int dev_abort_app_if_owner(struct pdev *pd, struct granule *owner)
  * Dispatch PDEV or VDEV communication and complete its state transition.
  * The caller holds the PDEV granule lock and, for a VDEV, its granule lock.
  * g_vdev is that locked VDEV granule, or NULL for PDEV communication. Return
- * RMI_BUSY if a different operation owns the yielded app, otherwise an RMI
+ * RMI_BUSY if a different operation owns the app, otherwise an RMI
  * status for host buffer access. The app result updates state separately.
+ * Keep the PDEV mapped throughout app execution for IDE service access.
+ * Its fine granule supplies the PDEV identity for IDE services and cleanup.
+ * Reset shared IDE work budgets before dispatching PDEV communication.
  */
 unsigned long dev_communicate(struct pdev *pd,
 			      struct vdev *vd, struct granule *g_vdev,
@@ -1092,8 +1097,8 @@ unsigned long dev_communicate(struct pdev *pd,
 	if (comm_rc != RMI_SUCCESS) {
 		return comm_rc;
 	}
-	if ((pd->da_app_data.exit_flag == APP_EXIT_SVC_YIELD_FLAG) &&
-	    (pd->da_app_yield_owner != owner)) {
+	if ((pd->da_app_owner != NULL) &&
+	    (pd->da_app_owner != owner)) {
 		return RMI_BUSY;
 	}
 
@@ -1104,6 +1109,8 @@ unsigned long dev_communicate(struct pdev *pd,
 	}
 
 	if (vd == NULL) {
+		/* Initialize IDE bounds across DA app service in this communication call. */
+		dev_assign_ide_km_begin(&pd->ide_km);
 		rc = pdev_dispatch_cmd(pd, &enter_args, &exit_args);
 	} else {
 		rc = vdev_dispatch_cmd(pd, vd, &enter_args, &exit_args);
@@ -1119,16 +1126,16 @@ unsigned long dev_communicate(struct pdev *pd,
 		 * to exit args. If a VDEV operation yielded, unwind the app before
 		 * publishing the VDEV as error/idle. Otherwise VDEV_ABORT rejects
 		 * the idle channel and VDEV_UNLOCK attempts to start a new command
-		 * while the app is still yielded. Also unwind a yielded PDEV stop
-		 * before publishing the PDEV as stopped. PDEV_DESTROY runs app deinit
-		 * and cannot do so while the app is still yielded.
+		 * while the app is still yielded. Unwind PDEV operations too,
+		 * before making the channel idle.
 		 */
 		bool unwind;
 
 		if (vd != NULL) {
 			unwind = !app_unwound;
 		} else {
-			unwind = (pd->op.curr == PDEV_OP_STOP) && !app_unwound;
+			/* Unwind any PDEV command before releasing its ownership. */
+			unwind = PDEV_CATEGORY(pd) != RMI_PDEV_ROOTPORT;
 		}
 		if (unwind) {
 			int abort_rc = dev_assign_abort_app_operation(&pd->da_app_data);
@@ -1141,7 +1148,15 @@ unsigned long dev_communicate(struct pdev *pd,
 	if (aux_mapped_addr != NULL) {
 		buffer_pdev_app_aux_unmap(aux_mapped_addr, pd->num_app_aux);
 	}
-	pd->da_app_yield_owner = app_unwound ? NULL : owner;
+	pd->da_app_owner = (!app_unwound || IS_DEV_ASSIGN_STATUS_COMM_BLOCKED(rc)) ?
+		owner : NULL;
+	if ((vd == NULL) && app_unwound &&
+	    ((rc < 0) ||
+	     (enter_args.status == RMI_DEV_COMM_ENTER_STATUS_ERROR))) {
+		/* An error cannot discard firmware work accepted before the app exit. */
+		dev_assign_ide_km_orphan_owner(&pd->ide_km,
+						 tr_granule_addr(pd->g_pdev));
+	}
 
 	/* A rejected input returned above has no state transition. */
 	if (vd == NULL) {
@@ -1160,7 +1175,8 @@ unsigned long dev_communicate(struct pdev *pd,
  * data_addr	- PA of the communication data structure
  * res		- RMI status; RMI_BUSY if another operation owns the DA app
  *
- * The PDEV granule remains locked through communication and stream sync.
+ * After releasing all granule locks and mappings, try to deliver one cached
+ * result to another PDEV.
  */
 void smc_pdev_communicate(unsigned long pdev_addr,
 			  unsigned long dev_comm_data_addr,
@@ -1204,10 +1220,8 @@ void smc_pdev_communicate(unsigned long pdev_addr,
 	 */
 	if ((pd->dev_comm_state == DEV_COMM_IDLE) ||
 	    (pd->dev_comm_state == DEV_COMM_ERROR)) {
-		buffer_unmap(pd);
-		granule_unlock(g_pdev);
-		res->x[0] = RMI_ERROR_DEVICE;
-		return;
+		rmi_rc = RMI_ERROR_DEVICE;
+		goto out;
 	}
 
 	if ((pd->op.curr == PDEV_OP_CONNECT) ||
@@ -1228,8 +1242,10 @@ void smc_pdev_communicate(unsigned long pdev_addr,
 		pdev_stream_granules_unmap_unlock(pd->g_stream_aux, stream, pd->op.op_stream_type);
 	}
 
+out:
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);
+	dev_assign_ide_km_drain(pdev_addr);
 
 	res->x[0] = rmi_rc;
 }
@@ -1539,6 +1555,8 @@ out_pdev_buf_unmap:
 /*
  * Abort PDEV communication and make it idle after its app exits. A yielded
  * operation owned by a child VDEV is left running.
+ * Successful abort detaches pending IDE work or discards its saved result.
+ * Derive the IDE owner PA from the locked PDEV after app ownership is cleared.
  *
  * pdev_addr	- PA of the PDEV
  * res		- RMI status; RMI_ERROR_DEVICE if the app remains yielded
@@ -1580,12 +1598,23 @@ void smc_pdev_abort(unsigned long pdev_addr, struct smc_result *res)
 		goto out_pdev_buf_unmap;
 	}
 
-	/* The shared app may instead be yielded for a child VDEV. */
+	/*
+	 * Abort the owning DA application before orphaning its IDE-KM
+	 * operations. If the abort fails, preserve the pending operations
+	 * so that the application can be resumed or the abort retried.
+	 */
 	rc = dev_abort_app_if_owner(pd, g_pdev);
 	if (rc != DEV_ASSIGN_STATUS_SUCCESS) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_pdev_buf_unmap;
 	}
+
+	/*
+	 * Detach pending IDE-KM operations from the aborted PDEV while
+	 * keeping them tracked for subsequent polling and EL3 cleanup.
+	 */
+	dev_assign_ide_km_orphan_owner(&pd->ide_km,
+					 tr_granule_addr(pd->g_pdev));
 
 	pdev_comm_abort(pd);
 
@@ -1830,6 +1859,7 @@ static unsigned long validate_pdev_stream_params(struct rmi_pdev_stream_params *
 
 /*
  * Initiate connection of a PDEV stream.
+ * Reject an endpoint with an owned app operation before updating its stream data.
  *
  * stream_params_addr	- PA of PDEV stream parameters
  *
@@ -1904,6 +1934,7 @@ void smc_pdev_stream_connect(unsigned long stream_params_addr, struct smc_result
 	}
 
 	if ((((PDEV_CATEGORY(pd1) != RMI_PDEV_ENDPOINT_ACCEL_OFF_CHIP))) ||
+	    (pd1->da_app_owner != NULL) ||
 	    (pd1->rmi_state != RMI_PDEV_STATE_READY) ||
 	    (pd1->op.curr != PDEV_OP_NONE) ||
 	    (pd1->dev_comm_state != DEV_COMM_IDLE) ||

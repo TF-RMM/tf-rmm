@@ -263,6 +263,66 @@ TEST(host_da_e2e_tests, pdev_failed_abort_stop)
 }
 
 /*
+ * TC3: Finish endpoint STOP with RP_READY cached from a stream operation.
+ *
+ * Public APIs tested:
+ *   RMI_PDEV_STOP, RMI_PDEV_COMMUNICATE, RMI_PDEV_GET_STATE.
+ *
+ * Aim:
+ *   Complete STOP independently of the previous stream handshake.
+ *
+ * Method:
+ *   Disconnect a READY endpoint, cache RP_READY under its PDEV lock, then
+ *   request STOP and answer its SPDM requests using the host responder.
+ *
+ * Expected results:
+ *   STOP and COMMUNICATE return RMI_SUCCESS. Every exit clears STREAM_WAIT
+ *   and the final exit has zero flags with the endpoint in STOPPED.
+ */
+TEST(host_da_e2e_tests, pdev_stop_cached_rp_ready)
+{
+	struct host_pdev *pdev;
+	struct rmi_dev_comm_data *comm;
+	struct smc_result result = {};
+	struct granule *g_pdev;
+	struct pdev *pd;
+	void *endpoint;
+
+	CHECK_TRUE(host_pdev_probe_and_setup() > 0);
+	pdev = host_pdev_current();
+	CHECK_EQUAL(0, host_pdev_stream_disconnect(pdev));
+	endpoint = host_pdev_ptr(pdev, true);
+	g_pdev = tr_addr_to_granule((uintptr_t)endpoint);
+	granule_lock(g_pdev, GRANULE_STATE_PDEV);
+	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
+	pd->op.stream_op_state = STREAM_OP_STATE_RP_READY;
+	buffer_unmap(pd);
+	granule_unlock(g_pdev);
+
+	host_rmi_pdev_stop(endpoint, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	comm = host_pdev_comm_data(pdev);
+	comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+	comm->enter.resp_len = 0U;
+	do {
+		host_rmi_pdev_communicate(endpoint, comm, &result);
+		CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+		UNSIGNED_LONGS_EQUAL(0UL, comm->exit.flags &
+				     RMI_DEV_COMM_EXIT_FLAGS_STREAM_WAIT_BIT);
+		comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+		comm->enter.resp_len = 0U;
+		if ((comm->exit.flags & RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U) {
+			CHECK_EQUAL(0, host_pdev_spdm_rsp_communicate(pdev, &comm->enter,
+								     &comm->exit));
+		}
+	} while (comm->exit.flags != 0U);
+	CHECK_EQUAL(RMI_PDEV_STATE_STOPPED, pdev_state(endpoint));
+	CHECK_EQUAL(0, host_pdev_destroy(pdev, true));
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	host_pdev_cleanup(pdev, true);
+}
+
+/*
  * Verify that failed DevCommExit copyout still releases a stopped PDEV.
  *
  * Setup: Establish a real SPDM session and IDE stream for the endpoint and
@@ -605,11 +665,33 @@ TEST(host_da_e2e_tests, vdev_destroy_pending_lock)
 }
 
 /*
- * GET_MEASUREMENTS admission depends on VDEV communication, independently of
- * PDEV communication, and must preserve pending and active LOCK operations.
- * DESTROY must preserve the yielded app's VDEV owner so ABORT can unwind it. This
- * isolated case ends after verifying that the app has exited and its
- * ownership has been released.
+ * TC1: Preserve a yielded VDEV owner until abort unwinds its app.
+ *
+ * Public APIs tested:
+ *   smc_vdev_get_measurements(), smc_vdev_lock(), smc_vdev_communicate(),
+ *   smc_vdev_destroy(), smc_vdev_abort() through the host RMI wrappers where
+ *   applicable.
+ *
+ * Aim:
+ *   Admit measurements according to VDEV communication state, preserve pending
+ *   and active LOCK operations on rejection, and retain the yielded app's
+ *   owner until ABORT can unwind it.
+ *
+ * Method:
+ *   Create a DA Realm with one assigned VDEV. Request raw measurements with
+ *   nonce bytes i + 1 while PDEV communication is PENDING, ACTIVE and ERROR;
+ *   restore PDEV IDLE before completing each exchange. Queue LOCK and retry
+ *   measurements both before and after COMMUNICATE yields the app. Attempt
+ *   DESTROY while LOCK is active, then ABORT and inspect ownership.
+ *
+ * Expected results:
+ *   Initial measurement requests return RMI_SUCCESS, retain the raw flag and
+ *   nonce, and leave PDEV communication unchanged. Each exchange completes
+ *   with VDEV communication IDLE. Measurements during LOCK and DESTROY of its
+ *   yielded owner return RMI_ERROR_DEVICE without replacing LOCK or its
+ *   communication state. The VDEV stays UNLOCKED and owns the yielded app.
+ *   ABORT returns RMI_SUCCESS, sets the VDEV to ERROR with communication IDLE,
+ *   exits the app and clears ownership. The PDEV still has one VDEV.
  */
 TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 {
@@ -737,7 +819,7 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	granule_lock(g_pdev, GRANULE_STATE_PDEV);
 	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
 	CHECK_EQUAL(APP_EXIT_SVC_YIELD_FLAG, pd->da_app_data.exit_flag);
-	POINTERS_EQUAL(g_vdev, pd->da_app_yield_owner);
+	POINTERS_EQUAL(g_vdev, pd->da_app_owner);
 	CHECK_EQUAL(1U, pd->num_vdevs);
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);
@@ -751,7 +833,7 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	granule_lock(g_pdev, GRANULE_STATE_PDEV);
 	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
 	CHECK_EQUAL(APP_EXIT_SVC_EXIT_FLAG, pd->da_app_data.exit_flag);
-	POINTERS_EQUAL(NULL, pd->da_app_yield_owner);
+	POINTERS_EQUAL(NULL, pd->da_app_owner);
 	CHECK_EQUAL(1U, pd->num_vdevs);
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);

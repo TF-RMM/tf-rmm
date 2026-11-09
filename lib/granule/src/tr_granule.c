@@ -474,6 +474,48 @@ unsigned long tr_find_lock_granule(unsigned long addr,
 }
 
 /*
+ * Select a fine granule under the tracking-region read lock and attempt its
+ * bitlock once. The caller holds no other granule locks. Validate state under
+ * the acquired lock; return RMI_BUSY for contention or the usual lookup/state
+ * error with *g NULL. On success, the granule lock stabilizes its representation.
+ */
+/* cppcheck-suppress misra-c2012-8.7 */
+unsigned long tr_find_trylock_granule(unsigned long addr,
+				      unsigned char expected_state,
+				      struct granule **g)
+{
+	struct tracking_region *tr;
+	unsigned long ret;
+
+	assert(g != NULL);
+	*g = NULL;
+	if (!GRANULE_ALIGNED(addr)) {
+		return RMI_ERROR_INPUT;
+	}
+	tr = tracking_region_find(addr, TR_MEM_TYPE_CONV);
+	if (tr == NULL) {
+		return RMI_ERROR_INPUT;
+	}
+	tracking_region_read_lock(tr);
+	ret = tr_select_granule(tr, addr, GRANULE_SIZE, g);
+	if (ret == RMI_SUCCESS) {
+		if (!granule_bitlock_try_acquire(*g)) {
+			ret = RMI_BUSY;
+		} else if (granule_get_state(*g) != expected_state) {
+			granule_bitlock_release(*g);
+			ret = RMI_ERROR_INPUT;
+		} else {
+			__granule_assert_unlocked_invariants(*g, expected_state);
+		}
+	}
+	tracking_region_read_unlock(tr);
+	if (ret != RMI_SUCCESS) {
+		*g = NULL;
+	}
+	return tr_encode_lookup_result(ret, addr);
+}
+
+/*
  * Find the granule currently representing @addr, lock it in @expected_state,
  * and report the size of the physical range it represents in *@tracking_size.
  *

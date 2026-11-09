@@ -76,6 +76,10 @@ struct host_vdev *host_vdev_current(void);
 
 /* Return the RMI object and NS communication page owned by a PDEV context. */
 void *host_pdev_ptr(struct host_pdev *pdev, bool endpoint);
+/* Exchange one outstanding endpoint request using its own communication page. */
+int host_pdev_spdm_rsp_communicate(struct host_pdev *pdev, struct rmi_dev_comm_enter *enter,
+				  struct rmi_dev_comm_exit *exit_args);
+
 struct rmi_dev_comm_data *host_pdev_comm_data(struct host_pdev *pdev);
 
 /* Return the RMI object and NS communication page owned by a VDEV context. */
