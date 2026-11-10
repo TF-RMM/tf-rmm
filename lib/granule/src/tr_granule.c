@@ -902,6 +902,24 @@ static void tr_sort_granules(struct tr_granule_set *gs, unsigned long n)
 	}
 }
 
+/* Lock protected pointers using the same ordering as tracking lookups. */
+/* cppcheck-suppress misra-c2012-8.7 */
+void granule_lock_two(struct granule *g1, unsigned char expected_state1,
+		      struct granule *g2, unsigned char expected_state2)
+{
+	struct tr_granule_set gs[] = {
+		{ .g = g1, .state = expected_state1 },
+		{ .g = g2, .state = expected_state2 }
+	};
+
+	assert((g1 != NULL) && (g2 != NULL) && (g1 != g2));
+	gs[0].addr = tr_granule_addr(g1);
+	gs[1].addr = tr_granule_addr(g2);
+	tr_sort_granules(gs, ARRAY_SIZE(gs));
+	granule_lock(gs[0].g, gs[0].state);
+	granule_lock(gs[1].g, gs[1].state);
+}
+
 /*
  * Lock @n independently addressed fine granules in state and PA order,
  * rejecting duplicate addresses. Each lookup acquires its own region reader

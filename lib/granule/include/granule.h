@@ -255,6 +255,18 @@ static inline void granule_lock(struct granule *g,
 	__granule_assert_unlocked_invariants(g, expected_state);
 }
 
+/*
+ * Lock two protected fine granules in global state and then PA order.
+ * The caller must keep both distinct granules, their expected states and fine
+ * metadata stable until both locks are held, and respect any locks already held.
+ * RTT, DATA and AUX granules still require their hierarchy and ownership rules.
+ * No tracking-region reader is acquired, so a pending tracking transition does
+ * not prevent locking granules whose representation is pinned by the caller.
+ * Return with both locks held; invalid pointers or states are programming errors.
+ */
+void granule_lock_two(struct granule *g1, unsigned char expected_state1,
+		      struct granule *g2, unsigned char expected_state2);
+
 static inline void granule_unlock(struct granule *g)
 {
 	__granule_assert_unlocked_invariants(g, granule_get_state(g));
