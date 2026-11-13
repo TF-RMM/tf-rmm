@@ -42,6 +42,11 @@ static bool msi_addr_is_valid(unsigned long addr, unsigned int pa_size)
 }
 
 /*
+ * Validate and cache @params while the caller holds the lock on an inactive
+ * PSMMU and has checked that no incomplete SRO owns the device.
+ * Return true after caching valid parameters, or false without changing them.
+ * Both pointers must be non-NULL.
+ *
  * MSI configuration is accepted when it was advertised by the boot manifest
  * and implemented by the Realm SMMU.
  */
@@ -55,6 +60,7 @@ bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, const struct psmmu_pa
 
 	assert(smmu != NULL);
 	assert(params != NULL);
+	assert(smmu->state == PSMMU_INACTIVE);
 
 	flags = params->flags;
 

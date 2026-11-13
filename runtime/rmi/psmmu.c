@@ -120,10 +120,14 @@ out:
  * Parameters:
  *   psmmu_ptr	- Physical address of PSMMU identified by the base physical address of
  *		  SMMUv3_PAGE_0 for the Non-secure SMMU instance.
- *   params_ptr	- Physical address of PSMMU parameters.
+ *   params_ptr	- Granule-aligned Non-secure physical address of PSMMU parameters.
+ *   res	- Receives the command result and any memory donation request.
  *
- * Return:
- *		- Command result.
+ * Store parameters under the inactive PSMMU's lock before binding the
+ * activation SRO. The SRO retains ownership across returns to the Host.
+ *
+ * Returns RMI_INCOMPLETE through @res when donations are required, or the
+ * applicable RMI error when validation or resource allocation fails.
  */
 /* cppcheck-suppress misra-c2012-8.7 */
 void smc_psmmu_activate(unsigned long psmmu_ptr, unsigned long params_ptr,

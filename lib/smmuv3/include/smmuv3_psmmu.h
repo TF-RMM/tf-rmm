@@ -32,7 +32,7 @@ struct rmi_psmmu_info;
 struct sro_smmu_object;
 
 struct smmuv3_dev *smmuv3_psmmu_find(unsigned long psmmu_ptr);
-/* Caller holds the PSMMU lock while validating and saving parameters. */
+/* Caller holds the inactive PSMMU's lock while validating and saving parameters. */
 bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, const struct psmmu_params *params);
 void smmuv3_psmmu_get_info(struct smmuv3_dev *smmu, struct rmi_psmmu_info *info);
 bool smmuv3_psmmu_validate_sid(struct smmuv3_dev *smmu, unsigned long sid);
