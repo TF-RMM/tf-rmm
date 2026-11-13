@@ -12,6 +12,7 @@
 #include <host_rhi.h>
 #include <host_rmi_wrappers.h>
 #include <host_spdm_rsp_ifc.h>
+#include <host_sro.h>
 #include <host_utils.h>
 #include <host_utils_pci.h>
 #include <platform_api.h>

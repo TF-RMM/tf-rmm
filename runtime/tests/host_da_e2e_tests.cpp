@@ -14,6 +14,7 @@ extern "C" {
 #include <granule.h>
 #include <host_da.h>
 #include <host_rmi_wrappers.h>
+#include <host_sro.h>
 #include <host_utils.h>
 #include <platform_api.h>
 #include <realm.h>

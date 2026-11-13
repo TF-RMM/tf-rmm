@@ -40,6 +40,11 @@ target_sources(rmm-host-harness
             "src/host_utils.c"
             "src/host_utils_pci.c")
 
+# These variants provide the granule allocator hooks used by the SRO driver.
+if(HOST_VARIANT STREQUAL "host_build" OR HOST_VARIANT STREQUAL "host_test")
+    target_sources(rmm-host-harness PRIVATE "src/host_sro.c")
+endif()
+
 target_include_directories(rmm-host-harness
     PUBLIC "include"
     PRIVATE "src")

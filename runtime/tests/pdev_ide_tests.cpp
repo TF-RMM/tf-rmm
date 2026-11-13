@@ -14,6 +14,7 @@ extern "C" {
 extern "C" {
 #include <glob_data.h>
 #include <host_da.h>
+#include <host_sro.h>
 #include <host_utils_pci.h>
 #include <smc-handler.h>
 #include <status.h>

@@ -34,14 +34,6 @@ struct host_realm {
 struct host_pdev;
 struct host_vdev;
 
-/* Each Host variant supplies its own non-overlapping granule allocator. */
-void *allocate_granule(unsigned int num_granules);
-void *allocate_granule_aligned(unsigned int num_granules);
-
-/* Complete an SRO, including any Host-owned memory donation or reclaim. */
-int host_sro_drive(unsigned long handle, unsigned long ret_status,
-		   unsigned long donate_req);
-
 /* Probe a single-RID endpoint. Return its ID, zero if unavailable, or -1 on error. */
 int host_pdev_probe_and_setup(void);
 /* Probe an endpoint with num_rids consecutive RIDs using the same return convention. */

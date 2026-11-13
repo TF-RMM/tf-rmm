@@ -5,8 +5,8 @@
 
 #include <assert.h>
 #include <debug.h>
-#include <host_da.h>
 #include <host_rmi_wrappers.h>
+#include <host_sro.h>
 #include <smc-rmi.h>
 #include <status.h>
 #include <stdbool.h>
@@ -76,9 +76,9 @@ static int host_sro_prepare_donation(uintptr_t base, uintptr_t end,
  * Drive a generic SRO (Split RMI Operation) flow to completion.
  *
  * Handles:
- *  - MEM_REQ_DONATE: Allocates granules (aligned if contiguous), delegates,
- *    builds the address descriptor list, and calls OP_MEM_DONATE.
- *  - MEM_REQ_RECLAIM: Issues OP_MEM_RECLAIM to acknowledge returned memory.
+ *  - MEM_REQ_DONATE: Allocates granules (aligned if contiguous), prepares the
+ *    requested donor state, builds the address list, and calls OP_MEM_DONATE.
+ *  - MEM_REQ_RECLAIM: Issues OP_MEM_RECLAIM and undelegates returned memory.
  *  - MEM_REQ_NONE: Issues OP_CONTINUE to finalize the operation.
  *
  * Parameters:
@@ -86,7 +86,9 @@ static int host_sro_prepare_donation(uintptr_t base, uintptr_t end,
  *  - ret_status: Full return code (x[0] of the initiating RMI call)
  *  - donate_req: Donation requirements (x[2] of the initiating RMI call)
  *
- * Returns 0 on success, -1 on failure.
+ * The caller must initialize the Host RMI environment and exclusively own the
+ * operation. The Host variant supplies the granule allocator hooks declared
+ * in host_sro.h. Returns 0 on success, -1 on failure.
  */
 int host_sro_drive(unsigned long handle, unsigned long ret_status,
 		   unsigned long donate_req)

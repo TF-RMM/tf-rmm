@@ -8,6 +8,7 @@
 #include <debug.h>
 #include <host_realm.h>
 #include <host_rmi_wrappers.h>
+#include <host_sro.h>
 #include <host_utils.h>
 #include <pcpu_data.h>
 #include <platform_api.h>

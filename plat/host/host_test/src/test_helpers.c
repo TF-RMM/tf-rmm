@@ -10,8 +10,8 @@
 #include <errno.h>
 #include <glob_data.h>
 #include <granule.h>
-#include <host_da.h>
 #include <host_rmi_wrappers.h>
+#include <host_sro.h>
 #include <host_utils.h>
 #include <limits.h>
 #include <mec.h>
