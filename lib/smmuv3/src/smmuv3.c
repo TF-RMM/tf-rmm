@@ -1084,6 +1084,11 @@ struct smmuv3_dev *get_by_index(unsigned int smmu_idx, unsigned int sid)
 	return smmu;
 }
 
+/*
+ * Change a configured STE under the SMMU lock. The caller serializes STE
+ * ownership. Disabling repeats invalidation and synchronization even if a
+ * previous attempt cleared STE.V before failing. Return 0 or a negative error.
+ */
 static int change_ste(unsigned int smmu_idx, unsigned int sid, bool enable)
 {
 	struct smmuv3_dev *smmu;
@@ -1123,14 +1128,20 @@ static int change_ste(unsigned int smmu_idx, unsigned int sid, bool enable)
 
 	/* Check STE.V bit */
 	valid = (ste_ptr->ste[0] & STE0_V_BIT) != 0UL;
-	if (valid == enable) {
-		/* STE is already enabled/disabled */
+
+	/*
+	 * Reject an unconfigured STE or an attempt to enable an already
+	 * enabled STE.
+	 */
+	if ((ste_ptr->ste[0] == 0UL) || (valid && enable)) {
 		spinlock_release(&smmu->lock);
 		return -EINVAL;
 	}
 
-	/* Toggle STE.V bit */
-	ste_ptr->ste[0] ^= STE0_V_BIT;
+	/* Leave STE.V clear when retrying a failed disable. */
+	if (valid != enable) {
+		ste_ptr->ste[0] ^= STE0_V_BIT;
+	}
 	dsb(ish);
 
 	/* Invalidate configuration structure */
