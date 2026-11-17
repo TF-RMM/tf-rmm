@@ -312,8 +312,8 @@ TEST(host_da_e2e_tests, pdev_stop_copyout)
 /*
  * Verify the explicit INIT operation from VDEV_CREATE to VDEV_UNLOCKED.
  *
- * Setup: Create a DA-enabled Realm and PDEV, then create a VDEV without
- * driving its initial communication.
+ * Setup: Create a DA-enabled Realm and PDEV. Fail VDEV creation before PSMMU
+ * setup, then retry with the same VDEV ID without driving communication.
  * Action: Reject an unsolicited response, then communicate with status NONE.
  * Expected: CREATE leaves INIT pending in NEW; the rejected input preserves
  * that state; completion returns no device request and clears the operation.
@@ -346,6 +346,8 @@ TEST(host_da_e2e_tests, vdev_init_operation)
 	/* Establish SPDM/IDE and a PSMMU stream table for the Realm device. */
 	pdev_id = host_pdev_probe_and_setup();
 	CHECK_TRUE(pdev_id > 0);
+	/* A stream configuration failure must leave the VDEV ID free to retry. */
+	CHECK_EQUAL(-1, host_vdev_create_pending(&host_realm, (unsigned long)pdev_id));
 	CHECK_EQUAL(0, host_psmmu_setup(0U, (unsigned long)pdev_id));
 	/* Leave CREATE at NEW/PENDING so INIT can be tested before completion. */
 	vdev_id = host_vdev_create_pending(&host_realm, (unsigned long)pdev_id);
