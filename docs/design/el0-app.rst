@@ -461,6 +461,9 @@ X0 register.
 The el0_app framework calls app_enter in a loop. It exits the loop
 if the SVC immediate value reports function return or yield (in future).
 
+For Root Port IDE services and asynchronous completion handling, see
+:ref:`ide_key_management_completion`.
+
 ********************
 Debugging RMM on FVP
 ********************

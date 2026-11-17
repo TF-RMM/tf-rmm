@@ -17,6 +17,7 @@ Design
     psmmu-sro
     file-org-and-config
     pdev_aux_granules
+    ide-operations
     fake-host-architecture
     cold-and-warm-boot-design
     el0-app
