@@ -30,3 +30,5 @@ endif()
 
 target_sources(rmm-lib-glob_data
             PRIVATE "src/glob_data.c")
+
+rmm_unittest_include("tests/CMakeLists.txt")

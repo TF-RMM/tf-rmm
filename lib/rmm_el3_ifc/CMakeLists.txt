@@ -65,3 +65,5 @@ if (NOT RMM_ARCH STREQUAL fake_host)
     target_sources(rmm-lib-rmm_el3_ifc
         PRIVATE "src/${RMM_ARCH}/rmm_el3_ifc_helpers.S")
 endif()
+
+rmm_unittest_include("tests/CMakeLists.txt")

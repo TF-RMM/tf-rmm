@@ -638,8 +638,10 @@ void host_firme_enable_mecid_fr1(bool enable)
 
 
 /*
- * Dispatch simulated EL3 services. Successful legacy GTSI calls also update
- * the optional PAS model; reject unbacked addresses when that model is active.
+ * Dispatch simulated EL3 services without test callbacks. @args and @res must
+ * point to valid SMC argument and result structures; results are written to
+ * @res. Successful legacy GTSI calls also update the optional PAS model;
+ * reject unbacked addresses when that model is active.
  * LFA notifications succeed because this model does not activate firmware.
  */
 void host_monitor_call_default(unsigned long id, struct smc_args *args,

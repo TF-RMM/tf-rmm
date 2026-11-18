@@ -2691,3 +2691,49 @@ TEST(granule, granule_unlock_transition_to_delegated_TC1)
 	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
 			granule_unlocked_state(granule));
 }
+
+/*
+ * TC1: Tracking-aware try-lock validates state and does not wait on contention.
+ *
+ * Public APIs tested:
+ *   tr_find_trylock_granule().
+ *
+ * Aim:
+ *   Keep drain lookups safe across invalid addresses and granule reuse.
+ *
+ * Method:
+ *   Allocate one granule in PDEV state. Try an unaligned address, the locked
+ *   granule, a wrong expected state and the unlocked granule in PDEV state.
+ *
+ * Expected results:
+ *   INPUT, BUSY, INPUT with NULL outputs, then SUCCESS with the correct granule
+ *   locked and releasable by the caller.
+ */
+TEST(granule, tr_find_trylock_granule_TC1)
+{
+	struct granule *g;
+	struct granule *expected;
+	unsigned long addr;
+
+	test_helpers_allocate_reset();
+	addr = test_helpers_allocate_granules(1U);
+	expected = tr_addr_to_granule(addr);
+	granule_lock(expected, GRANULE_STATE_NS);
+	granule_unlock_transition(expected, GRANULE_STATE_PDEV);
+
+	UNSIGNED_LONGS_EQUAL(RMI_ERROR_INPUT,
+		tr_find_trylock_granule(addr + 1UL, GRANULE_STATE_PDEV, &g));
+	POINTERS_EQUAL(NULL, g);
+	granule_lock(expected, GRANULE_STATE_PDEV);
+	UNSIGNED_LONGS_EQUAL(RMI_BUSY,
+		tr_find_trylock_granule(addr, GRANULE_STATE_PDEV, &g));
+	POINTERS_EQUAL(NULL, g);
+	granule_unlock(expected);
+	UNSIGNED_LONGS_EQUAL(RMI_ERROR_INPUT,
+		tr_find_trylock_granule(addr, GRANULE_STATE_NS, &g));
+	POINTERS_EQUAL(NULL, g);
+	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS,
+		tr_find_trylock_granule(addr, GRANULE_STATE_PDEV, &g));
+	POINTERS_EQUAL(expected, g);
+	granule_unlock_transition(g, GRANULE_STATE_NS);
+}

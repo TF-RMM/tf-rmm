@@ -35,3 +35,5 @@ else()
     target_sources(rmm-lib-dev_assign
         PRIVATE "src/dev_assign_ide_km.c")
 endif()
+
+rmm_unittest_include("tests/CMakeLists.txt")

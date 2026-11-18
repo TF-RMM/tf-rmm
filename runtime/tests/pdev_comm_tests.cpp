@@ -215,3 +215,93 @@ TEST(pdev_comm_tests, abort_non_owner_preserves_yielded_app)
 	POINTERS_EQUAL(&first_vdev, pd.da_app_owner);
 	CHECK_EQUAL(APP_EXIT_SVC_YIELD_FLAG, pd.da_app_data.exit_flag);
 }
+
+/*
+ * TC2: Keep the stream handshake active after the app returns.
+ *
+ * Public APIs tested:
+ *   pdev_comm_complete().
+ *
+ * Aim:
+ *   Preserve a pending CONNECT handshake when the app exits without yielding.
+ *
+ * Method:
+ *   Set the PDEV state to READY and the current operation to CONNECT. Call
+ *   pdev_comm_complete() with DEV_ASSIGN_STATUS_COMM_BLOCKED_NO_APP_YIELD
+ *   and app_unwound=true.
+ *
+ * Expected results:
+ *   Communication becomes DEV_COMM_ACTIVE. The operation remains
+ *   PDEV_OP_CONNECT and the PDEV state remains RMI_PDEV_STATE_READY.
+ */
+TEST(pdev_comm_tests, stream_wait_remains_active)
+{
+	pd.rmi_state = RMI_PDEV_STATE_READY;
+	pd.op.curr = PDEV_OP_CONNECT;
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_COMM_BLOCKED_NO_APP_YIELD, true);
+	CHECK_EQUAL(DEV_COMM_ACTIVE, pd.dev_comm_state);
+	CHECK_EQUAL(PDEV_OP_CONNECT, pd.op.curr);
+	CHECK_EQUAL(RMI_PDEV_STATE_READY, pd.rmi_state);
+}
+
+/*
+ * TC3: Wait for app cancellation before completing a failed stream operation.
+ *
+ * Public APIs tested:
+ *   pdev_comm_complete().
+ *
+ * Aim:
+ *   Prevent an error from publishing IDLE before app cancellation finishes.
+ *
+ * Method:
+ *   Set the PDEV state to READY and the operation to CONNECT. Call
+ *   pdev_comm_complete() with DEV_ASSIGN_STATUS_DEVICE_ERROR and app_unwound=false,
+ *   then repeat with app_unwound=true.
+ *
+ * Expected results:
+ *   The first call leaves communication ACTIVE and the operation CONNECT.
+ *   The second sets DEV_COMM_IDLE, RMI_PDEV_STATE_ERROR and
+ *   PDEV_OP_STREAM_COMPLETE after the app has exited.
+ */
+TEST(pdev_comm_tests, failed_stream_waits_for_app_cancellation)
+{
+	pd.rmi_state = RMI_PDEV_STATE_READY;
+	pd.op.curr = PDEV_OP_CONNECT;
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_DEVICE_ERROR, false);
+	CHECK_EQUAL(DEV_COMM_ACTIVE, pd.dev_comm_state);
+	CHECK_EQUAL(PDEV_OP_CONNECT, pd.op.curr);
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_DEVICE_ERROR, true);
+	CHECK_EQUAL(DEV_COMM_IDLE, pd.dev_comm_state);
+	CHECK_EQUAL(RMI_PDEV_STATE_ERROR, pd.rmi_state);
+	CHECK_EQUAL(PDEV_OP_STREAM_COMPLETE, pd.op.curr);
+}
+
+/*
+ * TC4: Preserve stream ownership when aborting another granule.
+ *
+ * Public APIs tested:
+ *   dev_abort_app_if_owner().
+ *
+ * Aim:
+ *   Preserve ownership while the stream handshake has no suspended app stack.
+ *
+ * Method:
+ *   Record an owner granule with APP_EXIT_SVC_EXIT_FLAG, then call
+ *   dev_abort_app_if_owner() for a different granule. Leave the app
+ *   uninitialized so an attempt to enter its abort path fails.
+ *
+ * Expected results:
+ *   The call returns DEV_ASSIGN_STATUS_SUCCESS. The owner pointer and
+ *   APP_EXIT_SVC_EXIT_FLAG remain unchanged.
+ */
+TEST(pdev_comm_tests, abort_non_owner_preserves_stream_wait)
+{
+	struct granule owner = {};
+	struct granule other = {};
+
+	pd.da_app_owner = &owner;
+	pd.da_app_data.exit_flag = APP_EXIT_SVC_EXIT_FLAG;
+	CHECK_EQUAL(DEV_ASSIGN_STATUS_SUCCESS, dev_abort_app_if_owner(&pd, &other));
+	POINTERS_EQUAL(&owner, pd.da_app_owner);
+	CHECK_EQUAL(APP_EXIT_SVC_EXIT_FLAG, pd.da_app_data.exit_flag);
+}

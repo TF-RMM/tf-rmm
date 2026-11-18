@@ -6,6 +6,15 @@
 target_include_directories(rmm-runtime
     PRIVATE "tests")
 
+rmm_build_unittest(NAME pdev_ide_tests
+                   ADDITIONAL_TEST_GROUPS pdev_ide_lifecycle_tests
+                   LIBRARIES rmm-lib-dev_assign-test_helpers
+                   TARGET rmm-runtime
+                   SOURCES "tests/pdev_ide_tests.cpp"
+                   ITERATIONS 1)
+
+set_tests_properties(pdev_ide_tests pdev_ide_lifecycle_tests PROPERTIES TIMEOUT 30)
+
 # Add test functionality
 rmm_build_unittest(NAME app_instance_tests
                    LIBRARIES rmm-platform
@@ -53,6 +62,7 @@ rmm_build_unittest(NAME host_da_e2e_tests
                    TARGET rmm-runtime
                    SOURCES "tests/host_da_e2e_tests.cpp"
                    RUN_ISOLATED_TESTS
+                       pdev_ide_rsp_wait
                        pdev_yielded_abort_stop
                        pdev_failed_abort_stop
                        pdev_stop_cached_rp_ready
@@ -65,6 +75,7 @@ rmm_build_unittest(NAME host_da_e2e_tests
                        vdev_freshness_lifecycle)
 
 set_tests_properties(
+    host_da_e2e_tests::pdev_ide_rsp_wait
     host_da_e2e_tests::pdev_yielded_abort_stop
     host_da_e2e_tests::pdev_failed_abort_stop
     host_da_e2e_tests::pdev_stop_cached_rp_ready
