@@ -36,6 +36,7 @@
 #define E_RMM_NOTSUP			(-9)
 #define E_RMM_BUSY			(-10)
 #define E_RMM_DENIED			(-11)
+#define E_RMM_OP_CONFLICT		(-13)
 
 /****************************************
  * Generic defines for RMM-EL3 interface
@@ -294,7 +295,10 @@ static inline size_t rmm_el3_ifc_get_shared_buf_size(void)
 	return SZ_4K;
 }
 
-/* This helper converts RMM EL3 interface error codes to generic error code. */
+/*
+ * Convert RMM EL3 interface status to zero or a negative generic errno.
+ * Use EINPROGRESS for accepted work and EALREADY for an operation conflict.
+ */
 static inline int rmm_errno_to_generic_errno(int rmm_errno)
 {
 	int rc;
@@ -322,6 +326,9 @@ static inline int rmm_errno_to_generic_errno(int rmm_errno)
 		break;
 	case E_RMM_IN_PROGRESS:
 		rc = -EINPROGRESS;
+		break;
+	case E_RMM_OP_CONFLICT:
+		rc = -EALREADY;
 		break;
 	case E_RMM_NOTSUP:
 		rc = -ENOTSUP;

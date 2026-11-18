@@ -129,10 +129,12 @@ static inline bool firme_supports_ ## abi(void) 			\
 #define FIRME_MECID_FR1_COMMON_MECID_WIDTH_BITS_WIDTH	UL(4)
 
 /*
- * Convert FIRME status to RMM EL3 interface status. E_RMM_AGAIN preserves an
- * operation conflict separately from BUSY: a GPI conflict invalidates the
- * continuation cookie and requires a fresh GPI_SET for the remaining range.
- * FIRME_INCOMPLETE maps to E_RMM_IN_PROGRESS for a retained operation.
+ * Convert FIRME status codes to RMM EL3 interface error codes.
+ *
+ * FIRME_INCOMPLETE retains the caller's operation and maps to E_RMM_IN_PROGRESS.
+ * FIRME_OP_CONFLICT maps to E_RMM_OP_CONFLICT because another operation conflicts
+ * with this request. Keep both distinct from E_RMM_AGAIN, which permits retrying
+ * an invocation without establishing that its operation was accepted.
  * Status is a signed W0 value; ignore any upper X0 bits supplied by a caller.
  */
 static inline int firme_errno_to_rmm_errno(uint64_t firme_errno)
@@ -156,7 +158,7 @@ static inline int firme_errno_to_rmm_errno(uint64_t firme_errno)
 		rc = E_RMM_BUSY;
 		break;
 	case FIRME_OP_CONFLICT:
-		rc = E_RMM_AGAIN;
+		rc = E_RMM_OP_CONFLICT;
 		break;
 	case FIRME_DENIED:
 		rc = E_RMM_DENIED;

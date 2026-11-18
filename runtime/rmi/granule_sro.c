@@ -54,7 +54,7 @@ static bool granule_delegate_can_retry(int ret)
  *	  rollback; this error must not reach the Host until rollback completes.
  *	- RMI_BUSY: EL3 is busy without progress, or no SRO context
  *		    is free and at least one is reserved.
- *	- RMI_BLOCKED: All SRO contexts are sealed, or EL3 reported a conflict.
+ *	- RMI_BLOCKED: All SRO contexts are sealed, or EL3 returned E_RMM_OP_CONFLICT.
  *	  A partial tracking unit retains its context for rollback; this result
  *	  must not reach the Host until that prefix has been returned to NS.
  *	- RMI_ERROR_INPUT: EL3 failed before making progress.
@@ -97,7 +97,7 @@ static unsigned long granule_range_delegate_el3(unsigned long addr,
 		if (granule_delegate_can_retry(el3_ret)) {
 			return RMI_INCOMPLETE;
 		}
-		if (el3_ret == E_RMM_AGAIN) {
+		if (el3_ret == E_RMM_OP_CONFLICT) {
 			return RMI_BLOCKED;
 		}
 		return granule_tracking_error(addr);
@@ -108,7 +108,7 @@ static unsigned long granule_range_delegate_el3(unsigned long addr,
 	if (*processed_size > 0UL) {
 		return RMI_SUCCESS;
 	}
-	if (el3_ret == E_RMM_AGAIN) {
+	if (el3_ret == E_RMM_OP_CONFLICT) {
 		/* Another operation must complete before this range can progress. */
 		return RMI_BLOCKED;
 	}
@@ -495,8 +495,8 @@ static void granule_delegate_yield(struct smc_result *res)
  * A conflict or permanent failure rolls back a partially delegated coarse
  * region before reporting RMI_BLOCKED or RMI_ERROR_TRACKING respectively.
  * Fine progress instead completes the SRO once EL3 releases its stateful
- * operation, even on a suffix error. A conflict without accumulated progress
- * restores the source granules and returns RMI_BLOCKED immediately.
+ * operation, even on a suffix error. E_RMM_OP_CONFLICT without accumulated
+ * progress restores the source granules and returns RMI_BLOCKED immediately.
  * INCOMPLETE and continuation BUSY retain the operation and returned cookie;
  * BUSY adds no progress. All other responses invalidate the saved cookie.
  */
@@ -565,7 +565,7 @@ static void granule_delegate_resume_realm(
 			res->x[0] = RMI_SUCCESS;
 			res->x[1] = ctx->addr + ctx->processed_size;
 		} else {
-			res->x[0] = (ret == E_RMM_AGAIN) ? RMI_BLOCKED : RMI_ERROR_INPUT;
+			res->x[0] = (ret == E_RMM_OP_CONFLICT) ? RMI_BLOCKED : RMI_ERROR_INPUT;
 			res->x[1] = ctx->host_addr;
 		}
 		return;
@@ -585,7 +585,7 @@ static void granule_delegate_resume_realm(
 	if (ctx->processed_size == 0UL) {
 		granule_delegate_coarse_transition(ctx->addr, ctx->tracking_size,
 						  ctx->device, false);
-		res->x[0] = (ret == E_RMM_AGAIN) ? RMI_BLOCKED : RMI_ERROR_INPUT;
+		res->x[0] = (ret == E_RMM_OP_CONFLICT) ? RMI_BLOCKED : RMI_ERROR_INPUT;
 		res->x[1] = ctx->host_addr;
 		return;
 	}
@@ -597,7 +597,7 @@ static void granule_delegate_resume_realm(
 	 * to NS through the rollback phase. The granule is restored to NS only
 	 * after that rollback completes.
 	 */
-	ctx->rollback_status = (ret == E_RMM_AGAIN) ? RMI_BLOCKED :
+	ctx->rollback_status = (ret == E_RMM_OP_CONFLICT) ? RMI_BLOCKED :
 						granule_tracking_error(ctx->addr);
 	granule_delegate_yield(res);
 }
