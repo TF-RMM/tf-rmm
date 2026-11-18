@@ -12,6 +12,7 @@
 #include <console.h>
 #include <cpuid.h>
 #include <debug.h>
+#include <dev_assign_ide.h>
 #include <errno.h>
 #include <random_app.h>
 #include <rmm_el3_ifc.h>
@@ -482,6 +483,11 @@ static uint64_t app_service_read_from_ns_buf_aligned(struct app_data_cfg *app_da
 	return 0;
 }
 
+/*
+ * Program an IDE key and IV from the mapped app shared page.
+ * Retry BUSY up to the existing service limit. Return the RMM status on
+ * completion, or a generic errno when the retry budget is exhausted.
+ */
 static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 				      unsigned long kslot,
 				      unsigned long is_rx,
@@ -506,7 +512,7 @@ static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 	assert(sizeof(params->key) == sizeof(struct el3_ifc_rp_ide_key));
 
 	do {
-		rc = rmm_el3_ifc_rp_ide_key_prog(params->ecam_addr,
+		rc = dev_assign_ide_key_prog(params->ecam_addr,
 						 params->rp_id, kslot,
 						 ((is_rx != 0U) ? 1U : 0U),
 						 sub_stream, params->ide_sid,
@@ -521,6 +527,11 @@ static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 	return (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
+/*
+ * Activate an IDE keyset from the mapped app shared page.
+ * Retry BUSY up to the existing service limit. Return the RMM status on
+ * completion, or a generic errno when the retry budget is exhausted.
+ */
 static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 				      unsigned long kslot,
 				      unsigned long is_rx,
@@ -538,7 +549,7 @@ static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 
 
 	do {
-		rc = rmm_el3_ifc_rp_ide_key_set_go(params->ecam_addr,
+		rc = dev_assign_ide_key_set_go(params->ecam_addr,
 						   params->rp_id, kslot,
 						   ((is_rx != 0U) ? 1U : 0U),
 						   sub_stream, params->ide_sid);
@@ -551,6 +562,11 @@ static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 	return (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
+/*
+ * Stop an IDE keyset from the mapped app shared page.
+ * Retry BUSY up to the existing service limit. Return the RMM status on
+ * completion, or a generic errno when the retry budget is exhausted.
+ */
 static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
 				      unsigned long kslot,
 				      unsigned long is_rx,
@@ -567,7 +583,7 @@ static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
 	params = (struct service_rp_ide_op_struct *)app_data->el2_shared_page;
 
 	do {
-		rc = rmm_el3_ifc_rp_ide_key_set_stop(params->ecam_addr,
+		rc = dev_assign_ide_key_set_stop(params->ecam_addr,
 						     params->rp_id, kslot,
 						     ((is_rx != 0U) ? 1U : 0U),
 						     sub_stream,

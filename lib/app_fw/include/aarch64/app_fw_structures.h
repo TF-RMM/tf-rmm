@@ -67,6 +67,7 @@ COMPILER_ASSERT(U(offsetof(struct app_reg_ctx, sp_el0)) ==
 /* Make sure that the last member in the list is at the desired offset */
 COMPILER_ASSERT(U(offsetof(struct app_reg_ctx, sp_el0)) == SP_EL0_OFFSET);
 
+/* NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding) preserve the framework layout */
 struct app_data_cfg {
 	/* Structures for setting up and storing app translation related data */
 	struct xlat_ctx app_va_xlat_ctx;
@@ -102,7 +103,7 @@ struct app_data_cfg {
 	size_t granule_pa_count;
 	void *granule_va_start;
 };
-COMPILER_ASSERT((XLAT_TABLE_ENTRIES * APP_XLAT_TABLE_COUNT) <= GRANULE_SIZE);
+COMPILER_ASSERT(((unsigned long)XLAT_TABLE_ENTRIES * APP_XLAT_TABLE_COUNT) <= GRANULE_SIZE);
 
 #endif /* __ASSEMBLER__ */
 #endif /* APP_FW_STRUCTURES_H */

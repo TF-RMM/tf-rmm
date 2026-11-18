@@ -6,6 +6,9 @@
 add_library(rmm-app-dev-assign-stub)
 
 target_link_libraries(rmm-app-dev-assign-stub
+    PUBLIC rmm-lib-dev_assign-headers)
+
+target_link_libraries(rmm-app-dev-assign-stub
     PRIVATE
     rmm-el2-stub
     rmm-lib-arch

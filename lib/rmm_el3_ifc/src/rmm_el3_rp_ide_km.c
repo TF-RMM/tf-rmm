@@ -3,18 +3,16 @@
  * SPDX-FileCopyrightText: Copyright TF-RMM Contributors.
  */
 
-#include <assert.h>
-#include <debug.h>
-#include <errno.h>
 #include <firme.h>
 #include <rmm_el3_ifc.h>
 
-static int el3_ifc_rp_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
-				   unsigned long kslot, unsigned long kdir,
-				   unsigned long ide_sub_sid,
-				   unsigned long ide_sid,
-				   struct el3_ifc_rp_ide_key *key,
-				   struct el3_ifc_rp_ide_iv *iv)
+/* Program a legacy Root Port key and IV; return the raw legacy RMM status. */
+int rmm_el3_ifc_legacy_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
+				    unsigned long kslot, unsigned long kdir,
+				    unsigned long ide_sub_sid,
+				    unsigned long ide_sid,
+				    struct el3_ifc_rp_ide_key *key,
+				    struct el3_ifc_rp_ide_iv *iv)
 {
 	int rc;
 	struct smc_args args;
@@ -44,11 +42,12 @@ static int el3_ifc_rp_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
 	return rc;
 }
 
-static int firme_rp_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
-				 unsigned long kslot, unsigned long kdir,
-				 unsigned long ide_sub_sid,
-				 unsigned long ide_sid,
-				 struct el3_ifc_rp_ide_key *key)
+/* Program a FIRME keyset without asynchronous tracking; return an RMM errno. */
+int rmm_el3_ifc_firme_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
+				   unsigned long kslot, unsigned long kdir,
+				   unsigned long ide_sub_sid,
+				   unsigned long ide_sid,
+				   struct el3_ifc_rp_ide_key *key)
 {
 	uint64_t firme_rc;
 	struct smc_args args;
@@ -70,10 +69,11 @@ static int firme_rp_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
 	return firme_errno_to_rmm_errno(firme_rc);
 }
 
-static int el3_ifc_rp_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
-				 unsigned long kslot, unsigned long kdir,
-				 unsigned long ide_sub_sid,
-				 unsigned long ide_sid)
+/* Activate a legacy Root Port keyset; return the raw legacy RMM status. */
+int rmm_el3_ifc_legacy_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
+				  unsigned long kslot, unsigned long kdir,
+				  unsigned long ide_sub_sid,
+				  unsigned long ide_sid)
 {
 	unsigned long stream_info;
 	int rc;
@@ -88,10 +88,11 @@ static int el3_ifc_rp_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
 	return rc;
 }
 
-static int firme_rp_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
-			       unsigned long kslot, unsigned long kdir,
-			       unsigned long ide_sub_sid,
-			       unsigned long ide_sid)
+/* Activate a FIRME keyset without asynchronous tracking; return an RMM errno. */
+int rmm_el3_ifc_firme_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
+				 unsigned long kslot, unsigned long kdir,
+				 unsigned long ide_sub_sid,
+				 unsigned long ide_sid)
 {
 	unsigned long keyset_id;
 	uint64_t firme_rc;
@@ -107,10 +108,11 @@ static int firme_rp_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
 	return firme_errno_to_rmm_errno(firme_rc);
 }
 
-static int el3_ifc_rp_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
-				   unsigned long kslot, unsigned long kdir,
-				   unsigned long ide_sub_sid,
-				   unsigned long ide_sid)
+/* Stop a legacy Root Port keyset; return the raw legacy RMM status. */
+int rmm_el3_ifc_legacy_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
+				    unsigned long kslot, unsigned long kdir,
+				    unsigned long ide_sub_sid,
+				    unsigned long ide_sid)
 {
 	unsigned long stream_info;
 	int rc;
@@ -125,10 +127,11 @@ static int el3_ifc_rp_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
 	return rc;
 }
 
-static int firme_rp_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
-				 unsigned long kslot, unsigned long kdir,
-				 unsigned long ide_sub_sid,
-				 unsigned long ide_sid)
+/* Stop a FIRME keyset without asynchronous tracking; return an RMM errno. */
+int rmm_el3_ifc_firme_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
+				   unsigned long kslot, unsigned long kdir,
+				   unsigned long ide_sub_sid,
+				   unsigned long ide_sid)
 {
 	unsigned long keyset_id;
 	uint64_t firme_rc;
@@ -142,122 +145,4 @@ static int firme_rp_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
 				keyset_id, 0UL, 0UL, 0UL);
 
 	return firme_errno_to_rmm_errno(firme_rc);
-}
-
-/* cppcheck-suppress misra-c2012-8.7 */
-int rmm_el3_ifc_rp_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
-				unsigned long kslot, unsigned long kdir,
-				unsigned long ide_sub_sid,
-				unsigned long ide_sid,
-				struct el3_ifc_rp_ide_key *key,
-				struct el3_ifc_rp_ide_iv *iv)
-{
-	int rc;
-
-	if (firme_supports_ide_service()) {
-		rc = firme_rp_ide_key_prog(ecam_addr, rp_id, kslot, kdir,
-					   ide_sub_sid, ide_sid, key);
-
-		if ((rc == E_RMM_OK) || (rc == E_RMM_INVAL) ||
-		    (rc == E_RMM_NOTSUP) || (rc == E_RMM_BUSY)) {
-			return rc;
-		}
-	} else {
-		rc = el3_ifc_rp_ide_key_prog(ecam_addr, rp_id, kslot, kdir,
-					     ide_sub_sid, ide_sid, key, iv);
-
-		/*
-		 * Convert E_RMM_AGAIN to E_RMM_BUSY for legacy SMC IDE KM
-		 * interface to have unified error handling by the caller.
-		 */
-		if (rc == E_RMM_AGAIN) {
-			rc = E_RMM_BUSY;
-		}
-
-		if ((rc == E_RMM_OK) || (rc == E_RMM_FAULT) ||
-		    (rc == E_RMM_INVAL) || (rc == E_RMM_BUSY) ||
-		    (rc == E_RMM_IN_PROGRESS)) {
-			return rc;
-		}
-	}
-
-	return E_RMM_UNK;
-}
-
-/* cppcheck-suppress misra-c2012-8.7 */
-int rmm_el3_ifc_rp_ide_key_set_go(unsigned long ecam_addr, unsigned long rp_id,
-				  unsigned long kslot, unsigned long kdir,
-				  unsigned long ide_sub_sid,
-				  unsigned long ide_sid)
-{
-	int rc;
-
-	if (firme_supports_ide_service()) {
-		rc = firme_rp_ide_key_go(ecam_addr, rp_id, kslot, kdir,
-					 ide_sub_sid, ide_sid);
-
-		if ((rc == E_RMM_OK) || (rc == E_RMM_INVAL) ||
-		    (rc == E_RMM_NOTSUP) || (rc == E_RMM_BUSY) ||
-		    (rc == E_RMM_DENIED)) {
-			return rc;
-		}
-	} else {
-		rc = el3_ifc_rp_ide_key_go(ecam_addr, rp_id, kslot, kdir,
-					   ide_sub_sid, ide_sid);
-
-		/*
-		 * Convert E_RMM_AGAIN to E_RMM_BUSY for legacy SMC IDE KM
-		 * interface to have unified error handling by the caller.
-		 */
-		if (rc == E_RMM_AGAIN) {
-			rc = E_RMM_BUSY;
-		}
-
-		if ((rc == E_RMM_OK) || (rc == E_RMM_FAULT) ||
-		    (rc == E_RMM_INVAL) || (rc == E_RMM_BUSY) ||
-		    (rc == E_RMM_IN_PROGRESS)) {
-			return rc;
-		}
-	}
-
-	return E_RMM_UNK;
-}
-
-/* cppcheck-suppress misra-c2012-8.7 */
-int rmm_el3_ifc_rp_ide_key_set_stop(unsigned long ecam_addr, unsigned long rp_id,
-				    unsigned long kslot, unsigned long kdir,
-				    unsigned long ide_sub_sid,
-				    unsigned long ide_sid)
-{
-	int rc;
-
-	if (firme_supports_ide_service()) {
-		rc = firme_rp_ide_key_stop(ecam_addr, rp_id, kslot, kdir,
-					   ide_sub_sid, ide_sid);
-
-		if ((rc == E_RMM_OK) || (rc == E_RMM_INVAL) ||
-		    (rc == E_RMM_NOTSUP) || (rc == E_RMM_BUSY) ||
-		    (rc == E_RMM_DENIED)) {
-			return rc;
-		}
-	} else {
-		rc = el3_ifc_rp_ide_key_stop(ecam_addr, rp_id, kslot, kdir,
-					     ide_sub_sid, ide_sid);
-
-		/*
-		 * Convert E_RMM_AGAIN to E_RMM_BUSY for legacy SMC IDE KM
-		 * interface to have unified error handling by the caller.
-		 */
-		if (rc == E_RMM_AGAIN) {
-			rc = E_RMM_BUSY;
-		}
-
-		if ((rc == E_RMM_OK) || (rc == E_RMM_FAULT) ||
-		    (rc == E_RMM_INVAL) || (rc == E_RMM_BUSY) ||
-		    (rc == E_RMM_IN_PROGRESS)) {
-			return rc;
-		}
-	}
-
-	return E_RMM_UNK;
 }

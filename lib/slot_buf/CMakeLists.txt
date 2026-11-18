@@ -14,7 +14,8 @@ target_link_libraries(rmm-lib-slot_buf
             rmm-lib-xlat)
 
 target_link_libraries(rmm-lib-slot_buf
-    PUBLIC rmm-lib-granule
+    PUBLIC rmm-lib-dev_assign-headers
+           rmm-lib-granule
            rmm-lib-smc)
 
 target_include_directories(rmm-lib-slot_buf

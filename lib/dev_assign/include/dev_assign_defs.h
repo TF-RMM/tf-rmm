@@ -3,8 +3,8 @@
  * SPDX-FileCopyrightText: Copyright TF-RMM Contributors.
  */
 
-#ifndef DEV_ASSIGN_LAYOUT_H
-#define DEV_ASSIGN_LAYOUT_H
+#ifndef DEV_ASSIGN_DEFS_H
+#define DEV_ASSIGN_DEFS_H
 
 #include <utils_def.h>
 
@@ -28,4 +28,4 @@
 #define MAX_PDEV_APP_AUX_GRANULES		U(1)
 #endif /* CBMC */
 
-#endif /* DEV_ASSIGN_LAYOUT_H */
+#endif /* DEV_ASSIGN_DEFS_H */

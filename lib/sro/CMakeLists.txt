@@ -8,7 +8,9 @@
 add_library(rmm-lib-sro-headers INTERFACE)
 
 target_link_libraries(rmm-lib-sro-headers
-    INTERFACE rmm-lib-common)
+    INTERFACE rmm-lib-common
+              rmm-lib-addr_list
+              rmm-lib-dev_assign-headers)
 
 target_include_directories(rmm-lib-sro-headers
     INTERFACE "include")

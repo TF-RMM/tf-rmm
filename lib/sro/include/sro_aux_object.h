@@ -7,7 +7,7 @@
 #define SRO_AUX_OBJECT_H
 
 #include <addr_list.h>
-#include <dev_assign_layout.h>
+#include <dev_assign_defs.h>
 #include <smc-rmi.h>
 #include <sro.h>
 #include <sro_object.h>

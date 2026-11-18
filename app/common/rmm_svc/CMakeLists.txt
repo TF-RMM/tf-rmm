@@ -10,10 +10,14 @@ endif()
 add_library(rmm-app-cmn-svc)
 
 target_link_libraries(rmm-app-cmn-svc
+    PUBLIC rmm-lib-app_fw)
+
+target_link_libraries(rmm-app-cmn-svc
     PRIVATE
         rmm-lib-arch
         rmm-lib-console
         rmm-lib-debug
+        rmm-lib-dev_assign
         rmm-lib-rmm_el3_ifc
         rmm-lib-slot_buf
         rmm-lib-xlat
