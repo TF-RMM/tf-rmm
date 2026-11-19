@@ -7,6 +7,13 @@
 #include <stdbool.h>
 #include <tb_common.h>
 
+/* Retained IDE state is outside the supported CBMC entry points. */
+void dev_assign_ide_km_init(struct dev_assign_ide_state *state)
+{
+	(void)state;
+	ASSERT(false, "dev_assign_ide_km_init");
+}
+
 /* Unreachable IDE operation; pdev_addr identifies ctx's locked PDEV. */
 int dev_assign_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
 			    unsigned long kslot, unsigned long kdir,

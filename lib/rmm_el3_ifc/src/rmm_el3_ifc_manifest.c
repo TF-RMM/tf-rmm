@@ -608,6 +608,39 @@ int rmm_el3_ifc_get_cached_smmu_list_pa(struct smmu_list **plat_smmu_list)
 }
 
 /*
+ * Count Root Ports in the cached manifest.
+ * Older manifests have no PCIe list. Reject inconsistent lists or overflow;
+ * publish the count only on success. The cached data is immutable after boot.
+ */
+int rmm_el3_ifc_get_root_port_count(size_t *count)
+{
+	const struct root_complex_list *list;
+	size_t total = 0UL;
+
+	assert((local_core_manifest != NULL) && is_mmu_enabled());
+	assert(count != NULL);
+	if (local_core_manifest->version < RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(5))) {
+		*count = 0UL;
+		return 0;
+	}
+	list = &local_core_manifest->plat_root_complex;
+	if ((list->num_root_complex != 0UL) && (list->root_complex == NULL)) {
+		return E_RMM_BOOT_MANIFEST_DATA_ERROR;
+	}
+	for (uint64_t i = 0UL; i < list->num_root_complex; i++) {
+		const struct root_complex_info *rc = &list->root_complex[i];
+
+		if (((rc->num_root_ports != 0U) && (rc->root_ports == NULL)) ||
+		    (rc->num_root_ports > (SIZE_MAX - total))) {
+			return E_RMM_BOOT_MANIFEST_DATA_ERROR;
+		}
+		total += rc->num_root_ports;
+	}
+	*count = total;
+	return 0;
+}
+
+/*
  * Find the Root Complex matching @ecam_addr in the cached Boot Manifest.
  */
 static struct root_complex_info *get_root_complex(unsigned long ecam_addr)

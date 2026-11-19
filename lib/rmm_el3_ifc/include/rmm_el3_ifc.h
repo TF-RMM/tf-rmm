@@ -612,6 +612,14 @@ int rmm_el3_ifc_get_dev_range_validated_pa(unsigned long max_num_banks,
  */
 int rmm_el3_ifc_get_cached_smmu_list_pa(struct smmu_list **plat_smmu_list);
 
+/*
+ * Count Root Ports across the cached Boot Manifest with the MMU enabled.
+ * Write count on success; absent PCIe data or an older manifest gives zero.
+ * Return zero on success, E_RMM_BOOT_MANIFEST_DATA_ERROR on invalid data or
+ * overflow. count must be non-NULL. No caller-held lock is required.
+ */
+int rmm_el3_ifc_get_root_port_count(size_t *count);
+
 /****************************************************************************
  * RMM-EL3 Runtime interface APIs
  ***************************************************************************/

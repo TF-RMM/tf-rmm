@@ -6,21 +6,20 @@
 #ifndef DEV_ASSIGN_IDE_H
 #define DEV_ASSIGN_IDE_H
 
+#include <dev_assign_ide_state.h>
 #include <stdbool.h>
 #include <utils_def.h>
 
 struct el3_ifc_rp_ide_key;
 struct el3_ifc_rp_ide_iv;
 
-/* Pending requests and collected responses share this queue. */
-#define DEV_ASSIGN_IDE_OP_MAX	U(32)
 #define DEV_ASSIGN_IDE_POLL_MAX	U(3)
 
 /*
  * One outstanding request or saved completion per PDEV, protected by its lock.
  * Embedded in the owning PDEV alongside its DA app configuration.
  * A zero nonce means no request. The nonce is also the FIRME Handle and is
- * never reused within the image, rejecting stale requests after PDEV reuse.
+ * never reused across LFA, rejecting stale requests after PDEV reuse.
  * Nonce exhaustion is fatal.
  * Initially zero the context. Callers supply the owning PDEV's PA separately.
  */
@@ -42,6 +41,13 @@ struct dev_assign_ide_request {
 	unsigned long owner_id;
 	unsigned long nonce;
 };
+
+/*
+ * Bind retained IDE storage during primary CPU boot, before concurrent users.
+ * Preserve the queue and nonce counter; cold boot initializes them in glob_data.
+ * LFA must quiesce the old image, leaving no SUBMITTING or POLLING entries.
+ */
+void dev_assign_ide_km_init(struct dev_assign_ide_state *state);
 
 /*
  * Program a 256-bit IDE key at the Root Port for one direction and substream.

@@ -11,6 +11,7 @@
 #include <attest_app.h>
 #include <buffer.h>
 #include <debug.h>
+#include <dev_assign_ide.h>
 #include <dev_granule.h>
 #include <feature.h>
 #include <firme.h>
@@ -144,6 +145,7 @@ uint64_t rmm_warmboot_main(void)
  * This function is called from rmm_entry() in head.S
  * and should be defined with external linkage, no
  * compatible declaration is required.
+ * Bind retained IDE state before any app or RMI entry can resume pending work.
  */
 /* coverity[misra_c_2012_rule_8_4_violation:SUPPRESS] */
 /* coverity[misra_c_2012_rule_8_7_violation:SUPPRESS] */
@@ -222,6 +224,9 @@ uint64_t rmm_main(void)
 		rmm_el3_ifc_report_fail_to_el3(E_RMM_BOOT_NO_MEM);
 	}
 	pcpu_set_glob_data_pa(glob_data_pa);
+
+	/* Resume retained IDE work with the previous image's nonce sequence. */
+	dev_assign_ide_km_init(glob_data_get_ide_state());
 
 	/* Bind struct tracking_region_data, reusing it unchanged after LFA. */
 	alloc = glob_data_get_tracking_region_data_va(&alloc_size);

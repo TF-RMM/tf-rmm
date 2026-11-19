@@ -15,32 +15,6 @@
 #include <stddef.h>
 
 /*
- * Queue entry lifecycle from reservation through EL3 polling to completion.
- * SUBMITTING and POLLING prevent reuse while the queue lock is released.
- */
-enum ide_km_op_state {
-	IDE_KM_OP_FREE,
-	IDE_KM_OP_SUBMITTING,
-	IDE_KM_OP_PENDING,
-	IDE_KM_OP_POLLING,
-	IDE_KM_OP_COMPLETED
-};
-
-/*
- * Structure to track one asynchronous IDE request and retain its result for
- * the owning PDEV.
- */
-struct ide_km_op {
-	unsigned long owner_id;
-	unsigned long ecam_addr;
-	unsigned long keyset_id;
-	unsigned long handle;
-	enum ide_km_op_state state;
-	int result;
-	bool orphan;
-};
-
-/*
  * Select pending requests for polling or completed responses for delivery.
  * Only the fields associated with the selected state are used.
  */
@@ -54,24 +28,35 @@ struct ide_km_op_filter {
 	unsigned long exclude_owner;
 };
 
-static struct ide_km_op ide_km_ops[DEV_ASSIGN_IDE_OP_MAX];
+/* Per-image binding and locks; LFA quiesces the old image before rebinding. */
+static struct dev_assign_ide_state *ide_km_state;
 static spinlock_t ide_km_ops_lock;
 /* Keep nonce order consistent with submission order without waiting on EL3. */
 static spinlock_t ide_km_submit_lock;
+
 /*
- * Handle 0 indicates that the caller does not use the handle
- * to track an asynchronous IDE key management operation.
- * Also use the handle as the PDEV request nonce. Never wrap or reuse it.
+ * Bind retained storage before concurrent users, without resetting any work.
+ * LFA quiescence must finish every EL3 call and release its queue reservation;
+ * only FREE, PENDING and COMPLETED entries may survive into the new image.
  */
-static unsigned long ide_km_next_handle = 1UL;
+void dev_assign_ide_km_init(struct dev_assign_ide_state *state)
+{
+	assert(state != NULL);
+	for (size_t i = 0UL; i < state->header.num_ops; i++) {
+		assert((state->ops[i].state == IDE_KM_OP_FREE) ||
+		       (state->ops[i].state == IDE_KM_OP_PENDING) ||
+		       (state->ops[i].state == IDE_KM_OP_COMPLETED));
+	}
+	ide_km_state = state;
+}
 
 /* Find a live request by nonce. The caller holds ide_km_ops_lock. */
 static struct ide_km_op *ide_km_op_find_locked(unsigned long nonce)
 {
-	for (unsigned int i = 0U; i < DEV_ASSIGN_IDE_OP_MAX; i++) {
-		if ((ide_km_ops[i].state != IDE_KM_OP_FREE) &&
-		    (ide_km_ops[i].handle == nonce)) {
-			return &ide_km_ops[i];
+	for (size_t i = 0UL; i < ide_km_state->header.num_ops; i++) {
+		if ((ide_km_state->ops[i].state != IDE_KM_OP_FREE) &&
+		    (ide_km_state->ops[i].handle == nonce)) {
+			return &ide_km_state->ops[i];
 		}
 	}
 	return NULL;
@@ -104,14 +89,14 @@ static int ide_km_op_alloc(struct dev_assign_ide_ctx *ctx,
 
 	spinlock_acquire(&ide_km_ops_lock);
 	/* Nonce reuse could make a stale completion match a new request. */
-	if (ide_km_next_handle == 0UL) {
+	if (ide_km_state->header.next_handle == 0UL) {
 		ERROR("IDE-KM request nonce space exhausted\n");
 		panic();
 	}
 
 	/* Allow only one outstanding request per ECAM/keyset pair. */
-	for (unsigned int i = 0U; i < DEV_ASSIGN_IDE_OP_MAX; i++) {
-		struct ide_km_op *candidate = &ide_km_ops[i];
+	for (size_t i = 0UL; i < ide_km_state->header.num_ops; i++) {
+		struct ide_km_op *candidate = &ide_km_state->ops[i];
 
 		if ((candidate->state != IDE_KM_OP_FREE) &&
 		    (candidate->ecam_addr == ecam_addr) &&
@@ -123,14 +108,14 @@ static int ide_km_op_alloc(struct dev_assign_ide_ctx *ctx,
 	}
 
 	/* Reserve a free entry and link it to the PDEV context with a unique nonce. */
-	for (unsigned int i = 0U; i < DEV_ASSIGN_IDE_OP_MAX; i++) {
-		if (ide_km_ops[i].state == IDE_KM_OP_FREE) {
-			*op = &ide_km_ops[i];
+	for (size_t i = 0UL; i < ide_km_state->header.num_ops; i++) {
+		if (ide_km_state->ops[i].state == IDE_KM_OP_FREE) {
+			*op = &ide_km_state->ops[i];
 			(*op)->state = IDE_KM_OP_SUBMITTING;
 			(*op)->owner_id = pdev_addr;
 			(*op)->ecam_addr = ecam_addr;
 			(*op)->keyset_id = keyset_id;
-			(*op)->handle = ide_km_next_handle++;
+			(*op)->handle = ide_km_state->header.next_handle++;
 			(*op)->orphan = false;
 			ctx->nonce = (*op)->handle;
 			ctx->ecam_addr = ecam_addr;
@@ -209,8 +194,8 @@ static struct ide_km_op *ide_km_next_locked(unsigned long after_nonce,
 	assert((filter->state == IDE_KM_OP_PENDING) ||
 	       (filter->state == IDE_KM_OP_COMPLETED));
 
-	for (unsigned int i = 0U; i < DEV_ASSIGN_IDE_OP_MAX; i++) {
-		struct ide_km_op *candidate = &ide_km_ops[i];
+	for (size_t i = 0UL; i < ide_km_state->header.num_ops; i++) {
+		struct ide_km_op *candidate = &ide_km_state->ops[i];
 
 		/*
 		 * The handle is the request nonce. Skip non-matching states and
@@ -652,7 +637,7 @@ void dev_assign_ide_km_drain(unsigned long current_owner)
 {
 	unsigned long after_nonce = 0UL;
 
-	for (unsigned int i = 0U; i < DEV_ASSIGN_IDE_OP_MAX; i++) {
+	for (size_t i = 0UL; i < ide_km_state->header.num_ops; i++) {
 		struct dev_assign_ide_request request;
 		struct granule *g_pdev;
 		struct pdev *pd;
