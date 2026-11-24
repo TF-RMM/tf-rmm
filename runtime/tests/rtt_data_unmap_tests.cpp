@@ -296,15 +296,29 @@ TEST(rtt_data_unmap_tests, already_unmapped_returns_success_no_output)
 }
 
 /*
- * A partial range inside a non-live block is rejected at the block level, just
- * like a live block that is larger than the requested range.
+ * TC7: Accept a partial non-live level-2 block.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_unmap().
+ *
+ * Aim:
+ *   Verify that a range smaller than the block at which the RTT walk
+ *   terminates succeeds when that block has no live mapping.
+ *
+ * Method:
+ *   Create an RTT hierarchy down to level 2 without a level-3 table or
+ *   live data mappings. Unmap 16 Granules (64KB) from TEST_DATA_IPA_BASE
+ *   in NONE mode and complete any staged operation.
+ *
+ * Expected results:
+ *   The call returns RMI_SUCCESS with x[1] equal to the requested top.
+ *   Both x[2] and x[3] are zero because no mapping is removed.
  */
-TEST(rtt_data_unmap_tests, partial_non_live_l2_block_fails)
+TEST(rtt_data_unmap_tests, partial_non_live_l2_block_returns_success)
 {
 	struct test_data_ctx ctx;
 	struct smc_result res = {};
 	unsigned long top = TEST_DATA_IPA_BASE + (16UL * GRANULE_SIZE);
-	return_code_t rc;
 
 	CHECK_TRUE(create_data_rtt_ctx_l2_only(&ctx));
 
@@ -312,10 +326,90 @@ TEST(rtt_data_unmap_tests, partial_non_live_l2_block_fails)
 			   make_unmap_flags_none(), 0UL, &res);
 	res = sro_complete_operation(res);
 
-	rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_ERROR_RTT, rc.status);
-	CHECK_EQUAL(2U, rc.data.level.level);
-	CHECK_EQUAL(0UL, res.x[1]);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(top, res.x[1]);
+	CHECK_EQUAL(0UL, res.x[2]);
+	CHECK_EQUAL(0UL, res.x[3]);
+}
+
+/*
+ * TC8: Skip non-live entries with a base and top inside their blocks.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_unmap().
+ *
+ * Aim:
+ *   Verify that a range spanning two non-live level-2 entries need only
+ *   be Granule-aligned at each end, including in SINGLE output mode.
+ *
+ * Method:
+ *   Create an RTT hierarchy down to level 2 without live data mappings.
+ *   Start one Granule after TEST_DATA_IPA_BASE and request a 2MB range
+ *   in SINGLE mode. Both ends lie inside non-live level-2 entries.
+ *   Complete any staged operation before checking the result.
+ *
+ * Expected results:
+ *   The call returns RMI_SUCCESS with x[1] equal to the requested top.
+ *   Both x[2] and x[3] are zero because no mapping is removed.
+ */
+TEST(rtt_data_unmap_tests, non_live_l2_entries_allow_unaligned_base_and_top)
+{
+	struct test_data_ctx ctx;
+	struct smc_result res = {};
+	unsigned long base = TEST_DATA_IPA_BASE + GRANULE_SIZE;
+	unsigned long top = base + TEST_DATA_L2_BLOCK_SIZE;
+
+	CHECK_TRUE(create_data_rtt_ctx_l2_only(&ctx));
+
+	smc_rtt_data_unmap(ctx.rd, base, top,
+			   make_unmap_flags_single(), 0UL, &res);
+	res = sro_complete_operation(res);
+
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(top, res.x[1]);
+	CHECK_EQUAL(0UL, res.x[2]);
+	CHECK_EQUAL(0UL, res.x[3]);
+}
+
+/*
+ * TC9: Stop at the leaf-table boundary after a partial non-live entry.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_unmap().
+ *
+ * Aim:
+ *   Verify that skipping a partial non-live entry counts as progress
+ *   while preserving the limit of one leaf table per unmap operation.
+ *
+ * Method:
+ *   Create an RTT hierarchy down to level 2 without live data mappings.
+ *   Request a two-Granule range in NONE mode, starting one Granule
+ *   before the end of the level-2 table's 1GB IPA coverage and ending
+ *   one Granule beyond it. Complete any staged operation.
+ *
+ * Expected results:
+ *   The call returns RMI_SUCCESS with x[1] equal to the table boundary,
+ *   leaving the rest of the requested range for a subsequent call.
+ *   Both x[2] and x[3] are zero because no mapping is removed.
+ */
+TEST(rtt_data_unmap_tests, non_live_l2_entry_stops_at_table_boundary)
+{
+	struct test_data_ctx ctx;
+	struct smc_result res = {};
+	unsigned long table_top = TEST_DATA_IPA_BASE + XLAT_BLOCK_SIZE(1);
+	unsigned long base = table_top - GRANULE_SIZE;
+	unsigned long top = table_top + GRANULE_SIZE;
+
+	CHECK_TRUE(create_data_rtt_ctx_l2_only(&ctx));
+
+	smc_rtt_data_unmap(ctx.rd, base, top,
+			   make_unmap_flags_none(), 0UL, &res);
+	res = sro_complete_operation(res);
+
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(table_top, res.x[1]);
+	CHECK_EQUAL(0UL, res.x[2]);
+	CHECK_EQUAL(0UL, res.x[3]);
 }
 
 /*
@@ -1812,6 +1906,70 @@ TEST(rtt_data_unmap_tests, yields_twice_then_completes)
 /* ------------------------------------------------------------------ */
 /* Drain-pending SW bit: stamp / clear / consumer-gate races          */
 /* ------------------------------------------------------------------ */
+
+/*
+ * TC10: Stop overlapping unmaps at the pending entry.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_unmap(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify partial progress and first-entry busy while another SRO owns
+ *   the middle pages of a live range.
+ *
+ * Method:
+ *   Map four pages and yield an unmap of the middle two. Unmap all four
+ *   in SINGLE mode, then retry at the returned IPA before and after
+ *   completing the owner.
+ *
+ * Expected results:
+ *   The overlapping unmap returns only the first page. The retry returns
+ *   RMI_BUSY, preserves the marker and leaves the last page mapped.
+ *   After the owner completes, the retry skips the middle pages and
+ *   returns the last page. All four backing granules are delegated.
+ */
+TEST(rtt_data_unmap_tests, overlapping_unmaps_stop_at_pending_entry)
+{
+	struct test_data_ctx ctx;
+	struct smc_result owner = {};
+	struct smc_result res = {};
+	uintptr_t data_base = 0UL;
+	unsigned long pending = TEST_DATA_IPA_BASE + GRANULE_SIZE;
+	unsigned long last = pending + 2UL * GRANULE_SIZE;
+	unsigned long top = last + GRANULE_SIZE;
+	unsigned long marker;
+
+	CHECK_TRUE(setup_and_map_pages(&ctx, TEST_DATA_IPA_BASE, top, 4U, &data_base));
+	prime_isr_yield();
+	smc_rtt_data_unmap(ctx.rd, pending, last, make_unmap_flags_none(), 0UL, &owner);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(owner.x[0]).status);
+	marker = read_data_ipa_raw_s2tte(&ctx, pending);
+	CHECK_TRUE(s2tte_drain_pending(marker));
+
+	smc_rtt_data_unmap(ctx.rd, TEST_DATA_IPA_BASE, top, make_unmap_flags_single(),
+			   0UL, &res);
+	res = sro_complete_operation(res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(pending, res.x[1]);
+	CHECK_EQUAL(data_base, decode_single_oaddr_pa(res.x[2]));
+	CHECK_EQUAL(1UL, decode_rdesc_count(res.x[2]));
+
+	smc_rtt_data_unmap(ctx.rd, pending, top, make_unmap_flags_single(), 0UL, &res);
+	CHECK_EQUAL(RMI_BUSY, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	CHECK_EQUAL(marker, read_data_ipa_raw_s2tte(&ctx, pending));
+	expect_ipa_assigned_ram(&ctx, last);
+
+	owner = sro_complete_operation(owner);
+	CHECK_EQUAL(RMI_SUCCESS, owner.x[0]);
+	smc_rtt_data_unmap(ctx.rd, pending, top, make_unmap_flags_single(), 0UL, &res);
+	res = sro_complete_operation(res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(top, res.x[1]);
+	CHECK_EQUAL(data_base + 3UL * GRANULE_SIZE, decode_single_oaddr_pa(res.x[2]));
+	CHECK_EQUAL(1UL, decode_rdesc_count(res.x[2]));
+	expect_data_granules_delegated(data_base, 4U);
+}
 
 /*
  * drain_pending_mark_set_after_yield_cleared_after_continue

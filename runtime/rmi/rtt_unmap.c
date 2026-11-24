@@ -413,10 +413,10 @@ static unsigned long unmap_make_new_s2tte(struct s2tt_context *s2_ctx,
  *     must set before invoking this routine.
  *
  * The sweep stops at the first of:
- *   - top (caller-supplied range end; each entry must fit fully),
+ *   - top (caller-supplied range end; each live entry must fit fully),
  *   - end of the leaf table (S2TTES_PER_S2TT),
  *   - a DATA/DEV block outside the selected physical tracking region,
- *   - non-live entries, including drain-pending entries, are skipped,
+ *   - a drain-pending entry owned by an in-flight SRO,
  *   - a wrong-flavor live entry (DATA or DEV),
  *   - any entry that has live mappings in auxiliary RTTs (DATA only),
  *   - the output address list cannot describe the next block (SINGLE
@@ -424,11 +424,10 @@ static unsigned long unmap_make_new_s2tte(struct s2tt_context *s2_ctx,
  *
  * On the very first iteration of the sweep (@idx == @start_idx),
  * any condition that would otherwise stop the sweep with SUCCESS
- * is reported as an error. After the sweep has
- * skipped one or more non-live entries (@idx advanced) the same
- * conditions instead stop with partial progress; the host reissues
- * from the live entry, where the condition then becomes a first-
- * iteration error.
+ * is reported as an error. After the sweep has processed one or more
+ * entries (@idx advanced), the same conditions stop with partial
+ * progress. The host can reissue from the blocking entry to observe
+ * the first-iteration error.
  *
  * For DATA/DEV, validate each block under the leaf RTT lock. Fine DATA/MAPPED
  * states prevent transitions from being accepted. Retain a coarse granule
@@ -467,31 +466,27 @@ rtt_unmap_one_table(struct s2tt_context *s2_ctx,
 	 * entry. prev_pa starts as an invalid PA sentinel and is set after
 	 * the first successful addr_list_add_block().
 	 */
-	while (idx < S2TTES_PER_S2TT) {
+	while ((idx < S2TTES_PER_S2TT) && (addr < top)) {
 		unsigned long s2tte, pa;
 		unsigned long new_s2tte = 0UL;
 		bool tlbi_needed;
 
 		s2tte = s2tte_read(&s2tt[idx]);
 
-		/*
-		 * Drain-pending entries are also non-live and architecturally
-		 * unassigned, so they take the same skip path; the owning
-		 * SRO still completes its deferred work.
-		 */
-		if (!s2tte_is_live(s2_ctx, s2tte, level)) {
-			if ((addr + map_size) > top) {
-				if (idx == start_idx) {
-					res->x[0] = pack_return_code_level(
-						RMI_ERROR_RTT,
-						(unsigned char)level);
-					res->x[1] = 0UL;
-					return DATA_UNMAP_STEP_ERROR;
-				}
-				break;
+		/* The owning SRO must finish before we can report this IPA as unmapped. */
+		if (s2tte_drain_pending(s2tte)) {
+			if (idx == start_idx) {
+				res->x[0] = RMI_BUSY;
+				res->x[1] = 0UL;
+				return DATA_UNMAP_STEP_ERROR;
 			}
+			break;
+		}
+
+		/* An unused block can be skipped from any granule-aligned IPA. */
+		if (!s2tte_is_live(s2_ctx, s2tte, level)) {
 			idx++;
-			addr += map_size;
+			addr = MIN(round_down(addr, map_size) + map_size, top);
 			continue;
 		}
 
@@ -1143,11 +1138,12 @@ static void rtt_unmap_format_result(unsigned int oaddr_type,
  * res->x[] is left for the caller to format as RMI_INCOMPLETE.
  *
  * Returns RTT_UNMAP_RUN_DONE in all other cases. res->x[] is populated
- * with the terminal RMI_SUCCESS or RMI_ERROR_* result and any LIST
- * output is copied to the host's NS buffer. The terminal cases are:
+ * with the terminal status. On success, any LIST output is copied to
+ * the host's NS buffer. The terminal cases are:
  *
- *   Error cases (res->x[0] is an RMI_ERROR_*):
- *   - RMI_ERROR_RTT(level): walk landed on a leaf table whose block
+ *   Error cases:
+ *   - RMI_BUSY: the first entry still belongs to an in-flight SRO.
+ *   - RMI_ERROR_RTT(level): walk landed on a live entry whose block
  *     size does not divide @cur_base (host fold/unfold required).
  *   - RMI_ERROR_RTT(level): walk landed on a live entry whose block
  *     size is larger than the requested remaining range.
@@ -1165,10 +1161,10 @@ static void rtt_unmap_format_result(unsigned int oaddr_type,
  *   - the current leaf table reached its end (host reissues with the
  *     new base to cover the rest);
  *   - the sweep helper stopped before an error condition encountered
- *     past the first iteration: a TABLE descriptor, a wrong-flavor live
- *     entry (DATA or DEV), a live auxiliary mapping (DATA), a break in
- *     PA contiguity (SINGLE), or the output addr_list rejecting the
- *     block (LIST_COUNT cap reached with no merge possible).
+ *     past the first iteration: a drain-pending entry, a TABLE descriptor,
+ *     a wrong-flavor live entry (DATA or DEV), a live auxiliary mapping
+ *     (DATA), a break in PA contiguity (SINGLE), or the output addr_list
+ *     rejecting the block (LIST_COUNT cap reached with no merge possible).
  */
 static enum rtt_unmap_run_result
 rtt_unmap_run(struct granule *g_rd, struct rd *rd,
@@ -1220,10 +1216,12 @@ rtt_unmap_run(struct granule *g_rd, struct rd *rd,
 	map_size = s2tte_map_size((int)level);
 
 	/*
-	 * cur_base must be aligned to the block size at the level the
-	 * walk lands at; the host must fold/unfold otherwise.
+	 * A live entry can only be unmapped from its block boundary;
+	 * the host must unfold otherwise. Non-live entries can be skipped
+	 * from any granule-aligned IPA within the block.
 	 */
-	if ((ctx->cur_base & (map_size - 1UL)) != 0UL) {
+	if (s2tte_is_live(&s2_ctx, s2tte_read(&s2tt[wi.index]), level) &&
+	    ((ctx->cur_base & (map_size - 1UL)) != 0UL)) {
 		res->x[0] = pack_return_code_level(RMI_ERROR_RTT,
 					(unsigned char)level);
 		res->x[1] = 0UL;
@@ -1237,11 +1235,13 @@ rtt_unmap_run(struct granule *g_rd, struct rd *rd,
 	 * walk uses these to reconstruct the IPA of every TTE stamped
 	 * with S2TTE_SW_TLBI_PENDING, including from the SRO continue
 	 * path where the original walk state is gone. wi.index is the
-	 * offset of cur_base inside the leaf, so the leaf starts
-	 * map_size * wi.index below cur_base.
+	 * entry index of cur_base inside the leaf. Round cur_base down to
+	 * that entry's base before subtracting map_size * wi.index, since
+	 * the request may start inside a non-live entry.
 	 */
 	ctx->leaf_level = level;
-	ctx->leaf_base_ipa = ctx->cur_base - (wi.index * map_size);
+	ctx->leaf_base_ipa = round_down(ctx->cur_base, map_size) -
+			     (wi.index * map_size);
 
 	step = rtt_unmap_one_table(&s2_ctx, s2tt,
 				   wi.index, ctx->cur_base,
