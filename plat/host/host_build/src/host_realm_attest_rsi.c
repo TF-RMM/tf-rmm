@@ -144,6 +144,7 @@ typedef void (*realm_coro_fn)(mco_coro *);
 static realm_coro_fn g_realm_coro_list[] = {
 	realm_attest_coro,
 	realm_da_rsi_coro,
+	realm_da_measurements_coro,
 };
 
 static unsigned int g_coro_index;
