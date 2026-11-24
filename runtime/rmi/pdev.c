@@ -1496,7 +1496,9 @@ void smc_pdev_set_pubkey(unsigned long pdev_addr,
 		goto out_pdev_buf_unmap;
 	}
 
-	rc = dev_assign_set_public_key(&pd->da_app_data, &pubkey_params);
+	pd->pubkey_digest.len = 0U;
+	rc = dev_assign_set_public_key(&pd->da_app_data, &pubkey_params,
+				       &pd->pubkey_digest);
 	if (rc == DEV_ASSIGN_STATUS_SUCCESS) {
 		pdev_comm_begin_key(pd);
 		smc_rc = RMI_SUCCESS;

@@ -63,11 +63,7 @@ enum dev_assign_op_params_type {
 	DEV_ASSIGN_OP_PARAMS_MEAS
 };
 
-/*
- * RMM maintains digest of device object if its cached by NS host. This device
- * object could be VCA, device certificate or device measurement or device
- * interface report
- */
+/* Digest of a device object, maintained by RMM */
 struct dev_obj_digest {
 	uint8_t value[DEV_OBJ_DIGEST_MAX];
 	size_t len;
@@ -146,6 +142,16 @@ struct dev_comm_exit_shared {
 	struct dev_assign_op_params dev_assign_op_params;
 };
 COMPILER_ASSERT(sizeof(struct dev_comm_exit_shared) <= GRANULE_SIZE);
+
+/*
+ * The structure that dev_assign_set_public_key can use to get data from app
+ * shared memory on return
+ */
+struct dev_set_pubkey_exit_shared {
+	/* Digest of the public key, computed with the PDEV hash algorithm */
+	struct dev_obj_digest pubkey_digest;
+};
+COMPILER_ASSERT(sizeof(struct dev_set_pubkey_exit_shared) <= GRANULE_SIZE);
 
 /* cppcheck-suppress misra-c2012-2.4 */
 struct dev_tdisp_params {
