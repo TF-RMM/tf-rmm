@@ -203,6 +203,11 @@ int dev_assign_abort_app_operation(struct app_data_cfg *app_data)
 	return DEV_ASSIGN_STATUS_SUCCESS;
 }
 
+/*
+ * Install the key using the algorithm negotiated by the app. Copy the digest
+ * to pubkey_digest on success. Return the app status or a device error if the
+ * shared page contains an invalid digest length.
+ */
 int dev_assign_set_public_key(struct app_data_cfg *app_data,
 			      struct public_key_params *pubkey_params,
 			      struct dev_obj_digest *pubkey_digest)
@@ -215,7 +220,7 @@ int dev_assign_set_public_key(struct app_data_cfg *app_data,
 	(void)memcpy(app_data->el2_shared_page, (void *)pubkey_params,
 		     sizeof(*pubkey_params));
 	rc = (int)app_run(app_data, DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY,
-				pubkey_params->algo, 0, 0, 0);
+				0, 0, 0, 0);
 	if (rc == DEV_ASSIGN_STATUS_SUCCESS) {
 		shared_ret = app_data->el2_shared_page;
 		if ((shared_ret->pubkey_digest.len == 0U) ||

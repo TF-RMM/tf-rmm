@@ -672,6 +672,8 @@ static int dev_assign_cache_algorithms_rsp(struct dev_assign_info *info,
 {
 	uint8_t hash_op_flags;
 	size_t cache_offset, cache_len;
+	uint32_t base_asym_sel;
+	int rc;
 
 	if (message_size < sizeof(spdm_algorithms_response_t)) {
 		return -1;
@@ -686,9 +688,14 @@ static int dev_assign_cache_algorithms_rsp(struct dev_assign_info *info,
 	}
 
 	hash_op_flags = (HASH_OP_FLAG_UPDATE | HASH_OP_FLAG_FINISH);
-
-	return dev_assign_dev_comm_set_cache(info, algorithms_rsp, cache_offset,
+	base_asym_sel = algorithms_rsp->base_asym_sel;
+	rc = dev_assign_dev_comm_set_cache(info, algorithms_rsp, cache_offset,
 				  cache_len, CACHE_TYPE_VCA, CACHE_COMM_DIR_RESP, hash_op_flags);
+	if ((rc == 0) && info->negotiation_in_progress) {
+		info->key_sig_algo = base_asym_sel;
+	}
+
+	return rc;
 }
 
 /*
@@ -1105,13 +1112,16 @@ void dev_assign_unset_pubkey(struct dev_assign_info *info)
 	void *data_ptr;
 
 	if (info->pk_ctx.initialised) {
-		if ((info->key_sig_algo == RMI_SIGNATURE_ALGORITHM_ECDSA_P256) ||
-		    (info->key_sig_algo == RMI_SIGNATURE_ALGORITHM_ECDSA_P384)) {
+		uint32_t sig_algo = info->key_sig_algo;
+
+		if ((sig_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256) ||
+		    (sig_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384)) {
 			mbedtls_ecdh_free(&info->pk_ctx.ecdh);
 		} else {
-			assert(info->key_sig_algo == RMI_SIGNATURE_ALGORITHM_RSASSA_3072);
+			assert(sig_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072);
 			mbedtls_rsa_free(&info->pk_ctx.rsa);
 		}
+		info->key_sig_algo = 0;
 		info->pk_ctx.initialised = false;
 	}
 
@@ -1171,13 +1181,31 @@ static int dev_assign_pubkey_digest(struct dev_assign_info *info,
 }
 
 /*
+ * Check the key length against the negotiated algorithm. Unknown algorithms
+ * are rejected by key setup with DEV_ASSIGN_STATUS_DEVICE_ERROR.
+ */
+static bool key_len_valid(const struct dev_assign_info *info,
+			  const struct public_key_params *params)
+{
+	switch (info->key_sig_algo) {
+	case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256:
+		return (params->key_len == RMI_ALGORITHM_ECDSA_P256_LEN);
+	case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384:
+		return (params->key_len == RMI_ALGORITHM_ECDSA_P384_LEN);
+	case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072:
+		return (params->key_len == RMI_ALGORITHM_RSASSA_3072_LEN);
+	default:
+		return true;
+	}
+}
+
+/*
  * Install the public key from the shared page in the libspdm connection for
  * this heap. On success, replace the shared parameters with the key digest
- * and return DEV_ASSIGN_STATUS_SUCCESS. Return DEV_ASSIGN_STATUS_DEVICE_ERROR
- * if key setup or hashing fails.
+ * and return DEV_ASSIGN_STATUS_SUCCESS. Return DEV_ASSIGN_STATUS_KEY_VALIDATION_ERROR
+ * for a key length mismatch or DEV_ASSIGN_STATUS_DEVICE_ERROR if setup or hashing fails.
  */
-static int dev_assign_set_pubkey(uintptr_t heap,
-				 unsigned long key_sig_algo)
+static int dev_assign_set_pubkey(uintptr_t heap)
 {
 	libspdm_data_parameter_t parameter;
 	libspdm_return_t status;
@@ -1188,12 +1216,19 @@ static int dev_assign_set_pubkey(uintptr_t heap,
 	int rc;
 
 	info = heap_start_to_dev_assign_info(heap);
+	if (info->pk_ctx.initialised) {
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
+	}
 
 	struct public_key_params *params =
 		(struct public_key_params *)get_shared_mem_start();
 
-	if ((key_sig_algo == RMI_SIGNATURE_ALGORITHM_ECDSA_P256) ||
-	    (key_sig_algo == RMI_SIGNATURE_ALGORITHM_ECDSA_P384)) {
+	if (!key_len_valid(info, params)) {
+		return DEV_ASSIGN_STATUS_KEY_VALIDATION_ERROR;
+	}
+
+	if ((info->key_sig_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256) ||
+	    (info->key_sig_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384)) {
 		mbedtls_ecdh_context *ecdh;
 		mbedtls_ecp_keypair kp;
 		mbedtls_ecp_group grp;
@@ -1207,7 +1242,8 @@ static int dev_assign_set_pubkey(uintptr_t heap,
 		mbedtls_ecp_point_init(&pt);
 
 		/* todo: call keypair/group/point_free upon mbedtls_error */
-		if (key_sig_algo == RMI_SIGNATURE_ALGORITHM_ECDSA_P256) {
+		if (info->key_sig_algo ==
+			SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256) {
 			VERBOSE("PDEV_SET_PUBKEY called with ECDSAP256 Algo\n");
 			rc = mbedtls_ecp_group_load(&grp,
 						    MBEDTLS_ECP_DP_SECP256R1);
@@ -1248,7 +1284,7 @@ end_ecdsa:
 			mbedtls_ecdh_free(ecdh);
 			return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		}
-	} else if (key_sig_algo == RMI_SIGNATURE_ALGORITHM_RSASSA_3072) {
+	} else if (info->key_sig_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072) {
 		mbedtls_rsa_context *ctx = &info->pk_ctx.rsa;
 
 		mbedtls_rsa_init(ctx);
@@ -1261,11 +1297,10 @@ end_ecdsa:
 			return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		}
 	} else {
-		ERROR("PDEV_SET_PUBKEY: Invalid Signature algorithm: %lu\n", key_sig_algo);
+		ERROR("PDEV_SET_PUBKEY: Invalid Signature algorithm: %u\n", info->key_sig_algo);
 		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
-	info->key_sig_algo = (uint32_t)key_sig_algo;
 	info->pk_ctx.initialised = true;
 
 	/* Set LIBSPDM_DATA_PEER_USED_CERT_CHAIN_PUBLIC_KEY in spdm connection */
@@ -1441,6 +1476,8 @@ static int dev_assign_init(uintptr_t el0_heap, size_t heap_size, struct dev_assi
 			PRIV_LIBSPDM_MBEDTLS_HEAP_SIZE);
 	info->cached_digest.len = 0U;
 	info->cached_digest_type = CACHE_TYPE_NONE;
+	info->key_sig_algo = 0U;
+	info->negotiation_in_progress = false;
 
 	assert((uintptr_t)spdm_to_dev_assign_info(info->libspdm_ctx) == (uintptr_t)info);
 
@@ -1742,7 +1779,7 @@ unsigned long el0_app_entry_func(
 	case DEVICE_ASSIGN_APP_FUNC_ID_IDE_REFRESH:
 		return dev_assign_communicate_cmd_cmn(func_id, heap);
 	case DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY:
-		return (unsigned long)dev_assign_set_pubkey(heap, arg_0);
+		return (unsigned long)dev_assign_set_pubkey(heap);
 	case DEVICE_ASSIGN_APP_FUNC_ID_DEINIT:
 		return (unsigned long)dev_assign_deinit(heap);
 	case DEVICE_ASSIGN_APP_FUNC_SET_PDEV_STREAM_DATA:

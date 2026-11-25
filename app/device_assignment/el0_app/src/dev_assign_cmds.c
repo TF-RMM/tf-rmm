@@ -25,6 +25,8 @@ static void init_connection_cleanup(struct dev_assign_info *info, bool scrub_cer
 	libspdm_data_parameter_t parameter;
 
 	cache_operation_cleanup(info);
+	info->negotiation_in_progress = false;
+	info->key_sig_algo = 0U;
 	info->spdm_cert_chain_algo = PSA_ALG_NONE;
 	info->spdm_cert_chain_len = 0U;
 
@@ -66,7 +68,10 @@ int dev_assign_cmd_init_connection_main(struct dev_assign_info *info)
 	 * Initialize the connection. This does GET_VERSION, GET_CAPABILITIES
 	 * NEGOTIATE_ALGORITHMS
 	 */
+	info->key_sig_algo = 0U;
+	info->negotiation_in_progress = true;
 	status = libspdm_init_connection(spdm_context, false);
+	info->negotiation_in_progress = false;
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		init_connection_cleanup(info, false);
 		return DEV_ASSIGN_STATUS_DEVICE_ERROR;

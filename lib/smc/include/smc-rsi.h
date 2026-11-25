@@ -607,8 +607,8 @@ struct rsi_host_call {
 #define RSI_SYSREG_PMEVCNTR_MASK		RSI_SYSREG_ADDR_KVM_OPCODE(3, 3, 14, 8, 0)
 #define RSI_SYSREG_PMEVTYPER_MASK		RSI_SYSREG_ADDR_KVM_OPCODE(3, 3, 14, 12, 0)
 
-#define RSI_VDEV_VCA_DIGEST_LEN			U(64)
-#define RSI_VDEV_CERT_DIGEST_LEN		U(64)
+#define RSI_VDEV_PROTOCOL_DATA_DIGEST_LEN	U(64)
+#define RSI_VDEV_IDENTITY_DIGEST_LEN		U(64)
 #define RSI_VDEV_PUBKEY_DIGEST_LEN		U(64)
 #define RSI_VDEV_MEAS_DIGEST_LEN		U(64)
 #define RSI_VDEV_REPORT_DIGEST_LEN		U(64)
@@ -622,24 +622,16 @@ struct rsi_host_call {
 #define RSI_VDEV_FLAGS_VSMMU_WIDTH		U(1)
 
 /*
- * RsiVdevReportFormatType
- * Represents device report format type.
- * Width: 1 byte
- */
-#define RSI_VDEV_REPORT_FORMAT_IMPDEF		U(0)
-#define RSI_VDEV_REPORT_FORMAT_TDISP		U(1)
-
-/*
  * RsiVdevInfo
  * Contains device configuration information.
  * Width: 512 (0x200) bytes.
  */
 /* cppcheck-suppress misra-c2012-2.4 */
 struct rsi_vdev_info {
-	/* RsiDevFlags: Flags */
+	/* RsiVdevFlags: Flags */
 	SET_MEMBER_RSI(unsigned long flags, 0, 0x8);
-	/* UInt64: cert_id*/
-	SET_MEMBER_RSI(unsigned long cert_id, 0x8, 0x10);
+	/* UInt64: id_index*/
+	SET_MEMBER_RSI(unsigned long id_index, 0x8, 0x10);
 	/* RsiHashAlgorithm: Algorithm used to generate device digests */
 	SET_MEMBER_RSI(unsigned char hash_algo, 0x10, 0x18);
 	/*
@@ -656,22 +648,22 @@ struct rsi_vdev_info {
 	 * UInt64: Report sequence counter which is incremented on every
 	 * successful GET_INTERFACE_REPORT request
 	 */
-	SET_MEMBER_RSI(unsigned long report_seq, 0x28, 0x30);
-	/* RsiVdevReportFormatType: Report format type */
-	SET_MEMBER_RSI(unsigned char format_type, 0x30, 0x38);
+	/* Includes spare bytes at offsets 0x30-0x37. */
+	SET_MEMBER_RSI(unsigned long report_seq, 0x28, 0x38);
 	/*
 	 * UInt64: Report format version.
 	 * If format_type is RSI_VDEV_REPORT_FORMAT_TDISP then this field
 	 * specifies the TDISP version, encoded as follows: bits[31:16]: major
 	 * version bits[15:0]: minor version
 	 */
-	SET_MEMBER_RSI(unsigned long format_version, 0x38, 0x40);
+	SET_MEMBER_RSI(unsigned long tdisp_version, 0x38, 0x40);
 	/* RsiVdevState: State of the device */
 	SET_MEMBER_RSI(unsigned char state, 0x40, 0x80);
-	/* Bits512: VCA digest */
-	SET_MEMBER_RSI(unsigned char vca_digest[RSI_VDEV_VCA_DIGEST_LEN], 0x80, 0xc0);
-	/* Bits512: Certificate digest */
-	SET_MEMBER_RSI(unsigned char cert_digest[RSI_VDEV_CERT_DIGEST_LEN], 0xc0, 0x100);
+	/* Bits512: Protocol data digest */
+	SET_MEMBER_RSI(unsigned char protocol_data_digest[RSI_VDEV_PROTOCOL_DATA_DIGEST_LEN],
+		0x80, 0xc0);
+	/* Bits512: Identity digest */
+	SET_MEMBER_RSI(unsigned char identity_digest[RSI_VDEV_IDENTITY_DIGEST_LEN], 0xc0, 0x100);
 	/* Bits512: Public key digest */
 	SET_MEMBER_RSI(unsigned char pubkey_digest[RSI_VDEV_PUBKEY_DIGEST_LEN], 0x100, 0x140);
 	/* Bits512: Measurement digest */

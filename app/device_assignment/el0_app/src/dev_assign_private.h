@@ -274,8 +274,11 @@ struct dev_assign_info {
 
 	buffer_alloc_ctx mbedtls_heap_ctx;
 
-	/* Public key context */
+	/* Signature algorithm; can be update only during negotiation. */
 	uint32_t key_sig_algo;
+	bool negotiation_in_progress;
+
+	/* Public key context */
 	struct {
 		union{
 			mbedtls_ecdh_context ecdh;

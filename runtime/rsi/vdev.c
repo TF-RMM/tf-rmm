@@ -277,7 +277,7 @@ static void vdev_get_info(struct pdev *pd, struct vdev *vd, struct rsi_vdev_info
 	 * Set certificate slot id and RMI hash algorithm. RMI and RSI hash
 	 * algorithm enumeration uses the same value.
 	 */
-	vdev_info->cert_id = pd->dev.cert_slot_id;
+	vdev_info->id_index = pd->dev.cert_slot_id;
 	vdev_info->hash_algo = pd->rmi_hash_algo;
 
 	vdev_info->lock_seq = vd->freshness.lock_seq;
@@ -285,15 +285,14 @@ static void vdev_get_info(struct pdev *pd, struct vdev *vd, struct rsi_vdev_info
 	vdev_info->report_seq = vd->freshness.report_seq;
 
 	/* Return hardcoded format type */
-	vdev_info->format_type = (unsigned char)RSI_VDEV_REPORT_FORMAT_TDISP;
-	vdev_info->format_version = VDEV_INFO_FORMAT_VERSION(
+	vdev_info->tdisp_version = VDEV_INFO_FORMAT_VERSION(
 		EXTRACT(PCI_TDISP_MESSAGE_VERSION_MAJOR, PCI_TDISP_MESSAGE_VERSION),
 		EXTRACT(PCI_TDISP_MESSAGE_VERSION_MINOR, PCI_TDISP_MESSAGE_VERSION));
 	vdev_info->state = vdev_state_to_rsi(vd->rmi_state);
 
-	(void)memcpy(vdev_info->vca_digest, pd->vca_digest.value,
+	(void)memcpy(vdev_info->protocol_data_digest, pd->vca_digest.value,
 		     pd->vca_digest.len);
-	(void)memcpy(vdev_info->cert_digest, pd->cert_digest.value,
+	(void)memcpy(vdev_info->identity_digest, pd->cert_digest.value,
 		     pd->cert_digest.len);
 	assert(pd->pubkey_digest.len <= RSI_VDEV_PUBKEY_DIGEST_LEN);
 	(void)memcpy(vdev_info->pubkey_digest, pd->pubkey_digest.value,

@@ -235,7 +235,7 @@ void realm_da_measurements_coro(mco_coro *co)
 
 		if ((realm_da_validate_cache(co, HOST_DA_VDEV_ID,
 					     RHI_DA_DEV_VCA,
-					     info.hash_algo, info.vca_digest) != 0) ||
+					     info.hash_algo, info.protocol_data_digest) != 0) ||
 		    (realm_da_validate_cache(co, HOST_DA_VDEV_ID,
 					     RHI_DA_DEV_MEASUREMENTS,
 					     info.hash_algo, info.meas_digest) != 0)) {
@@ -323,21 +323,20 @@ void realm_da_rsi_coro(mco_coro *co)
 	INFO(" vdev_info (IPA=0x%lx, VA=0x%lx)\n",
 	     (unsigned long)REALM_BUFFER_IPA, (unsigned long)vdev_info);
 	INFO(" flags=0x%lx (vsmmu=%lu)\n", vdev_info->flags, vsmmu);
-	INFO(" cert_id=0x%lx\n", vdev_info->cert_id);
+	INFO(" id_index=0x%lx\n", vdev_info->id_index);
 	INFO(" hash_algo=%u\n", (unsigned int)vdev_info->hash_algo);
 	INFO(" lock_seq=0x%lx\n", vdev_info->lock_seq);
 	INFO(" meas_seq=0x%lx\n", vdev_info->meas_seq);
 	INFO(" report_seq=0x%lx\n", vdev_info->report_seq);
-	INFO(" format_type=%u\n", (unsigned int)vdev_info->format_type);
-	INFO(" format_version=0x%lx\n", vdev_info->format_version);
+	INFO(" tdisp_version=0x%lx\n", vdev_info->tdisp_version);
 	INFO(" state=%u\n", (unsigned int)vdev_info->state);
 	INFO(" vsmmu_addr=0x%lx\n", vdev_info->vsmmu_addr);
 	INFO(" vsmmu_vsid=0x%lx\n", vdev_info->vsmmu_vsid);
 
-	VERBOSE(" vca_digest (%u bytes):", RSI_VDEV_VCA_DIGEST_LEN);
-	print_buf(vdev_info->vca_digest, RSI_VDEV_VCA_DIGEST_LEN);
-	VERBOSE(" cert_digest (%u bytes):", RSI_VDEV_CERT_DIGEST_LEN);
-	print_buf(vdev_info->cert_digest, RSI_VDEV_CERT_DIGEST_LEN);
+	VERBOSE(" protocol_data_digest (%u bytes):", RSI_VDEV_PROTOCOL_DATA_DIGEST_LEN);
+	print_buf(vdev_info->protocol_data_digest, RSI_VDEV_PROTOCOL_DATA_DIGEST_LEN);
+	VERBOSE(" identity_digest (%u bytes):", RSI_VDEV_IDENTITY_DIGEST_LEN);
+	print_buf(vdev_info->identity_digest, RSI_VDEV_IDENTITY_DIGEST_LEN);
 	VERBOSE(" pubkey_digest (%u bytes):", RSI_VDEV_PUBKEY_DIGEST_LEN);
 	print_buf(vdev_info->pubkey_digest, RSI_VDEV_PUBKEY_DIGEST_LEN);
 	VERBOSE(" meas_digest (%u bytes):", RSI_VDEV_MEAS_DIGEST_LEN);
