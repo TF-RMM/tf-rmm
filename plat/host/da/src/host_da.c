@@ -750,6 +750,7 @@ int host_dev_communicate(struct host_realm *realm,
 	u_register_t ret;
 	struct rmi_dev_comm_enter *dcomm_enter;
 	struct rmi_dev_comm_exit *dcomm_exit;
+	bool recovering_vdev;
 	bool stop;
 
 	if (h_vdev) {
@@ -780,6 +781,9 @@ int host_dev_communicate(struct host_realm *realm,
 		return rc;
 	}
 
+	/* A VDEV can remain in ERROR until the unlock exchange completes. */
+	recovering_vdev = (h_vdev != NULL) && (state == RMI_VDEV_STATE_ERROR) &&
+			  (target_state == RMI_VDEV_STATE_UNLOCKED);
 	stop = false;
 	do {
 		ret = host_rmi_dev_communicate(realm, h_pdev, ep_pdev, h_vdev);
@@ -833,7 +837,8 @@ int host_dev_communicate(struct host_realm *realm,
 			} else {
 				stop = dcomm_exit->flags == 0;
 			}
-		} else if (state == error_state) {
+		} else if ((state == error_state) &&
+			   (!recovering_vdev || (dcomm_exit->flags == 0U))) {
 			ERROR("Failed to reach target_state %u instead of %u\n",
 			      state,
 			      (unsigned int)target_state);
@@ -1659,6 +1664,43 @@ int host_vdev_get_interface_report(struct host_realm *realm, int host_vdev_id)
 	return 0;
 }
 
+int host_vdev_abort_pending_report(struct host_realm *realm, int host_vdev_id)
+{
+	struct host_pdev *h_pdev;
+	struct host_vdev *h_vdev;
+	struct smc_result result;
+	unsigned char state;
+
+	assert(realm != NULL);
+	assert(host_vdev_id >= 0);
+
+	if (host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) {
+		return -1;
+	}
+
+	/* Queue the report and abort it before sending the request to the device. */
+	host_rmi_vdev_get_interface_report(realm->rd, h_vdev->pdev_ptr,
+					   h_vdev->vdev_ptr, &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_GET_INTERFACE_REPORT failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	host_rmi_vdev_abort(realm->rd, h_vdev->pdev_ptr, h_vdev->vdev_ptr, &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_ABORT failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	if ((host_vdev_get_state(h_vdev, &state) != 0) ||
+	    (state != RMI_VDEV_STATE_ERROR)) {
+		ERROR("VDEV failed to reach ERROR after abort\n");
+		return -1;
+	}
+
+	return 0;
+}
+
 int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id)
 {
 	void *rd_ptr;
@@ -1691,7 +1733,8 @@ int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id)
 		goto out_destroy;
 	}
 
-	if ((state == RMI_VDEV_STATE_LOCKED) || (state == RMI_VDEV_STATE_STARTED)) {
+	if ((state == RMI_VDEV_STATE_LOCKED) || (state == RMI_VDEV_STATE_STARTED) ||
+	    (state == RMI_VDEV_STATE_ERROR)) {
 		host_rmi_vdev_unlock(rd_ptr, pdev_ptr, vdev_ptr, &result);
 		if (!IS_RMI_RESULT_SUCCESS(result)) {
 			rc = -1;

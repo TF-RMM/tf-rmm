@@ -810,6 +810,8 @@ int main(int argc, char *argv[])
 			ERROR("ERROR: host_vdev_start failed\n");
 			goto out_cleanup;
 		}
+
+		rc = host_vdev_abort_pending_report(&g_realm, host_vdev_id);
 	}
 
 out_cleanup:

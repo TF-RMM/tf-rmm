@@ -60,6 +60,8 @@ int host_vdev_lock(struct host_realm *realm, int host_vdev_id);
 int host_vdev_start(struct host_realm *realm, int host_vdev_id);
 /* Retrieve and cache the interface report for a locked or started VDEV. */
 int host_vdev_get_interface_report(struct host_realm *realm, int host_vdev_id);
+/* Queue and abort a report request, and verify that the VDEV enters ERROR. */
+int host_vdev_abort_pending_report(struct host_realm *realm, int host_vdev_id);
 int host_realm_run_da(struct host_realm *realm);
 int host_realm_run_da_measurements(struct host_realm *realm);
 int host_pdev_reclaim(int host_pdev_id);
