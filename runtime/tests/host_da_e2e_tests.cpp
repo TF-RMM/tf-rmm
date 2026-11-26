@@ -1748,3 +1748,83 @@ TEST(host_da_e2e_tests, vdev_freshness_lifecycle)
 	rmi_test_reclaim(result.x[1], realm.addr_list, rec.num_aux);
 	rmi_test_realm_destroy(&realm);
 }
+
+/* An assigned but UNLOCKED VDEV cannot validate a Realm device mapping. */
+TEST(host_da_e2e_tests, vdev_validate_mapping_rejects_unlocked)
+{
+	struct rmi_test_realm realm;
+	struct rmi_test_rec created_rec;
+	struct host_realm host_realm = {};
+	struct rmi_realm_params *params;
+	struct smc_result result = {};
+	struct rsi_result rsi_result = {};
+	struct rmi_rec_exit rec_exit = {};
+	struct granule *g_rec;
+	struct rec *live_rec;
+	struct rec rec_copy;
+	const unsigned long ipa = 0x400000UL;
+	const unsigned long pa = 0x800000UL;
+	int pdev_id;
+	int vdev_id;
+
+	rmi_test_realm_prepare(&realm);
+	params = (struct rmi_realm_params *)realm.params;
+	params->flags0 = INPLACE(RMI_REALM_FLAGS0_DA, RMI_FEATURE_TRUE);
+	params->max_num_vdevs = 1UL;
+	rmi_test_realm_create(&realm);
+	rmi_test_rec_create(&realm, &created_rec);
+	smc_realm_activate(realm.rd, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_realm.rd = (void *)realm.rd;
+
+	pdev_id = host_pdev_probe_and_setup();
+	CHECK_TRUE(pdev_id > 0);
+	CHECK_EQUAL(0, host_psmmu_setup(0U, (unsigned long)pdev_id));
+	vdev_id = host_vdev_assign(&host_realm, (unsigned long)pdev_id);
+	CHECK_EQUAL(HOST_DA_VDEV_ID, vdev_id);
+	CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED,
+		    vdev_state(host_vdev_ptr(host_vdev_current())));
+
+	/*
+	 * Copy the initialized REC, then release its lock before the handler
+	 * claims the RD and VDEV in its normal lock order.
+	 */
+	g_rec = tr_addr_to_granule(created_rec.rec);
+	granule_lock(g_rec, GRANULE_STATE_REC);
+	live_rec = (struct rec *)buffer_granule_map(g_rec, SLOT_REC);
+	CHECK_TRUE(live_rec != NULL);
+	(void)memcpy(&rec_copy, live_rec, sizeof(rec_copy));
+	buffer_unmap(live_rec);
+	granule_unlock(g_rec);
+
+	CHECK_TRUE(rec_copy.da_enabled);
+	CHECK_TRUE(rec_is_plane_0_active(&rec_copy));
+	rec_copy.plane[PLANE_0_ID].regs[1U] = (unsigned long)vdev_id;
+	rec_copy.plane[PLANE_0_ID].regs[2U] = ipa;
+	rec_copy.plane[PLANE_0_ID].regs[3U] = ipa + GRANULE_SIZE;
+	rec_copy.plane[PLANE_0_ID].regs[4U] = pa;
+	rec_copy.plane[PLANE_0_ID].regs[5U] = 0UL;
+	rec_copy.plane[PLANE_0_ID].regs[6U] = 0UL;
+	rec_copy.plane[PLANE_0_ID].regs[7U] = 0UL;
+	rec_copy.plane[PLANE_0_ID].regs[8U] = 0UL;
+
+	handle_rsi_vdev_validate_mapping(&rec_copy, &rec_exit, &rsi_result);
+
+	UNSIGNED_LONGS_EQUAL(RSI_ERROR_DEVICE, rsi_result.smc_res.x[0U]);
+	CHECK_EQUAL(UPDATE_REC_RETURN_TO_REALM, rsi_result.action);
+	UNSIGNED_LONGS_EQUAL(0UL, rec_copy.dev_mem.base);
+	UNSIGNED_LONGS_EQUAL(0UL, rec_copy.dev_mem.top);
+	UNSIGNED_LONGS_EQUAL(0UL, rec_copy.dev_mem.addr);
+	UNSIGNED_LONGS_EQUAL(0UL, rec_copy.dev_mem.pa);
+	UNSIGNED_LONGS_EQUAL(0UL, rec_copy.vdev_id_1);
+	UNSIGNED_LONGS_EQUAL(0UL, rec_exit.exit_reason);
+
+	CHECK_EQUAL(0, host_vdev_reclaim(&host_realm, vdev_id));
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	CHECK_EQUAL(0, host_pdev_reclaim(pdev_id));
+	result = {};
+	smc_rec_destroy(created_rec.rec, &result);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(result.x[0]).status);
+	rmi_test_reclaim(result.x[1], realm.addr_list, created_rec.num_aux);
+	rmi_test_realm_destroy(&realm);
+}

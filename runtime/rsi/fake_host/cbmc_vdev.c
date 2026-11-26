@@ -18,25 +18,11 @@ void handle_rsi_vdev_dma_enable(struct rec *rec,
 	ASSERT(false, "handle_rsi_vdev_dma_enable");
 }
 
-bool finish_rsi_vdev_dma_enable(struct rec *rec,
-				bool *request_finished)
-{
-	ASSERT(false, "finish_rsi_vdev_dma_enable");
-	return true;
-}
-
 void handle_rsi_vdev_dma_disable(struct rec *rec,
 				struct rmi_rec_exit *rec_exit,
 				struct rsi_result *res)
 {
 	ASSERT(false, "handle_rsi_vdev_dma_disable");
-}
-
-bool finish_rsi_vdev_dma_disable(struct rec *rec,
-				bool *request_finished)
-{
-	ASSERT(false, "finish_rsi_vdev_dma_disable");
-	return true;
 }
 
 void handle_rsi_vdev_get_info(struct rec *rec,
@@ -51,14 +37,6 @@ void handle_rsi_vdev_validate_mapping(struct rec *rec,
 				      struct rsi_result *res)
 {
 	ASSERT(false, "handle_rsi_vdev_validate_mapping");
-}
-
-bool finish_rsi_vdev_validate_mapping(struct rec *rec,
-				      struct rmi_rec_exit *rec_exit,
-				      bool *request_finished)
-{
-	ASSERT(false, "finish_rsi_vdev_validate_mapping");
-	return true;
 }
 
 #endif /* CBMC */
