@@ -799,6 +799,11 @@ int main(int argc, char *argv[])
 			ERROR("ERROR: host_realm_run_da_measurements failed\n");
 			goto out_cleanup;
 		}
+
+		rc = host_vdev_get_interface_report(&g_realm, host_vdev_id);
+		if (rc != 0) {
+			goto out_cleanup;
+		}
 	}
 
 out_cleanup:

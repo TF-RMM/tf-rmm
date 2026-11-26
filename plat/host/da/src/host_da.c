@@ -1593,6 +1593,47 @@ static unsigned long host_vdev_get_measurements(
 	return RHI_DA_SUCCESS;
 }
 
+int host_vdev_get_interface_report(struct host_realm *realm, int host_vdev_id)
+{
+	struct host_pdev *h_pdev;
+	struct host_vdev *h_vdev;
+	struct smc_result result;
+	unsigned char state;
+	void *vdev_ptr;
+
+	assert(realm != NULL);
+	assert(host_vdev_id >= 0);
+
+	vdev_ptr = host_find_vdev_from_id((unsigned long)host_vdev_id);
+	if (vdev_ptr == NULL) {
+		return -1;
+	}
+	h_vdev = get_host_vdev_from_ptr(vdev_ptr);
+	h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
+	if ((h_vdev == NULL) || (h_pdev == NULL) ||
+	    (host_vdev_get_state(h_vdev, &state) != 0)) {
+		return -1;
+	}
+
+	host_rmi_vdev_get_interface_report(realm->rd, h_vdev->pdev_ptr, vdev_ptr,
+					   &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_GET_INTERFACE_REPORT failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	h_vdev->ifc_report_len = 0U;
+	if ((host_dev_communicate(realm, h_pdev, true, h_vdev, state, false) != 0) ||
+	    (h_vdev->ifc_report_len == 0U)) {
+		h_vdev->ifc_report_len = 0U;
+		ERROR("VDEV interface report retrieval failed\n");
+		return -1;
+	}
+
+	INFO("VDEV interface report cached: %zu bytes\n", h_vdev->ifc_report_len);
+	return 0;
+}
+
 int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id)
 {
 	void *rd_ptr;
