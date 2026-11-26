@@ -62,13 +62,38 @@ TEST(pdev_comm_tests, root_port_connection_completes_ready)
 /* Verify that a failed initial exchange remains stoppable. */
 TEST(pdev_comm_tests, failed_initial_connection_can_stop)
 {
-	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_ERROR, true);
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_DEVICE_ERROR, true);
 	CHECK_EQUAL(RMI_PDEV_STATE_ERROR, pd.rmi_state);
 	CHECK_EQUAL(DEV_COMM_IDLE, pd.dev_comm_state);
 	CHECK_EQUAL(PDEV_OP_NONE, pd.op.curr);
 
 	pdev_comm_begin(&pd, PDEV_OP_STOP);
-	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_ERROR, true);
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_DEVICE_ERROR, true);
+	CHECK_EQUAL(RMI_PDEV_STATE_STOPPED, pd.rmi_state);
+	CHECK_EQUAL(DEV_COMM_ERROR, pd.dev_comm_state);
+	CHECK_EQUAL(PDEV_OP_NONE, pd.op.curr);
+}
+
+/* Any negative app status must complete communication as a failure. */
+TEST(pdev_comm_tests, other_negative_status_fails_connection)
+{
+	pdev_comm_complete(&pd, -2, true);
+	CHECK_EQUAL(RMI_PDEV_STATE_ERROR, pd.rmi_state);
+	CHECK_EQUAL(DEV_COMM_IDLE, pd.dev_comm_state);
+	CHECK_EQUAL(PDEV_OP_NONE, pd.op.curr);
+}
+
+/* Any negative STOP status must keep a yielded app resumable until exit. */
+TEST(pdev_comm_tests, other_negative_stop_status_waits_for_app_exit)
+{
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_SUCCESS, true);
+	pdev_comm_begin(&pd, PDEV_OP_STOP);
+	pdev_comm_complete(&pd, -2, false);
+	CHECK_EQUAL(RMI_PDEV_STATE_NEEDS_KEY, pd.rmi_state);
+	CHECK_EQUAL(DEV_COMM_ACTIVE, pd.dev_comm_state);
+	CHECK_EQUAL(PDEV_OP_STOP, pd.op.curr);
+
+	pdev_comm_complete(&pd, -2, true);
 	CHECK_EQUAL(RMI_PDEV_STATE_STOPPED, pd.rmi_state);
 	CHECK_EQUAL(DEV_COMM_ERROR, pd.dev_comm_state);
 	CHECK_EQUAL(PDEV_OP_NONE, pd.op.curr);
@@ -96,12 +121,12 @@ TEST(pdev_comm_tests, failed_stop_waits_for_yielded_app)
 	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_SUCCESS, true);
 	pdev_comm_begin(&pd, PDEV_OP_STOP);
 	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_COMM_BLOCKED_APP_YIELD, false);
-	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_ERROR, false);
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_DEVICE_ERROR, false);
 	CHECK_EQUAL(RMI_PDEV_STATE_NEEDS_KEY, pd.rmi_state);
 	CHECK_EQUAL(DEV_COMM_ACTIVE, pd.dev_comm_state);
 	CHECK_EQUAL(PDEV_OP_STOP, pd.op.curr);
 
-	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_ERROR, true);
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_DEVICE_ERROR, true);
 	CHECK_EQUAL(RMI_PDEV_STATE_STOPPED, pd.rmi_state);
 	CHECK_EQUAL(DEV_COMM_ERROR, pd.dev_comm_state);
 	CHECK_EQUAL(PDEV_OP_NONE, pd.op.curr);
@@ -129,7 +154,7 @@ TEST(pdev_comm_tests, stream_failure_remains_completable)
 	pdev_comm_begin_key(&pd);
 	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_SUCCESS, true);
 	pdev_comm_begin(&pd, PDEV_OP_DISCONNECT);
-	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_ERROR, true);
+	pdev_comm_complete(&pd, DEV_ASSIGN_STATUS_DEVICE_ERROR, true);
 	CHECK_EQUAL(RMI_PDEV_STATE_ERROR, pd.rmi_state);
 	CHECK_EQUAL(DEV_COMM_IDLE, pd.dev_comm_state);
 	CHECK_EQUAL(PDEV_OP_STREAM_COMPLETE, pd.op.curr);

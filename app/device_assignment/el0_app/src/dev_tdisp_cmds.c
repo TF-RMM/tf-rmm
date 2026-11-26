@@ -31,7 +31,7 @@ int dev_tdisp_lock_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_get_version failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/* TDISP_GET_CAPABILITIES */
@@ -43,7 +43,7 @@ int dev_tdisp_lock_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_get_capabilities failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/* TDISP_GET_DEVICE_INTERFACE_STATE */
@@ -54,14 +54,14 @@ int dev_tdisp_lock_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_get_interface_state failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/* coverity[uninit_use:SUPPRESS] */
 	if (tdi_state != (uint8_t)PCI_TDISP_INTERFACE_STATE_CONFIG_UNLOCKED) {
 		ERROR("%s: tdi_id %u not in TDSIP unlocked state\n",
 			__func__, tdisp_params->tdi_id);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/* TDISP_LOCK_INTERFACE_REQ */
@@ -82,7 +82,7 @@ int dev_tdisp_lock_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_lock_interface failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	tdisp_params->nonce_is_output = true;
@@ -95,12 +95,12 @@ int dev_tdisp_lock_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_get_interface_state failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	if (tdi_state != (uint8_t)PCI_TDISP_INTERFACE_STATE_CONFIG_LOCKED) {
 		ERROR("%s: TDI not in LOCKED state. tdi_id = %u\n", __func__, tdisp_params->tdi_id);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	INFO("TDISP lock successful, tdi_id = %u\n", tdisp_params->tdi_id);
@@ -138,7 +138,7 @@ int dev_tdisp_report_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_get_interface_report failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	info->dev_assign_op_params.tdisp_params.nonce_is_output = false;
@@ -164,7 +164,7 @@ int dev_tdisp_start_main(struct dev_assign_info *info)
 	/* Enable TDISP at Root Port DVSEC RME DA control register */
 	if (dvsec_tdisp_enable(info) != 0) {
 		ERROR("%s: dvsec_tdisp_enable failed.\n", __func__);
-		ret = DEV_ASSIGN_STATUS_ERROR;
+		ret = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		goto out;
 	}
 
@@ -182,7 +182,7 @@ int dev_tdisp_start_main(struct dev_assign_info *info)
 		ERROR("%s: pci_tdisp_get_interface_state failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
 		status = LIBSPDM_STATUS_INVALID_STATE_PEER;
-		ret = DEV_ASSIGN_STATUS_ERROR;
+		ret = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		goto out;
 	}
 
@@ -196,7 +196,7 @@ int dev_tdisp_start_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_start_interface failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		ret = DEV_ASSIGN_STATUS_ERROR;
+		ret = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		goto out;
 	}
 
@@ -215,7 +215,7 @@ int dev_tdisp_start_main(struct dev_assign_info *info)
 
 	ERROR("%s: pci_tdisp_get_interface_state failed. tdi_id = %u, status = 0x%x\n",
 		__func__, tdisp_params->tdi_id, status);
-	ret = DEV_ASSIGN_STATUS_ERROR;
+	ret = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 
 out:
 	INFO("TDISP start: tdi_id = %d, status = 0x%x\n",
@@ -255,14 +255,14 @@ int dev_tdisp_stop_main(struct dev_assign_info *info)
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_get_interface_state failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/* coverity[uninit_use:SUPPRESS] */
 	if (tdi_state != (uint8_t)PCI_TDISP_INTERFACE_STATE_CONFIG_UNLOCKED) {
 		ERROR("%s: TDI: %u state is %d [not CONFIG_UNLOCKED]\n",
 		      __func__, tdisp_id.function_id, tdi_state);
-		ret = DEV_ASSIGN_STATUS_ERROR;
+		ret = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	INFO("%s: TDI: 0x%x state is CONFIG_UNLOCKED\n", __func__, tdisp_id.function_id);

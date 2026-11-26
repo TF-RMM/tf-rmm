@@ -19,7 +19,7 @@
  * granule_va_start - Start VA address of the `granule_pas` array.
  * params - Pointer to the dev_assign_params populated by the caller.
  *
- * Returns DEV_ASSIGN_STATUS_SUCCESS on success, DEV_ASSIGN_STATUS_ERROR
+ * Returns DEV_ASSIGN_STATUS_SUCCESS on success, DEV_ASSIGN_STATUS_DEVICE_ERROR
  * on error.
  */
 int dev_assign_app_init(struct app_data_cfg *app_data, uintptr_t granule_pas[],
@@ -49,7 +49,7 @@ int dev_assign_app_delete(struct app_data_cfg *app_data);
  * then the only valid dev_cmd is DEVICE_ASSIGN_APP_FUNC_ID_RESUME.
  *
  * Returns DEV_ASSIGN_STATUS_SUCCESS if cmd is successful.
- *         DEV_ASSIGN_STATUS_ERROR if cmd is unsuccessful
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if cmd is unsuccessful
  *         DEV_ASSIGN_STATUS_COMM_BLOCKED_APP_YIELD if the app is yielded.
  *         DEV_ASSIGN_STATUS_COMM_BLOCKED_NO_APP_YIELD if the communication is
  *             blocked due to other reasons.
@@ -69,8 +69,10 @@ int dev_assign_dev_communicate(struct app_data_cfg *app_data,
  * Each yield is resumed with RMI_DEV_COMM_ENTER_STATUS_ERROR. An SPDM command
  * can yield again while unwinding, so this retries up to a bounded limit.
  *
- * Returns DEV_ASSIGN_STATUS_SUCCESS only after the app has exited, or
- * DEV_ASSIGN_STATUS_ERROR if it remains yielded or returns an invalid status.
+ * Returns DEV_ASSIGN_STATUS_SUCCESS if no unwind is needed or the app has
+ * exited with success or any negative error status.
+ * Returns DEV_ASSIGN_STATUS_DEVICE_ERROR if it remains yielded or returns an
+ * invalid status.
  */
 int dev_assign_abort_app_operation(struct app_data_cfg *app_data);
 
@@ -81,7 +83,7 @@ int dev_assign_abort_app_operation(struct app_data_cfg *app_data);
  * pubkey_params - Public key parameters as received from the NS host
  *
  * Returns DEV_ASSIGN_STATUS_SUCCESS if setting the public was successful
- *         DEV_ASSIGN_STATUS_ERROR otherwise.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR otherwise.
  */
 int dev_assign_set_public_key(struct app_data_cfg *app_data,
 			      struct public_key_params *pubkey_params);

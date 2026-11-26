@@ -1190,7 +1190,7 @@ end_ecdsa:
 		mbedtls_ecp_point_free(&pt);
 		if (rc != 0) {
 			mbedtls_ecdh_free(ecdh);
-			return DEV_ASSIGN_STATUS_ERROR;
+			return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		}
 	} else if (key_sig_algo == RMI_SIGNATURE_ALGORITHM_RSASSA_3072) {
 		mbedtls_rsa_context *ctx = &info->pk_ctx.rsa;
@@ -1202,11 +1202,11 @@ end_ecdsa:
 					    NULL, 0, params->metadata, params->metadata_len);
 		if (rc != 0) {
 			mbedtls_rsa_free(ctx);
-			return DEV_ASSIGN_STATUS_ERROR;
+			return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		}
 	} else {
 		ERROR("PDEV_SET_PUBKEY: Invalid Signature algorithm: %lu\n", key_sig_algo);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	info->key_sig_algo = (uint32_t)key_sig_algo;
@@ -1222,7 +1222,7 @@ end_ecdsa:
 				  &parameter, (void *)&data_ptr, sizeof(data_ptr));
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		dev_assign_unset_pubkey(info);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	return DEV_ASSIGN_STATUS_SUCCESS;
@@ -1302,7 +1302,7 @@ dev_assign_set_pdev_stream_data(uintptr_t heap, unsigned long ide_sid, unsigned 
 	struct dev_assign_info *info;
 
 	if (rp_id > (unsigned long)(UINT16_MAX)) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	info = heap_start_to_dev_assign_info(heap);
@@ -1352,11 +1352,11 @@ static int dev_assign_init(uintptr_t el0_heap, size_t heap_size, struct dev_assi
 	if (heap_size < get_min_heap_size()) {
 		ERROR("Min heap size 0x%lx expected. Current heap size = 0x%lx\n",
 			get_min_heap_size(), heap_size);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	if (params->cert_slot_id >= (uint8_t)SPDM_MAX_SLOT_COUNT) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	info = heap_start_to_dev_assign_info(el0_heap);
@@ -1555,7 +1555,7 @@ static unsigned long dev_assign_communicate_cmd_cmn(unsigned long func_id, uintp
 
 	if (shared_buf == NULL) {
 		ERROR("Dev_assign cmds called without init\n");
-		return INT_TO_ULONG(DEV_ASSIGN_STATUS_ERROR);
+		return INT_TO_ULONG(DEV_ASSIGN_STATUS_DEVICE_ERROR);
 	}
 
 	copy_enter_args_from_shared(info);
@@ -1596,7 +1596,7 @@ static unsigned long dev_assign_communicate_cmd_cmn(unsigned long func_id, uintp
 		break;
 	default:
 		assert(false);
-		return INT_TO_ULONG(DEV_ASSIGN_STATUS_ERROR);
+		return INT_TO_ULONG(DEV_ASSIGN_STATUS_DEVICE_ERROR);
 	}
 
 	/* Reset the exit flag on error */
@@ -1672,6 +1672,6 @@ unsigned long el0_app_entry_func(
 		return (unsigned long)dev_assign_set_pdev_stream_data(heap, arg_0, arg_1);
 	default:
 		assert(false);
-		return (unsigned long)DEV_ASSIGN_STATUS_ERROR;
+		return (unsigned long)DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 }

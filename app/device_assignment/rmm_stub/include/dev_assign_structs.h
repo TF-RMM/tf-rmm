@@ -13,8 +13,16 @@
 #include <stdint.h>
 #include <utils_def.h>
 
+/*
+ * Device assignment app stub function return values.
+ * < 0: error
+ * = 0: success
+ * > 0: blocked communication
+ * Test for errors with < 0 and non-errors with >= 0.
+ * Use the specific non-negative status to distinguish completion from blocking.
+ */
 #define DEV_ASSIGN_STATUS_SUCCESS			(0)
-#define DEV_ASSIGN_STATUS_ERROR				(-1)
+#define DEV_ASSIGN_STATUS_DEVICE_ERROR			(-1)
 #define DEV_ASSIGN_STATUS_COMM_BLOCKED_APP_YIELD	(1)
 #define DEV_ASSIGN_STATUS_COMM_BLOCKED_NO_APP_YIELD	(2)
 
@@ -45,7 +53,7 @@
  * Shared app buf == `struct dev_assign_params`
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if initialization is successful.
- *         DEV_ASSIGN_STATUS_ERROR if error on initialization.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if error on initialization.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_INIT			1
 
@@ -180,7 +188,7 @@ struct public_key_params {
  * Shared app buf == `struct dev_assign_comm_params`
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if connection is successful.
- *         DEV_ASSIGN_STATUS_ERROR if error on connection.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if error on connection.
  *         NA if app is yielded.
  *
  */
@@ -200,7 +208,7 @@ struct public_key_params {
  * Shared app buf == `struct dev_assign_comm_params`
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if connection is successful.
- *         DEV_ASSIGN_STATUS_ERROR if error on connection.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if error on connection.
  *         NA if app is yielded.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_RESUME		10
@@ -211,7 +219,7 @@ struct public_key_params {
  * Shared app buf == `struct rmi_public_key_params`
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the public key is successfully set.
- *         DEV_ASSIGN_STATUS_ERROR if error occurred during key loading.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if error occurred during key loading.
  */
 #define DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY		3
 
@@ -234,7 +242,7 @@ struct public_key_params {
  * App function ID to start a libspdm session
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the session is started successfully.
- *         DEV_ASSIGN_STATUS_ERROR if libspdm returned error.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if libspdm returned error.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_SECURE_SESSION	11
 
@@ -243,7 +251,7 @@ struct public_key_params {
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the mesurements were retrieved
  *         successfully.
- *         DEV_ASSIGN_STATUS_ERROR if libspdm returned error.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if libspdm returned error.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_GET_MEASUREMENTS	12
 
@@ -251,7 +259,7 @@ struct public_key_params {
  * App function ID to set up IDE connection
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the connection is set up successfully.
- *         DEV_ASSIGN_STATUS_ERROR if libspdm returned error.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if libspdm returned error.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_IDE_SETUP		13
 
@@ -259,7 +267,7 @@ struct public_key_params {
  * App function ID tear down IDE connection
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the connection is torn down successfully.
- *         DEV_ASSIGN_STATUS_ERROR if libspdm returned error.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if libspdm returned error.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_IDE_DISCONNECT	14
 /*
@@ -267,7 +275,7 @@ struct public_key_params {
  * instance.
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the session is stopped successfully.
- *         DEV_ASSIGN_STATUS_ERROR if libspdm returned error.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if libspdm returned error.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_STOP_CONNECTION	0x80
 
@@ -277,7 +285,7 @@ struct public_key_params {
  * Shared app buf == `struct dev_comm_enter_shared`
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the device is locked successfully.
- *         DEV_ASSIGN_STATUS_ERROR if locking the device failed.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if locking the device failed.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_VDM_TDISP_LOCK	0x100
 
@@ -287,7 +295,7 @@ struct public_key_params {
  * Shared app buf == `struct dev_comm_enter_shared`
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if report received successfully.
- *         DEV_ASSIGN_STATUS_ERROR if getting the report failed.
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if getting the report failed.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_VDM_TDISP_REPORT	0x101
 
@@ -298,7 +306,7 @@ struct public_key_params {
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the device interface successfully
  *         transitioned to the run state.
- *         DEV_ASSIGN_STATUS_ERROR if moving the device interface to run
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if moving the device interface to run
  *         state failed.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_VDM_TDISP_START	0x102
@@ -310,7 +318,7 @@ struct public_key_params {
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the device interface transitioned to
  *         unlocked state successfully.
- *         DEV_ASSIGN_STATUS_ERROR if moving the device interface to unlocked
+ *         DEV_ASSIGN_STATUS_DEVICE_ERROR if moving the device interface to unlocked
  *         state failed.
  */
 #define DEVICE_ASSIGN_APP_FUNC_ID_VDM_TDISP_STOP	0x103

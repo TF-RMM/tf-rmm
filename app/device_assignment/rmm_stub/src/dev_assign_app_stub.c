@@ -37,7 +37,7 @@ int dev_assign_app_init(struct app_data_cfg *app_data, uintptr_t granule_pas[],
 				  granule_pa_count,
 				  granule_va_start, 0);
 	if (rc != 0) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	app_map_shared_page(app_data);
@@ -158,11 +158,12 @@ int dev_assign_dev_communicate(struct app_data_cfg *app_data,
  * Resume with an error until the DA app exits or the retry limit is reached.
  * The caller owns the app instance and maps any AUX backing; this function
  * maps the shared page. Return SUCCESS if no unwind is needed or the app exits
- * with a valid status, otherwise ERROR so a later abort can continue unwinding.
+ * with success or any negative error status, otherwise DEVICE_ERROR so a later
+ * abort can continue unwinding.
  */
 int dev_assign_abort_app_operation(struct app_data_cfg *app_data)
 {
-	unsigned long rc = (unsigned long)DEV_ASSIGN_STATUS_ERROR;
+	unsigned long rc = (unsigned long)DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	struct rmi_dev_comm_enter *shared;
 	unsigned int attempts;
 
@@ -189,9 +190,8 @@ int dev_assign_abort_app_operation(struct app_data_cfg *app_data)
 	app_unmap_shared_page(app_data);
 
 	if ((app_data->exit_flag == APP_EXIT_SVC_YIELD_FLAG) ||
-	    ((rc != (unsigned long)DEV_ASSIGN_STATUS_SUCCESS) &&
-	     (rc != (unsigned long)DEV_ASSIGN_STATUS_ERROR))) {
-		return DEV_ASSIGN_STATUS_ERROR;
+	    ((long)rc > 0)) {
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	return DEV_ASSIGN_STATUS_SUCCESS;

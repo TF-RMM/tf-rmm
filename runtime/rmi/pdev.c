@@ -708,7 +708,7 @@ static int copy_cached_digest(struct dev_comm_exit_shared *shared_ret,
 
 	if ((digest_len == 0U) || (comm_digest_ptr == NULL) ||
 	    (digest_len > sizeof(comm_digest_ptr->value))) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	(void)memcpy(comm_digest_ptr->value, shared_ret->cached_digest.value,
@@ -733,7 +733,7 @@ static int copy_pdev_cached_digest(struct pdev *pdev, struct app_data_cfg *app_d
 		return DEV_ASSIGN_STATUS_SUCCESS;
 	}
 	assert(false);
-	return DEV_ASSIGN_STATUS_ERROR;
+	return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 }
 
 static int copy_vdev_cached_digest(struct vdev *vdev, struct app_data_cfg *app_data)
@@ -751,7 +751,7 @@ static int copy_vdev_cached_digest(struct vdev *vdev, struct app_data_cfg *app_d
 		return DEV_ASSIGN_STATUS_SUCCESS;
 	}
 	assert(false);
-	return DEV_ASSIGN_STATUS_ERROR;
+	return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 }
 
 
@@ -766,7 +766,7 @@ static int pdev_dispatch_cmd_ready_rp(struct pdev *pd,
 	       (pd->op.stream_op_state != STREAM_OP_STATE_RP_CONNECTED));
 
 	if (enter_args->status == RMI_DEV_COMM_ENTER_STATUS_ERROR) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	if (pd->op.stream_op_state == STREAM_OP_STATE_START) {
@@ -791,7 +791,7 @@ static int pdev_dispatch_cmd_ready_rp(struct pdev *pd,
 	}
 
 	assert(false);
-	return DEV_ASSIGN_STATUS_ERROR;
+	return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 }
 
 static int pdev_dispatch_cmd_ready_ep(struct pdev *pd, struct rmi_dev_comm_enter *enter_args,
@@ -835,7 +835,7 @@ static int pdev_dispatch_cmd_ready_ep(struct pdev *pd, struct rmi_dev_comm_enter
 	}
 
 	assert(false);
-	return DEV_ASSIGN_STATUS_ERROR;
+	return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 }
 
 /* Dispatch or resume endpoint communication while its PDEV is locked. */
@@ -895,13 +895,13 @@ static int pdev_dispatch_cmd_ep(struct pdev *pd, struct rmi_dev_comm_enter *ente
 	}
 
 out_handle_app_ret:
-	if (rc == DEV_ASSIGN_STATUS_ERROR) {
+	if (rc < 0) {
 		goto out;
 	}
 
 	if (copy_cached_digest_if_any &&
 	    (copy_pdev_cached_digest(pd, &pd->da_app_data) != DEV_ASSIGN_STATUS_SUCCESS)) {
-		rc = DEV_ASSIGN_STATUS_ERROR;
+		rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 out:
@@ -966,11 +966,11 @@ static int vdev_dispatch_cmd(struct pdev *pd, struct vdev *vd,
 		rc = dev_assign_dev_communicate(&pd->da_app_data, enter_args, exit_args,
 			tdisp_params_ptr, meas_params_ptr,
 			DEVICE_ASSIGN_APP_FUNC_ID_RESUME);
-		if (rc == DEV_ASSIGN_STATUS_ERROR) {
+		if (rc < 0) {
 			goto out;
 		}
 		if (copy_vdev_cached_digest(vd, &pd->da_app_data) != DEV_ASSIGN_STATUS_SUCCESS) {
-			rc = DEV_ASSIGN_STATUS_ERROR;
+			rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		}
 		goto out;
 	}
@@ -1022,12 +1022,12 @@ static int vdev_dispatch_cmd(struct pdev *pd, struct vdev *vd,
 		rc = -1;
 	}
 
-	if (rc == DEV_ASSIGN_STATUS_ERROR) {
+	if (rc < 0) {
 		goto out;
 	}
 
 	if (copy_vdev_cached_digest(vd, &pd->da_app_data) != DEV_ASSIGN_STATUS_SUCCESS) {
-		rc = DEV_ASSIGN_STATUS_ERROR;
+		rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 out:
@@ -1041,7 +1041,7 @@ static void vdev_set_comm_state(int rc, bool app_unwound, uint32_t *comm_state)
 	if (IS_DEV_ASSIGN_STATUS_COMM_BLOCKED(rc)) {
 		assert(!app_unwound);
 		*comm_state = DEV_COMM_ACTIVE;
-	} else if (rc == DEV_ASSIGN_STATUS_ERROR) {
+	} else if (rc < 0) {
 		if (app_unwound) {
 			*comm_state = DEV_COMM_ERROR;
 		} else {
@@ -1175,7 +1175,7 @@ unsigned long dev_communicate(struct pdev *pd,
 
 			app_unwound = abort_rc == DEV_ASSIGN_STATUS_SUCCESS;
 		}
-		rc = DEV_ASSIGN_STATUS_ERROR;
+		rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	if (aux_mapped_addr != NULL) {
