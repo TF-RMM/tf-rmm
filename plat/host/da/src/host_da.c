@@ -6,6 +6,7 @@
 #include <arch_helpers.h>
 #include <assert.h>
 #include <debug.h>
+#include <errno.h>
 #include <host_crypto_utils.h>
 #include <host_da.h>
 #include <host_rhi.h>
@@ -321,6 +322,22 @@ static void *host_find_pdev_from_vdev(void *vdev_ptr)
 	}
 
 	return NULL;
+}
+
+static int host_da_lookup_device(unsigned long vdev_id, struct host_vdev **h_vdev,
+				 struct host_pdev **h_pdev)
+{
+	void *vdev_ptr = host_find_vdev_from_id(vdev_id);
+
+	if (vdev_ptr == NULL) {
+		return -ENOENT;
+	}
+	*h_vdev = get_host_vdev_from_ptr(vdev_ptr);
+	*h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
+	if ((*h_vdev == NULL) || (*h_pdev == NULL)) {
+		return -ENODEV;
+	}
+	return 0;
 }
 
 static int host_vdev_get_state(struct host_vdev *h_vdev, unsigned char *state)
@@ -1519,24 +1536,16 @@ int host_vdev_lock(struct host_realm *realm, int host_vdev_id)
 	struct host_pdev *h_pdev;
 	struct host_vdev *h_vdev;
 	struct smc_result result;
-	void *vdev_ptr;
 	int rc;
 
 	assert(realm != NULL);
 	assert(host_vdev_id >= 0);
 
-	vdev_ptr = host_find_vdev_from_id((unsigned long)host_vdev_id);
-	if (vdev_ptr == NULL) {
+	if (host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) {
 		return -1;
 	}
 
-	h_vdev = get_host_vdev_from_ptr(vdev_ptr);
-	h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
-	if ((h_vdev == NULL) || (h_pdev == NULL)) {
-		return -1;
-	}
-
-	host_rmi_vdev_lock(realm->rd, h_vdev->pdev_ptr, vdev_ptr, &result);
+	host_rmi_vdev_lock(realm->rd, h_vdev->pdev_ptr, h_vdev->vdev_ptr, &result);
 	if (!IS_RMI_RESULT_SUCCESS(result)) {
 		ERROR("RMI_VDEV_LOCK failed: %lu\n", result.x[0]);
 		return -1;
@@ -1599,24 +1608,17 @@ int host_vdev_get_interface_report(struct host_realm *realm, int host_vdev_id)
 	struct host_vdev *h_vdev;
 	struct smc_result result;
 	unsigned char state;
-	void *vdev_ptr;
 
 	assert(realm != NULL);
 	assert(host_vdev_id >= 0);
 
-	vdev_ptr = host_find_vdev_from_id((unsigned long)host_vdev_id);
-	if (vdev_ptr == NULL) {
-		return -1;
-	}
-	h_vdev = get_host_vdev_from_ptr(vdev_ptr);
-	h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
-	if ((h_vdev == NULL) || (h_pdev == NULL) ||
+	if ((host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) ||
 	    (host_vdev_get_state(h_vdev, &state) != 0)) {
 		return -1;
 	}
 
-	host_rmi_vdev_get_interface_report(realm->rd, h_vdev->pdev_ptr, vdev_ptr,
-					   &result);
+	host_rmi_vdev_get_interface_report(realm->rd, h_vdev->pdev_ptr,
+					   h_vdev->vdev_ptr, &result);
 	if (!IS_RMI_RESULT_SUCCESS(result)) {
 		ERROR("RMI_VDEV_GET_INTERFACE_REPORT failed: %lu\n", result.x[0]);
 		return -1;
@@ -1745,17 +1747,12 @@ static unsigned long host_da_rhi_lookup_device(unsigned long vdev_id,
 					       struct host_vdev **h_vdev,
 					       struct host_pdev **h_pdev)
 {
-	void *vdev_ptr = host_find_vdev_from_id(vdev_id);
+	int rc = host_da_lookup_device(vdev_id, h_vdev, h_pdev);
 
-	if (vdev_ptr == NULL) {
-		return RHI_DA_ERROR_INVALID_VDEV_ID;
+	if (rc == 0) {
+		return RHI_DA_SUCCESS;
 	}
-	*h_vdev = get_host_vdev_from_ptr(vdev_ptr);
-	*h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
-	if ((*h_vdev == NULL) || (*h_pdev == NULL)) {
-		return RHI_DA_ERROR_DEVICE;
-	}
-	return RHI_DA_SUCCESS;
+	return (rc == -ENOENT) ? RHI_DA_ERROR_INVALID_VDEV_ID : RHI_DA_ERROR_DEVICE;
 }
 
 static unsigned long host_da_rhi_get_measurements(struct host_realm *realm)
