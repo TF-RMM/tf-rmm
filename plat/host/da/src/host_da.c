@@ -1562,6 +1562,29 @@ int host_vdev_lock(struct host_realm *realm, int host_vdev_id)
 	return 0;
 }
 
+int host_vdev_start(struct host_realm *realm, int host_vdev_id)
+{
+	struct host_pdev *h_pdev;
+	struct host_vdev *h_vdev;
+	struct smc_result result;
+
+	assert(realm != NULL);
+	assert(host_vdev_id >= 0);
+
+	if (host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) {
+		return -1;
+	}
+
+	host_rmi_vdev_start(realm->rd, h_vdev->pdev_ptr, h_vdev->vdev_ptr, &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_START failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	return host_dev_communicate(realm, h_pdev, true, h_vdev,
+				    RMI_VDEV_STATE_STARTED, false);
+}
+
 /* Complete the SPDM exchange before returning to the Realm. */
 static unsigned long host_vdev_get_measurements(
 	struct host_realm *realm, struct host_pdev *h_pdev, struct host_vdev *h_vdev,

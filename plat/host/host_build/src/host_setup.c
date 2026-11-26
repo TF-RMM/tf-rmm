@@ -804,6 +804,12 @@ int main(int argc, char *argv[])
 		if (rc != 0) {
 			goto out_cleanup;
 		}
+
+		rc = host_vdev_start(&g_realm, host_vdev_id);
+		if (rc != 0) {
+			ERROR("ERROR: host_vdev_start failed\n");
+			goto out_cleanup;
+		}
 	}
 
 out_cleanup:
