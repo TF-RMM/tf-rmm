@@ -26,6 +26,8 @@ struct host_realm {
 	size_t realm_data_1_num_gr;
 	uintptr_t realm_data_2;
 	size_t realm_data_2_num_gr;
+	/* One Host granule shared with the Realm coroutine. */
+	uintptr_t rhi_shared;
 };
 
 /* Opaque state owned by the Host DA driver. */
@@ -54,11 +56,13 @@ int host_vdev_create_pending(struct host_realm *realm, unsigned long host_vdev_t
 int host_vdev_assign(struct host_realm *realm, unsigned long host_vdev_tdi_id);
 /* Lock an assigned VDEV and complete SPDM communication; return zero on success. */
 int host_vdev_lock(struct host_realm *realm, int host_vdev_id);
-/* Retrieve and cache measurements using a caller-supplied nonce. */
-int host_vdev_get_measurements(struct host_realm *realm, int host_vdev_id,
-			      const unsigned char nonce[VDEV_MEAS_PARAM_NONCE_LEN]);
+/* Start a locked VDEV and complete device communication. */
+int host_vdev_start(struct host_realm *realm, int host_vdev_id);
+/* Retrieve and cache the interface report for a locked or started VDEV. */
+int host_vdev_get_interface_report(struct host_realm *realm, int host_vdev_id);
+/* Queue and abort a report request, and verify that the VDEV enters ERROR. */
+int host_vdev_abort_pending_report(struct host_realm *realm, int host_vdev_id);
 int host_realm_run_da(struct host_realm *realm);
-/* Run the basic Host-driven measurement flow after VDEV locking. */
 int host_realm_run_da_measurements(struct host_realm *realm);
 int host_pdev_reclaim(int host_pdev_id);
 int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id);

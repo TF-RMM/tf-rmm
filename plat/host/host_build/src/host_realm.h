@@ -26,6 +26,7 @@
 uint64_t rmm_main(void);
 int realm_start(unsigned long *regs, unsigned long *rec_sp_el0);
 unsigned long host_realm_get_realm_data_1(void);
+void *host_realm_get_rhi_buffer(void);
 void print_buf(const unsigned char *buf, size_t size);
 
 /* Shared realm coroutine state */
@@ -34,6 +35,7 @@ extern int g_realm_ret;
 
 void realm_rsi_call(mco_coro *co);
 void realm_da_rsi_coro(mco_coro *co);
+void realm_da_measurements_coro(mco_coro *co);
 
 unsigned long host_realm_get_realm_buffer(void);
 

@@ -1,0 +1,56 @@
+/*
+ * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-FileCopyrightText: Copyright TF-RMM Contributors.
+ */
+
+#ifndef HOST_RHI_H
+#define HOST_RHI_H
+
+#include <stdint.h>
+#include <utils_def.h>
+
+/* DEN0148 1.0-bet3, Device Assignment protocol. */
+#define RHI_DA_VERSION				0xC500004AUL
+#define RHI_DA_FEATURES				0xC500004BUL
+#define RHI_DA_OBJECT_SIZE			0xC500004CUL
+#define RHI_DA_OBJECT_READ			0xC500004DUL
+#define RHI_DA_VDEV_CONTINUE			0xC5000051UL
+#define RHI_DA_VDEV_GET_MEASUREMENTS		0xC5000052UL
+#define RHI_DA_VDEV_GET_INTERFACE_REPORT	0xC5000053UL
+
+#define RHI_DA_VERSION_1_0		0x10000UL
+
+/* Return bits for RHI_DA_FEATURES */
+#define RHI_DA_FEATURE_OBJECT_SIZE			(1UL << 0)
+#define RHI_DA_FEATURE_OBJECT_READ			(1UL << 1)
+#define RHI_DA_FEATURE_VDEV_CONTINUE			(1UL << 2)
+#define RHI_DA_FEATURE_VDEV_GET_MEASUREMENTS		(1UL << 3)
+#define RHI_DA_FEATURE_VDEV_GET_INTERFACE_REPORT	(1UL << 4)
+
+/* RHIDADevCommObject*/
+#define RHI_DA_DEV_VCA			0UL
+#define RHI_DA_DEV_CERTIFICATE		1UL
+#define RHI_DA_DEV_MEASUREMENTS		2UL
+#define RHI_DA_DEV_INTERFACE_REPORT	3UL
+
+/* RHI DA ABI Status Codes */
+#define RHI_DA_SUCCESS			0UL
+#define RHI_DA_INCOMPLETE		1UL
+#define RHI_DA_ERROR_DATA_NOT_AVAILABLE	2UL
+#define RHI_DA_ERROR_INVALID_VDEV_ID	3UL
+#define RHI_DA_ERROR_INVALID_OBJECT	4UL
+#define RHI_DA_ERROR_INPUT		5UL
+#define RHI_DA_ERROR_DEVICE		6UL
+#define RHI_DA_ERROR_INVALID_OFFSET	7UL
+#define RHI_DA_ERROR_ACCESS_FAILED	8UL
+#define RHI_DA_ERROR_BUSY		9UL
+
+#define RHI_VDEV_MEASUREMENT_FLAGS_RAW	1UL
+#define RHI_VDEV_MEASUREMENT_NONCE_LEN	32U
+
+struct rhi_vdev_get_measurement_params {
+	SET_MEMBER(uint64_t flags, 0, 0x100);
+	unsigned char nonce[RHI_VDEV_MEASUREMENT_NONCE_LEN];
+};
+
+#endif /* HOST_RHI_H */

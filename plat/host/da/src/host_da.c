@@ -6,8 +6,10 @@
 #include <arch_helpers.h>
 #include <assert.h>
 #include <debug.h>
+#include <errno.h>
 #include <host_crypto_utils.h>
 #include <host_da.h>
+#include <host_rhi.h>
 #include <host_rmi_wrappers.h>
 #include <host_spdm_rsp_ifc.h>
 #include <host_utils.h>
@@ -20,6 +22,10 @@
 #include <string.h>
 
 #define IS_RMI_RESULT_SUCCESS(_r)	((_r).x[0] == RMI_SUCCESS)
+
+COMPILER_ASSERT(offsetof(struct rhi_vdev_get_measurement_params, flags) == 0U);
+COMPILER_ASSERT(offsetof(struct rhi_vdev_get_measurement_params, nonce) == 0x100U);
+COMPILER_ASSERT(RHI_VDEV_MEASUREMENT_NONCE_LEN == VDEV_MEAS_PARAM_NONCE_LEN);
 
 /* SPDM_MAX_CERTIFICATE_CHAIN_SIZE is 64KB */
 #define HOST_PDEV_CERT_LEN_MAX		(64U * 1024U)
@@ -106,6 +112,9 @@ struct host_vdev {
 	/* Fields related to cached device measurements. */
 	uint8_t *meas;
 	size_t meas_len;
+
+	/* Reusable NS parameter granule for RMI_VDEV_GET_MEASUREMENTS. */
+	struct rmi_vdev_measure_params *meas_params;
 
 	/* Fields related to cached interface report. */
 	uint8_t *ifc_report;
@@ -313,6 +322,22 @@ static void *host_find_pdev_from_vdev(void *vdev_ptr)
 	}
 
 	return NULL;
+}
+
+static int host_da_lookup_device(unsigned long vdev_id, struct host_vdev **h_vdev,
+				 struct host_pdev **h_pdev)
+{
+	void *vdev_ptr = host_find_vdev_from_id(vdev_id);
+
+	if (vdev_ptr == NULL) {
+		return -ENOENT;
+	}
+	*h_vdev = get_host_vdev_from_ptr(vdev_ptr);
+	*h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
+	if ((*h_vdev == NULL) || (*h_pdev == NULL)) {
+		return -ENODEV;
+	}
+	return 0;
 }
 
 static int host_vdev_get_state(struct host_vdev *h_vdev, unsigned char *state)
@@ -725,6 +750,7 @@ int host_dev_communicate(struct host_realm *realm,
 	u_register_t ret;
 	struct rmi_dev_comm_enter *dcomm_enter;
 	struct rmi_dev_comm_exit *dcomm_exit;
+	bool recovering_vdev;
 	bool stop;
 
 	if (h_vdev) {
@@ -755,6 +781,9 @@ int host_dev_communicate(struct host_realm *realm,
 		return rc;
 	}
 
+	/* A VDEV can remain in ERROR until the unlock exchange completes. */
+	recovering_vdev = (h_vdev != NULL) && (state == RMI_VDEV_STATE_ERROR) &&
+			  (target_state == RMI_VDEV_STATE_UNLOCKED);
 	stop = false;
 	do {
 		ret = host_rmi_dev_communicate(realm, h_pdev, ep_pdev, h_vdev);
@@ -808,7 +837,8 @@ int host_dev_communicate(struct host_realm *realm,
 			} else {
 				stop = dcomm_exit->flags == 0;
 			}
-		} else if (state == error_state) {
+		} else if ((state == error_state) &&
+			   (!recovering_vdev || (dcomm_exit->flags == 0U))) {
 			ERROR("Failed to reach target_state %u instead of %u\n",
 			      state,
 			      (unsigned int)target_state);
@@ -1511,24 +1541,16 @@ int host_vdev_lock(struct host_realm *realm, int host_vdev_id)
 	struct host_pdev *h_pdev;
 	struct host_vdev *h_vdev;
 	struct smc_result result;
-	void *vdev_ptr;
 	int rc;
 
 	assert(realm != NULL);
 	assert(host_vdev_id >= 0);
 
-	vdev_ptr = host_find_vdev_from_id((unsigned long)host_vdev_id);
-	if (vdev_ptr == NULL) {
+	if (host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) {
 		return -1;
 	}
 
-	h_vdev = get_host_vdev_from_ptr(vdev_ptr);
-	h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
-	if ((h_vdev == NULL) || (h_pdev == NULL)) {
-		return -1;
-	}
-
-	host_rmi_vdev_lock(realm->rd, h_vdev->pdev_ptr, vdev_ptr, &result);
+	host_rmi_vdev_lock(realm->rd, h_vdev->pdev_ptr, h_vdev->vdev_ptr, &result);
 	if (!IS_RMI_RESULT_SUCCESS(result)) {
 		ERROR("RMI_VDEV_LOCK failed: %lu\n", result.x[0]);
 		return -1;
@@ -1545,50 +1567,137 @@ int host_vdev_lock(struct host_realm *realm, int host_vdev_id)
 	return 0;
 }
 
-/* Retrieve and cache the SPDM measurement transcript. */
-int host_vdev_get_measurements(struct host_realm *realm, int host_vdev_id,
-			      const unsigned char nonce[VDEV_MEAS_PARAM_NONCE_LEN])
+int host_vdev_start(struct host_realm *realm, int host_vdev_id)
 {
-	struct host_vdev *h_vdev;
 	struct host_pdev *h_pdev;
-	struct rmi_vdev_measure_params *params;
+	struct host_vdev *h_vdev;
 	struct smc_result result;
-	unsigned char state;
-	void *vdev_ptr;
 
 	assert(realm != NULL);
-	assert(nonce != NULL);
+	assert(host_vdev_id >= 0);
 
-	vdev_ptr = host_find_vdev_from_id((unsigned long)host_vdev_id);
-	if (vdev_ptr == NULL) {
-		return -1;
-	}
-	h_vdev = get_host_vdev_from_ptr(vdev_ptr);
-	h_pdev = get_host_pdev_from_ptr(host_find_pdev_from_vdev(vdev_ptr));
-	if ((h_vdev == NULL) || (h_pdev == NULL) ||
-	    (host_dev_get_state(h_pdev, true, h_vdev, &state) != 0)) {
+	if (host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) {
 		return -1;
 	}
 
-	params = allocate_granule(1U);
-	(void)memset(params, 0, sizeof(*params));
-	(void)memcpy(params->nonce, nonce, sizeof(params->nonce));
+	host_rmi_vdev_start(realm->rd, h_vdev->pdev_ptr, h_vdev->vdev_ptr, &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_START failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	return host_dev_communicate(realm, h_pdev, true, h_vdev,
+				    RMI_VDEV_STATE_STARTED, false);
+}
+
+/* Complete the SPDM exchange before returning to the Realm. */
+static unsigned long host_vdev_get_measurements(
+	struct host_realm *realm, struct host_pdev *h_pdev, struct host_vdev *h_vdev,
+	const struct rhi_vdev_get_measurement_params *params)
+{
+	struct smc_result result;
+	unsigned char state;
+
+	if ((host_dev_get_state(h_pdev, true, h_vdev, &state) != 0) ||
+	    (state == RMI_VDEV_STATE_ERROR)) {
+		return RHI_DA_ERROR_DEVICE;
+	}
+
+	if (h_vdev->meas_params == NULL) {
+		h_vdev->meas_params = allocate_granule(1U);
+	}
+	(void)memset(h_vdev->meas_params, 0, sizeof(*h_vdev->meas_params));
+	h_vdev->meas_params->flags = params->flags;
+	(void)memcpy(h_vdev->meas_params->nonce, params->nonce,
+		     sizeof(h_vdev->meas_params->nonce));
 	host_rmi_vdev_get_measurements(realm->rd, h_vdev->pdev_ptr,
-				       vdev_ptr, params, &result);
+				       h_vdev->vdev_ptr, h_vdev->meas_params, &result);
 	if (!IS_RMI_RESULT_SUCCESS(result)) {
 		ERROR("RMI_VDEV_GET_MEASUREMENTS failed: %lu\n", result.x[0]);
-		return -1;
+		return RHI_DA_ERROR_DEVICE;
 	}
 
 	/* Each retrieval replaces the previous request/response transcript. */
 	h_vdev->meas_len = 0U;
 	if ((host_dev_communicate(realm, h_pdev, true, h_vdev, state, false) != 0) ||
 	    (h_vdev->meas_len == 0U)) {
+		h_vdev->meas_len = 0U;
 		ERROR("VDEV measurement communication failed\n");
-		return -1;
+		return RHI_DA_ERROR_DEVICE;
 	}
 
 	INFO("VDEV measurements cached: %zu bytes\n", h_vdev->meas_len);
+	return RHI_DA_SUCCESS;
+}
+
+int host_vdev_get_interface_report(struct host_realm *realm, int host_vdev_id)
+{
+	struct host_pdev *h_pdev;
+	struct host_vdev *h_vdev;
+	struct smc_result result;
+	unsigned char state;
+
+	assert(realm != NULL);
+	assert(host_vdev_id >= 0);
+
+	if ((host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) ||
+	    (host_vdev_get_state(h_vdev, &state) != 0)) {
+		return -1;
+	}
+
+	host_rmi_vdev_get_interface_report(realm->rd, h_vdev->pdev_ptr,
+					   h_vdev->vdev_ptr, &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_GET_INTERFACE_REPORT failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	h_vdev->ifc_report_len = 0U;
+	if ((host_dev_communicate(realm, h_pdev, true, h_vdev, state, false) != 0) ||
+	    (h_vdev->ifc_report_len == 0U)) {
+		h_vdev->ifc_report_len = 0U;
+		ERROR("VDEV interface report retrieval failed\n");
+		return -1;
+	}
+
+	INFO("VDEV interface report cached: %zu bytes\n", h_vdev->ifc_report_len);
+	return 0;
+}
+
+int host_vdev_abort_pending_report(struct host_realm *realm, int host_vdev_id)
+{
+	struct host_pdev *h_pdev;
+	struct host_vdev *h_vdev;
+	struct smc_result result;
+	unsigned char state;
+
+	assert(realm != NULL);
+	assert(host_vdev_id >= 0);
+
+	if (host_da_lookup_device((unsigned long)host_vdev_id, &h_vdev, &h_pdev) != 0) {
+		return -1;
+	}
+
+	/* Queue the report and abort it before sending the request to the device. */
+	host_rmi_vdev_get_interface_report(realm->rd, h_vdev->pdev_ptr,
+					   h_vdev->vdev_ptr, &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_GET_INTERFACE_REPORT failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	host_rmi_vdev_abort(realm->rd, h_vdev->pdev_ptr, h_vdev->vdev_ptr, &result);
+	if (!IS_RMI_RESULT_SUCCESS(result)) {
+		ERROR("RMI_VDEV_ABORT failed: %lu\n", result.x[0]);
+		return -1;
+	}
+
+	if ((host_vdev_get_state(h_vdev, &state) != 0) ||
+	    (state != RMI_VDEV_STATE_ERROR)) {
+		ERROR("VDEV failed to reach ERROR after abort\n");
+		return -1;
+	}
+
 	return 0;
 }
 
@@ -1624,7 +1733,8 @@ int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id)
 		goto out_destroy;
 	}
 
-	if ((state == RMI_VDEV_STATE_LOCKED) || (state == RMI_VDEV_STATE_STARTED)) {
+	if ((state == RMI_VDEV_STATE_LOCKED) || (state == RMI_VDEV_STATE_STARTED) ||
+	    (state == RMI_VDEV_STATE_ERROR)) {
 		host_rmi_vdev_unlock(rd_ptr, pdev_ptr, vdev_ptr, &result);
 		if (!IS_RMI_RESULT_SUCCESS(result)) {
 			rc = -1;
@@ -1651,40 +1761,189 @@ out_destroy:
 	return rc;
 }
 
-/*
- * Enter the prepared Realm REC for DA RSI calls. The Realm and REC must be
- * active; return zero on its expected FIQ exit, or -1 on an RMI/exit failure.
- */
-int host_realm_run_da(struct host_realm *realm)
+/* Resolve an RHI object ID without relying on RMI object encodings. */
+static unsigned long host_da_cached_object(struct host_pdev *h_pdev,
+					   struct host_vdev *h_vdev,
+					   unsigned long object,
+					   const uint8_t **cache, size_t *length)
+{
+	switch (object) {
+	case RHI_DA_DEV_VCA:
+		*cache = h_pdev->vca;
+		*length = h_pdev->vca_len;
+		break;
+	case RHI_DA_DEV_CERTIFICATE:
+		*cache = h_pdev->cert_chain;
+		*length = h_pdev->cert_chain_len;
+		break;
+	case RHI_DA_DEV_MEASUREMENTS:
+		*cache = h_vdev->meas;
+		*length = h_vdev->meas_len;
+		break;
+	case RHI_DA_DEV_INTERFACE_REPORT:
+		*cache = h_vdev->ifc_report;
+		*length = h_vdev->ifc_report_len;
+		break;
+	default:
+		return RHI_DA_ERROR_INVALID_OBJECT;
+	}
+	if ((*cache == NULL) || (*length == 0U)) {
+		return RHI_DA_ERROR_DATA_NOT_AVAILABLE;
+	}
+	return RHI_DA_SUCCESS;
+}
+
+/* Validate a fake IPA range within the shared Host buffer. */
+static void *host_da_shared_buffer(struct host_realm *realm, uintptr_t ipa,
+				   size_t length)
+{
+	uintptr_t offset;
+
+	if ((realm->rhi_shared == 0UL) || (ipa < realm->rhi_shared)) {
+		return NULL;
+	}
+	offset = ipa - realm->rhi_shared;
+	if ((offset > GRANULE_SIZE) || (length > GRANULE_SIZE - offset)) {
+		return NULL;
+	}
+	return (void *)ipa;
+}
+
+static unsigned long host_da_rhi_lookup_device(unsigned long vdev_id,
+					       struct host_vdev **h_vdev,
+					       struct host_pdev **h_pdev)
+{
+	int rc = host_da_lookup_device(vdev_id, h_vdev, h_pdev);
+
+	if (rc == 0) {
+		return RHI_DA_SUCCESS;
+	}
+	return (rc == -ENOENT) ? RHI_DA_ERROR_INVALID_VDEV_ID : RHI_DA_ERROR_DEVICE;
+}
+
+static unsigned long host_da_rhi_get_measurements(struct host_realm *realm)
+{
+	const struct rmi_rec_exit *exit = &realm->rec_run->exit;
+	struct rhi_vdev_get_measurement_params params;
+	struct host_vdev *h_vdev;
+	struct host_pdev *h_pdev;
+	unsigned long status;
+	const void *buffer;
+
+	status = host_da_rhi_lookup_device(exit->gprs[1], &h_vdev, &h_pdev);
+	if (status != RHI_DA_SUCCESS) {
+		return status;
+	}
+	buffer = host_da_shared_buffer(realm, exit->gprs[2], sizeof(params));
+	if (buffer == NULL) {
+		return RHI_DA_ERROR_ACCESS_FAILED;
+	}
+	(void)memcpy(&params, buffer, sizeof(params));
+	if ((params.flags & ~RHI_VDEV_MEASUREMENT_FLAGS_RAW) != 0UL) {
+		return RHI_DA_ERROR_INPUT;
+	}
+	return host_vdev_get_measurements(realm, h_pdev, h_vdev, &params);
+}
+
+/* Decode the implemented DEN0148 1.0-bet3 DA calls. */
+static unsigned long host_da_rhi_call(struct host_realm *realm)
+{
+	const struct rmi_rec_exit *exit = &realm->rec_run->exit;
+	struct rmi_rec_enter *enter = &realm->rec_run->enter;
+	struct host_vdev *h_vdev;
+	struct host_pdev *h_pdev;
+	uint32_t function_id = (uint32_t)exit->gprs[0];
+	const uint8_t *cache;
+	size_t cache_len;
+	size_t length;
+	void *buffer;
+	unsigned long status;
+
+	switch (function_id) {
+	case RHI_DA_VERSION:
+		return RHI_DA_VERSION_1_0;
+	case RHI_DA_FEATURES:
+		return RHI_DA_FEATURE_OBJECT_SIZE | RHI_DA_FEATURE_OBJECT_READ |
+		       RHI_DA_FEATURE_VDEV_GET_MEASUREMENTS;
+	case RHI_DA_VDEV_GET_MEASUREMENTS:
+		return host_da_rhi_get_measurements(realm);
+	case RHI_DA_OBJECT_SIZE:
+	case RHI_DA_OBJECT_READ:
+		break;
+	default:
+		return SMC_NOT_SUPPORTED;
+	}
+	status = host_da_rhi_lookup_device(exit->gprs[1], &h_vdev, &h_pdev);
+	if (status != RHI_DA_SUCCESS) {
+		return status;
+	}
+
+	status = host_da_cached_object(h_pdev, h_vdev, exit->gprs[2], &cache, &cache_len);
+	if (status != RHI_DA_SUCCESS) {
+		return status;
+	}
+	if (function_id == RHI_DA_OBJECT_SIZE) {
+		enter->gprs[1] = cache_len;
+		return RHI_DA_SUCCESS;
+	}
+	/* gprs[5] is an offset in the cached object, not in the output buffer. */
+	if (exit->gprs[5] >= cache_len) {
+		return RHI_DA_ERROR_INVALID_OFFSET;
+	}
+	buffer = host_da_shared_buffer(realm, exit->gprs[3], exit->gprs[4]);
+	if (buffer == NULL) {
+		return RHI_DA_ERROR_ACCESS_FAILED;
+	}
+	length = MIN(cache_len - exit->gprs[5], exit->gprs[4]);
+	(void)memcpy(buffer, cache + exit->gprs[5], length);
+	enter->gprs[1] = length;
+	return RHI_DA_SUCCESS;
+}
+
+/* Protocol errors are returned to the Realm in the next REC_ENTER. */
+static void host_da_host_call(struct host_realm *realm)
+{
+	const struct rmi_rec_exit *exit = &realm->rec_run->exit;
+	struct rmi_rec_enter *enter = &realm->rec_run->enter;
+
+	(void)memset(enter, 0, sizeof(*enter));
+	enter->gprs[0] = (exit->imm == 0U) ? host_da_rhi_call(realm) : SMC_NOT_SUPPORTED;
+}
+
+/* Run the next DA coroutine phase, serving host calls until its FIQ exit. */
+static int host_realm_run_da_flow(struct host_realm *realm, const char *flow)
 {
 	struct smc_result result;
 	unsigned long exit_reason;
 
-	/* Run the Realm to call DA RSIs */
+	/* Enter the next Realm phase registered by the fake-host entry point. */
 	memset(realm->rec_run, 0, sizeof(*realm->rec_run));
-	host_rmi_rec_enter(realm->rec, realm->rec_run, &result);
-	if (!IS_RMI_RESULT_SUCCESS(result)) {
-		ERROR("DA REC_ENTER failed: %lu\n", result.x[0]);
-		return -1;
-	}
-	exit_reason = realm->rec_run->exit.exit_reason;
+	do {
+		host_rmi_rec_enter(realm->rec, realm->rec_run, &result);
+		if (!IS_RMI_RESULT_SUCCESS(result)) {
+			ERROR("%s REC_ENTER failed: %lu\n", flow, result.x[0]);
+			return -1;
+		}
+		exit_reason = realm->rec_run->exit.exit_reason;
+		if (exit_reason == RMI_EXIT_HOST_CALL) {
+			host_da_host_call(realm);
+		}
+	} while (exit_reason == RMI_EXIT_HOST_CALL);
 
 	if (exit_reason == RMI_EXIT_FIQ) {
-		INFO("Realm executed DA RSI successfully\n");
+		INFO("Realm executed %s successfully\n", flow);
 		return 0;
 	}
-	ERROR("Unexpected REC exit reason during DA flow: %lu\n", exit_reason);
+	ERROR("Unexpected REC exit reason during %s: %lu\n", flow, exit_reason);
 	return -1;
 }
 
-/* Basic Host-driven measurement exercise for an assigned, locked VDEV. */
+int host_realm_run_da(struct host_realm *realm)
+{
+	return host_realm_run_da_flow(realm, "DA RSI");
+}
+
 int host_realm_run_da_measurements(struct host_realm *realm)
 {
-	unsigned char nonce[VDEV_MEAS_PARAM_NONCE_LEN];
-
-	/* Deterministic nonce for this fake-host exercise. */
-	for (size_t i = 0U; i < sizeof(nonce); i++) {
-		nonce[i] = (unsigned char)(i + 1U);
-	}
-	return host_vdev_get_measurements(realm, HOST_DA_VDEV_ID, nonce);
+	return host_realm_run_da_flow(realm, "SPDM measurement retrieval");
 }

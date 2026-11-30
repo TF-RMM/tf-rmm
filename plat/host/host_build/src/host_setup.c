@@ -371,6 +371,12 @@ unsigned long host_realm_get_realm_data_1(void)
 	return (unsigned long)g_realm.realm_data_1;
 }
 
+/* The shared Host address also serves as the fake IPA in RHI calls. */
+void *host_realm_get_rhi_buffer(void)
+{
+	return (void *)g_realm.rhi_shared;
+}
+
 static int rtt_data_map_range(void *rd, uintptr_t base_ipa, uintptr_t top_ipa, uintptr_t base_pa)
 {
 	struct smc_result result;
@@ -575,6 +581,9 @@ static int host_create_realm_and_activate(struct host_realm *realm)
 			       realm->realm_data_1) != 0) {
 		return -1;
 	}
+
+	realm->rhi_shared = (uintptr_t)allocate_granule(1U);
+	(void)memset((void *)realm->rhi_shared, 0, GRANULE_SIZE);
 
 	realm->rec_params->flags |= REC_PARAMS_FLAG_RUNNABLE;
 	realm->rec_params->pc = (uintptr_t)realm_start;
@@ -784,12 +793,25 @@ int main(int argc, char *argv[])
 			goto out_cleanup;
 		}
 
-		/* Retrieve SPDM measurements and cache the request/response transcript. */
+		/* Retrieve and validate device measurements from a device which uses SPDM */
 		rc = host_realm_run_da_measurements(&g_realm);
 		if (rc != 0) {
 			ERROR("ERROR: host_realm_run_da_measurements failed\n");
 			goto out_cleanup;
 		}
+
+		rc = host_vdev_get_interface_report(&g_realm, host_vdev_id);
+		if (rc != 0) {
+			goto out_cleanup;
+		}
+
+		rc = host_vdev_start(&g_realm, host_vdev_id);
+		if (rc != 0) {
+			ERROR("ERROR: host_vdev_start failed\n");
+			goto out_cleanup;
+		}
+
+		rc = host_vdev_abort_pending_report(&g_realm, host_vdev_id);
 	}
 
 out_cleanup:
