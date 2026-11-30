@@ -355,3 +355,19 @@ int glob_data_lfa_disallow_put(void)
 
 	return 0;
 }
+
+bool glob_data_check_version(struct glob_data *gl)
+{
+	if (gl == NULL) {
+		VERBOSE("No previous global data structure found\n");
+		return true;
+	}
+
+	if (gl->version != GLOBDATA_VERSION) {
+		ERROR("Global data version mismatch: expected %lu, got %lu\n",
+			GLOBDATA_VERSION, gl->version);
+		return false;
+	}
+
+	return true;
+}

@@ -78,6 +78,7 @@
 #define E_RMM_BOOT_MANIFEST_VERSION_NOT_SUPPORTED	(-6)
 #define E_RMM_BOOT_MANIFEST_DATA_ERROR			(-7)
 #define E_RMM_BOOT_NO_MEM				(-8)
+#define E_RMM_BOOT_INCOMPATIBLE_GLOB_DATA_VERSION	(-9)
 
 /* Starting RMM-EL3 interface version 0.4 */
 					/* 0xc40001b4 */

@@ -63,6 +63,7 @@ struct glob_data {
 };
 
 uintptr_t glob_data_init(struct glob_data *gl);
+bool glob_data_check_version(struct glob_data *gl);
 uintptr_t glob_data_get_smmu_driv_hdl_va(size_t *alloc_size);
 uintptr_t glob_data_get_vmids_va(size_t *alloc_size);
 uintptr_t glob_data_get_mec_state_va(size_t *alloc_size);
