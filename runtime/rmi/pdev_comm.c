@@ -91,7 +91,7 @@ void pdev_comm_complete(struct pdev *pd, int app_rc, bool app_unwound)
 	}
 
 	if (pd->op.curr == PDEV_OP_STOP) {
-		if ((app_rc == DEV_ASSIGN_STATUS_ERROR) && !app_unwound) {
+		if ((app_rc < 0) && !app_unwound) {
 			/* Keep STOP resumable until the app exit is confirmed. */
 			pd->dev_comm_state = DEV_COMM_ACTIVE;
 			return;
@@ -99,7 +99,7 @@ void pdev_comm_complete(struct pdev *pd, int app_rc, bool app_unwound)
 
 		assert(app_unwound);
 		assert((app_rc == DEV_ASSIGN_STATUS_SUCCESS) ||
-		       (app_rc == DEV_ASSIGN_STATUS_ERROR));
+		       (app_rc < 0));
 		pd->dev_comm_state = (app_rc == DEV_ASSIGN_STATUS_SUCCESS) ?
 			DEV_COMM_IDLE : DEV_COMM_ERROR;
 		pdev_comm_complete_stop(pd);
@@ -107,7 +107,7 @@ void pdev_comm_complete(struct pdev *pd, int app_rc, bool app_unwound)
 	}
 
 	assert((app_rc == DEV_ASSIGN_STATUS_SUCCESS) ||
-	       (app_rc == DEV_ASSIGN_STATUS_ERROR));
+	       (app_rc < 0));
 	pdev_comm_complete_operation(pd, app_rc == DEV_ASSIGN_STATUS_SUCCESS);
 }
 

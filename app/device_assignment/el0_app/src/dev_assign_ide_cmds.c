@@ -511,7 +511,7 @@ int dev_assign_ide_refresh_main(struct dev_assign_info *info)
 	uint8_t kslot_next;
 
 	if (!info->has_ide) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/*
@@ -522,7 +522,7 @@ int dev_assign_ide_refresh_main(struct dev_assign_info *info)
 	/* Step 5: Ensure that the stream is still locked */
 	if (!dvsec_is_stream_locked(info)) {
 		ERROR("IDE Refresh: dvsec stream not locked\n");
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/* 6. Switch the keyslot and call refresh to EP and RP */
@@ -535,7 +535,7 @@ int dev_assign_ide_refresh_main(struct dev_assign_info *info)
 	status = dev_assign_ide_refresh(info, kslot_next);
 	INFO("%s: ret: 0x%x\n", __func__, status);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	return DEV_ASSIGN_STATUS_SUCCESS;

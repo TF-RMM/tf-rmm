@@ -33,13 +33,13 @@ static int process_spdm_init_connection(void *spdm_context)
 				  LIBSPDM_DATA_CAPABILITY_DATA_TRANSFER_SIZE,
 				  &parameter, &data32, &data_size);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	if (data32 < (uint32_t)LIBSPDM_MAX_CERT_CHAIN_BLOCK_LEN) {
 		ERROR("Responder data transfer size %d < %d\n", data32,
 		      LIBSPDM_MAX_CERT_CHAIN_BLOCK_LEN);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	return DEV_ASSIGN_STATUS_SUCCESS;
@@ -107,13 +107,13 @@ int dev_assign_cmd_init_connection_main(struct dev_assign_info *info)
 	status = libspdm_init_connection(spdm_context, false);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		init_connection_cleanup(info, false);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	if (process_spdm_init_connection(spdm_context) !=
 			DEV_ASSIGN_STATUS_SUCCESS) {
 		init_connection_cleanup(info, false);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/*
@@ -131,7 +131,7 @@ int dev_assign_cmd_init_connection_main(struct dev_assign_info *info)
 					 NULL /* cert_chain */);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		init_connection_cleanup(info, false);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/*
@@ -152,7 +152,7 @@ int dev_assign_cmd_init_connection_main(struct dev_assign_info *info)
 
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		init_connection_cleanup(info, false);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	return (int)LIBSPDM_STATUS_SUCCESS;
@@ -175,7 +175,7 @@ int dev_assign_cmd_start_session_main(struct dev_assign_info *info)
 				NULL, NULL);
 	VERBOSE("libspdm_challenge: 0x%x\n", status);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 #endif
 
@@ -195,7 +195,7 @@ int dev_assign_cmd_start_session_main(struct dev_assign_info *info)
 				       NULL /* measurement_hash */);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("Creating secure session failed with status 0x%x\n", status);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	info->session_id = session_id;
@@ -215,7 +215,7 @@ int dev_assign_cmd_ide_setup(struct dev_assign_info *info)
 		if (status != LIBSPDM_STATUS_SUCCESS) {
 			ERROR("IDE setup failed with status 0x%x for session id %u\n",
 				status, info->session_id);
-			return DEV_ASSIGN_STATUS_ERROR;
+			return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		}
 		info->ide_active = true;
 	}
@@ -280,7 +280,7 @@ int dev_assign_cmd_get_measurements_main(struct dev_assign_info *info)
 	status = get_measurements(info, 0xFFU, request_attribute);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		cache_operation_cleanup(info);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	return DEV_ASSIGN_STATUS_SUCCESS;
@@ -322,7 +322,7 @@ int dev_assign_cmd_stop_connection_main(struct dev_assign_info *info)
 
 		if (status != LIBSPDM_STATUS_SUCCESS) {
 			ERROR("SPDM_END_SESSION failed: 0x%x\n", status);
-			rc = DEV_ASSIGN_STATUS_ERROR;
+			rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		} else {
 			INFO("SPDM_END_SESSION completed: 0x%x\n", status);
 			info->session_id = 0U;
@@ -333,7 +333,7 @@ int dev_assign_cmd_stop_connection_main(struct dev_assign_info *info)
 	status = libspdm_init_connection(info->libspdm_ctx, true);
 	if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("SPDM connection reset failed: 0x%x\n", status);
-		rc = DEV_ASSIGN_STATUS_ERROR;
+		rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	/*
