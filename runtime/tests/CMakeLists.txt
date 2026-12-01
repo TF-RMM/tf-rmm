@@ -7,6 +7,12 @@ target_include_directories(rmm-runtime
     PRIVATE "tests")
 
 # Add test functionality
+rmm_build_unittest(NAME app_instance_tests
+                   LIBRARIES rmm-platform
+                   TARGET rmm-runtime
+                   SOURCES "tests/app_instance_tests.cpp"
+                   ITERATIONS 1)
+
 rmm_build_unittest(NAME gpt_info_tests
                    LIBRARIES rmm-platform
                    TARGET rmm-runtime
