@@ -912,11 +912,16 @@ unsigned long app_resume(struct app_data_cfg *app_data)
 /*
  * Reset the execution context of an inactive app instance owned by the caller.
  * For an AUX-backed context, SLOT_APP_INIT must be free. Heap, stack and
- * general-purpose registers are preserved.
+ * general-purpose registers are preserved. Panic if the context cannot be reset.
  */
 void app_abort(struct app_data_cfg *app_data)
 {
-	(void)init_app_reg_ctx(app_data);
+	assert(!app_data->app_entered);
+
+	if (init_app_reg_ctx(app_data) != 0) {
+		panic();
+	}
+	app_data->exit_flag = (uint32_t)APP_EXIT_SVC_EXIT_FLAG;
 }
 
 bool is_app_fw_img_sequence_current(struct app_data_cfg *app_data)

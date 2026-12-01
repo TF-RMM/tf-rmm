@@ -154,9 +154,10 @@ unsigned long app_run(struct app_data_cfg *app_data,
 unsigned long app_resume(struct app_data_cfg *app_data);
 
 /*
- * Abort an application instance by resetting its register context its init
- * value. This resets the stack pointer and the PC. General purpose register
- * values, stack, heap, and data/bss memory content is not affected.
+ * Abort an inactive application instance by resetting its register context to
+ * its initial value. This resets the stack pointer and the PC. General purpose
+ * register values, stack, heap, and data/bss memory content is not affected.
+ * Set exit_flag to APP_EXIT_SVC_EXIT_FLAG so a new call can be started.
  *
  * Arguments:
  *	- app_data: An initialised app config (selects the app instance to abort)

@@ -327,6 +327,35 @@ static void reset_transient_instances(void)
 	}
 }
 
+/*
+ * Restart a suspended instance at its entry point without releasing its stack,
+ * heap or persistent flag. The command loop owns the inactive instance.
+ * Return 1 for an invalid handle, otherwise return 0 or exit on reset failure.
+ */
+static int abort_app_instance(unsigned long index)
+{
+	struct app_instance_slot *slot = find_slot_by_index(index);
+	mco_desc desc = mco_desc_init(app_instance_main, 0);
+	mco_result res;
+
+	if (slot == NULL) {
+		return 1;
+	}
+
+	res = mco_uninit(slot->coro);
+	if (res != MCO_SUCCESS) {
+		ERROR("Failed to reset coroutine: %s\n", mco_result_description(res));
+		exit(1);
+	}
+	desc.user_data = &slot->data;
+	res = mco_init(slot->coro, &desc);
+	if (res != MCO_SUCCESS) {
+		ERROR("Failed to initialize coroutine: %s\n", mco_result_description(res));
+		exit(1);
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	char *end;
@@ -405,6 +434,15 @@ int main(int argc, char **argv)
 			/* Write back status of exiting app instances */
 			WRITE_OR_EXIT(process_write_fd, &ret, sizeof(ret));
 
+			break;
+		}
+		case ABORT_APP_INSTANCE:
+		{
+			unsigned long handle;
+
+			READ_OR_EXIT(process_read_fd, &handle, sizeof(handle));
+			ret = abort_app_instance(handle);
+			WRITE_OR_EXIT(process_write_fd, &ret, sizeof(ret));
 			break;
 		}
 		case RESET_APP_INSTANCES:
