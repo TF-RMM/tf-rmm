@@ -26,20 +26,6 @@
 #include <tracking_region.h>
 
 /*
- * Map/Unmap commands can operate up to a level 1 block entry so min_level is
- * the smallest block size.
- */
-static bool validate_rtt_map_cmds(unsigned long map_addr,
-				  long level,
-				  struct rd *rd)
-{
-	if ((level < S2TT_MIN_BLOCK_LEVEL) || (level > S2TT_PAGE_LEVEL)) {
-		return false;
-	}
-	return validate_map_addr(map_addr, level, rd);
-}
-
-/*
  * Finalize the partial-progress result of a range-aware map command.
  * If at least one block was mapped (@out_top > @base), return
  * RMI_SUCCESS: the host treats the call as partial progress regardless
@@ -122,8 +108,7 @@ static unsigned long map_read_list(unsigned long oaddr_type, unsigned long list_
 /*
  * Shared input validator for the range-aware map commands
  * (RMI_RTT_DATA_MAP, RMI_RTT_UNPROT_MAP, RMI_RTT_DEV_MAP). Rejects
- * realms not in NEW or ACTIVE state, derives the walk level/block size from
- * the first descriptor, and runs the common range checks against locked @rd.
+ * realms not in NEW or ACTIVE state and checks the IPA range against locked @rd.
  * Snapshot the input list here so later host writes cannot change the ranges
  * validated and processed by this invocation.
  *
@@ -145,11 +130,7 @@ static unsigned long map_read_list(unsigned long oaddr_type, unsigned long list_
  *   @must_be_in_par - true: range must lie inside PAR (DATA/DEV_MAP);
  *                     false: range must lie outside PAR (UNPROT_MAP).
  *
- * Returns RMI_SUCCESS with @list_out / @level_out / @map_size_out
- * populated; on failure returns the RMI status to surface in res->x[0].
- * Per-descriptor / per-entry checks (PA alignment to block size, level
- * mismatch on a later descriptor, leaf-RTT exhaustion) remain in the
- * walk loop because they depend on walk state.
+ * On success @list_out holds the input snapshot for the walk.
  */
 static unsigned long validate_map_inputs_common(unsigned long base,
 						unsigned long top,
@@ -159,15 +140,11 @@ static unsigned long validate_map_inputs_common(unsigned long base,
 						struct rd *rd,
 						unsigned long expected_state,
 						bool must_be_in_par,
-						struct addr_list *list_out,
-						long *level_out,
-						unsigned long *map_size_out)
+						struct addr_list *list_out)
 {
 	unsigned long first_addr, cnt, st;
-	unsigned long map_size;
-	long level;
+	unsigned int next = 0U;
 	int first_level;
-	bool in_par;
 	unsigned long ret;
 
 	if ((get_rd_state_locked(rd) != REALM_NEW) &&
@@ -184,113 +161,96 @@ static unsigned long validate_map_inputs_common(unsigned long base,
 		return ret;
 	}
 
-	/*
-	 * Derive walk level from the first descriptor's SZ field. All
-	 * descriptors processed in this call must use the same level; a
-	 * mismatch on a later descriptor stops the iteration but is not
-	 * a validator failure (the host gets partial progress).
-	 */
-	if (!addr_list_peek_desc(list_out, 0U, &first_addr, &first_level,
-				 &cnt, &st)) {
+	if (!addr_list_peek_next_desc(list_out, &next, &first_addr, &first_level,
+				      &cnt, &st) || (st != expected_state)) {
 		return RMI_ERROR_INPUT;
 	}
 
-	level = (long)first_level;
-
-	if (st != expected_state) {
-		return RMI_ERROR_INPUT;
-	}
-
-	in_par = addr_in_par(rd, base) &&
-		 addr_in_par(rd, top - GRANULE_SIZE);
-
-	if (!validate_rtt_map_cmds(base, level, rd) ||
+	if (!validate_map_addr(base, S2TT_PAGE_LEVEL, rd) ||
 	    !validate_map_addr(top - GRANULE_SIZE, S2TT_PAGE_LEVEL, rd) ||
-	    (in_par != must_be_in_par)) {
+	    (addr_in_par(rd, base) != must_be_in_par) ||
+	    (addr_in_par(rd, top - GRANULE_SIZE) != must_be_in_par)) {
 		return RMI_ERROR_INPUT;
 	}
 
-	map_size = s2tte_map_size(level);
-
-	if ((top - base) < map_size) {
-		return pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
-	}
-
-	*level_out = level;
-	*map_size_out = map_size;
 	return RMI_SUCCESS;
 }
-/*
- * Pop the next descriptor from @list and run the per-block prologue
- * shared by the range-aware map walk loops:
- *
- *   1. If ISR_EL1 sampling is enabled, yield on pending physical IRQ.
- *      *@yield_out is set to true and RMI_SUCCESS is returned; the
- *      caller treats this as "stop and report partial progress".
- *   2. Reduce one block descriptor in the list.
- *   3. Descriptor state must equal @expected_state.
- *   4. Descriptor level must equal the walk @level (single tree shape
- *      per call).
- *   5. Block must fit in the remaining range (@out_top + @map_size
- *      must not exceed @top).
- *   6. PA must be aligned to the block size.
- *
- * On full success: *@yield_out == false, *@pa_out is the block PA, and
- * the caller proceeds with the per-command mapping primitive.
- *
- * On any failure: returns the RMI status the loop should bail with
- * (RMI_ERROR_INPUT for malformed input, or pack_return_code_level(
- * RMI_ERROR_RTT, level) for "doesn't fit"); *@pa_out is UNSPECIFIED.
- */
-static unsigned long map_pop_next_block(struct addr_list *list,
-					struct s2tt_context *s2_ctx,
-					unsigned long expected_state,
-					long level,
-					unsigned long map_size,
-					unsigned long out_top,
-					unsigned long top,
-					unsigned long *pa_out,
-					bool *yield_out)
-{
+
+/* Position in the snapshotted PA ranges, independent of the RTT leaf size. */
+struct map_range_cursor {
+	unsigned int next;
 	unsigned long pa;
-	unsigned long st;
+	unsigned long remaining;
+};
+
+/*
+ * Read the next nonempty descriptor. Check its state and base PA alignment.
+ * On success, set cursor->pa and cursor->remaining (in bytes). Return
+ * false if the descriptor fails a check or the list has no more ranges.
+ */
+static bool map_next_range(const struct addr_list *list, unsigned long expected_state,
+			   struct map_range_cursor *cursor)
+{
+	unsigned long count, state, block_size;
 	int desc_level;
 
-	*yield_out = false;
-
-	if (rtt_map_irq_pending()) {
-		*yield_out = true;
-		return RMI_SUCCESS;
+	if (!addr_list_peek_next_desc(list, &cursor->next, &cursor->pa,
+				      &desc_level, &count, &state)) {
+		return false;
 	}
+	block_size = s2tte_map_size(desc_level);
+	if ((state != expected_state) || !ALIGNED(cursor->pa, block_size)) {
+		return false;
+	}
+	cursor->remaining = count * block_size;
+	return true;
+}
 
-	if (!addr_list_reduce_first_block(list, &pa, &desc_level, &st)) {
+/*
+ * Take one leaf of size s2tte_map_size(level) from the PA list. The leaf
+ * must fit in ipa_remaining bytes and below the exclusive PA limit oa_limit.
+ * Adjacent descriptors can supply one leaf if their PAs are contiguous.
+ * On RMI_SUCCESS, store the base PA in *pa and advance the cursor.
+ * On error, discard the cursor. It may have consumed descriptors.
+ */
+static unsigned long map_next_leaf_pa(const struct addr_list *list,
+				      struct map_range_cursor *cursor,
+				      unsigned long expected_state, long level,
+				      unsigned long ipa_remaining, unsigned long oa_limit,
+				      unsigned long *pa)
+{
+	unsigned long size = s2tte_map_size(level);
+	unsigned long needed = size;
+	unsigned long rtt_error = pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
+
+	if (ipa_remaining < size) {
+		return rtt_error;
+	}
+	if ((cursor->remaining == 0UL) && !map_next_range(list, expected_state, cursor)) {
 		return RMI_ERROR_INPUT;
 	}
 
-	if (st != expected_state) {
+	*pa = cursor->pa;
+	if ((*pa + size) > oa_limit) {
 		return RMI_ERROR_INPUT;
 	}
 
-	if ((long)desc_level != level) {
-		return pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
-	}
+	while (needed > cursor->remaining) {
+		unsigned long next_pa = cursor->pa + cursor->remaining;
 
-	if ((out_top + map_size) > top) {
-		return pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
+		needed -= cursor->remaining;
+		if (!map_next_range(list, expected_state, cursor) || (cursor->pa != next_pa)) {
+			return rtt_error;
+		}
 	}
-
-	if ((map_size == 0UL) || !ALIGNED(pa, map_size)) {
+	if (!ALIGNED(*pa, size)) {
 		return RMI_ERROR_INPUT;
 	}
-
-	/* @pa is aligned to @map_size, so checking the end is sufficient. */
-	if ((pa + map_size) > s2_ctx->s2oa_limit) {
-		return RMI_ERROR_INPUT;
-	}
-
-	*pa_out = pa;
+	cursor->remaining -= needed;
+	cursor->pa += needed;
 	return RMI_SUCCESS;
 }
+
 /*
  * Roll back a drain-time failure after the leaf slot has been stamped.
  * Every granule below @ctx->pending_off was drained by this SRO. Walk
@@ -589,6 +549,7 @@ static unsigned long data_map_one_entry(struct s2tt_context *s2_ctx,
 	unsigned long s2tte, stamped;
 
 	s2tte = s2tte_read(&s2tt[index]);
+	/* Assigned data retains its backing PA in all three RIPAS states. */
 	if (s2tte_is_assigned_ram(s2_ctx, s2tte, level) ||
 	    s2tte_is_assigned_empty(s2_ctx, s2tte, level) ||
 	    s2tte_is_assigned_destroyed(s2_ctx, s2tte, level)) {
@@ -608,25 +569,30 @@ static unsigned long data_map_one_entry(struct s2tt_context *s2_ctx,
 
 		ret = tr_find_lock_active_granule(pa, GRANULE_STATE_DATA,
 						  &g_data, &tracking_size);
+		/* The tracking size is valid only after a successful DATA lookup. */
 		if (ret != RMI_SUCCESS) {
 			return ret;
 		}
+		/* The leaf must start on a tracking boundary and cover a whole unit. */
 		if ((tracking_size > s2tte_map_size(level)) ||
 		    !ALIGNED(pa, tracking_size)) {
 			ret = pack_return_code_level_addr(
 					RMI_ERROR_TRACKING, (unsigned char)0U, pa);
 		}
 		granule_unlock(g_data);
+		/* Report a tracking mismatch after releasing the DATA lock. */
 		if (ret != RMI_SUCCESS) {
 			return ret;
 		}
 		*need_drain = false;
 		return RMI_SUCCESS;
 	}
+	/* A new data mapping requires an unassigned entry. */
 	if (!s2tte_is_unassigned(s2_ctx, s2tte)) {
 		return pack_return_code_level(RMI_ERROR_RTT,
 					(unsigned char)level);
 	}
+	/* A pending drain reserves the unassigned entry for another SRO. */
 	if (s2tte_drain_pending(s2tte)) {
 		return RMI_BUSY;
 	}
@@ -644,21 +610,17 @@ static unsigned long data_map_one_entry(struct s2tt_context *s2_ctx,
 }
 
 /*
- * Validate inputs to RMI_RTT_DATA_MAP. Thin wrapper around
- * validate_map_inputs_common() that decodes RmiRttProtMapFlags
- * (OADDR_TYPE / LIST_COUNT). Descriptors must carry
- * RMI_OP_MEM_DELEGATED and the range must lie inside PAR. @rd is locked;
- * @list_out receives a snapshot of the input descriptors.
- * Return RMI_SUCCESS with the selected level/size or the validation error.
+ * Check the DATA_MAP or DEV_MAP inputs while the caller holds the RD lock.
+ * The IPA range [base, top) must lie inside the PAR. The first nonempty range
+ * must specify RMI_OP_MEM_DELEGATED. On RMI_SUCCESS, list_out holds a copy
+ * of the input descriptors. On failure, return the RMI error.
  */
-static unsigned long validate_data_map_inputs(unsigned long base,
+static unsigned long validate_prot_map_inputs(unsigned long base,
 					      unsigned long top,
 					      unsigned long flags,
 					      unsigned long oaddr,
 					      struct rd *rd,
-					      struct addr_list *list_out,
-					      long *level_out,
-					      unsigned long *map_size_out)
+					      struct addr_list *list_out)
 {
 	unsigned long oaddr_type = EXTRACT(
 			RMI_RTT_PROT_MAP_FLAGS_OADDR_TYPE, flags);
@@ -669,7 +631,7 @@ static unsigned long validate_data_map_inputs(unsigned long base,
 					  oaddr, rd,
 					  RMI_OP_MEM_DELEGATED,
 					  /* must_be_in_par= */ true,
-					  list_out, level_out, map_size_out);
+					  list_out);
 }
 
 /*
@@ -703,12 +665,8 @@ static void sro_map_ctx_init(struct sro_map_ctx *ctx,
 
 /*
  * Implements SMC_RMI_RTT_DATA_MAP with range support over a single leaf
- * RTT (one tree, one iteration). The level used for the walk is taken
- * from the SZ field of the first descriptor; if a subsequent descriptor
- * specifies a different level we stop and return the progress made so
- * far. Any other mismatch (alignment, level, granule state, RTT walk
- * stopping above the requested level, leaf-table exhaustion) also stops
- * the iteration and returns to the host.
+ * RTT. The walk to @base selects the leaf level. The input PA ranges supply
+ * contiguous backing memory for each leaf until the table or range ends.
  *
  * DATA_MAP stamps the leaf S2TTE with a drain-pending marker, then runs a
  * yieldable backing-memory drain. Each active fine or coarse granule must
@@ -744,6 +702,7 @@ void smc_rtt_data_map(unsigned long rd_addr,
 {
 	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list = { .range_desc = descriptors };
+	struct map_range_cursor cursor = {0};
 	struct granule *g_rd = NULL;
 	struct rd *rd;
 	struct s2tt_context s2_ctx;
@@ -751,9 +710,9 @@ void smc_rtt_data_map(unsigned long rd_addr,
 	unsigned long *s2tt = NULL;
 	unsigned long out_top = base;
 	unsigned long ret;
-	unsigned long map_size = 0UL;
+	unsigned long map_size;
 	unsigned long idx;
-	long level = 0L;
+	long level;
 	bool yielded = false;
 
 	/* Reserve an SRO context up front. */
@@ -774,8 +733,7 @@ void smc_rtt_data_map(unsigned long rd_addr,
 	rd = buffer_granule_map(g_rd, SLOT_RD);
 	assert(rd != NULL);
 
-	ret = validate_data_map_inputs(base, top, flags, oaddr, rd,
-				       &list, &level, &map_size);
+	ret = validate_prot_map_inputs(base, top, flags, oaddr, rd, &list);
 	if (ret != RMI_SUCCESS) {
 		buffer_unmap(rd);
 		granule_unlock(g_rd);
@@ -793,10 +751,11 @@ void smc_rtt_data_map(unsigned long rd_addr,
 	buffer_unmap(rd);
 	granule_unlock(g_rd);
 
-	s2tt_walk_lock_unlock(&s2_ctx, base, level, &wi);
-	if (wi.last_level != level) {
-		ret = pack_return_code_level(RMI_ERROR_RTT,
-				       (unsigned char)wi.last_level);
+	s2tt_walk_lock_unlock(&s2_ctx, base, S2TT_PAGE_LEVEL, &wi);
+	level = wi.last_level;
+	map_size = s2tte_map_size(level);
+	if ((level < S2TT_MIN_BLOCK_LEVEL) || !ALIGNED(base, map_size)) {
+		ret = pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
 		goto out_unlock_llt;
 	}
 
@@ -804,31 +763,23 @@ void smc_rtt_data_map(unsigned long rd_addr,
 	assert(s2tt != NULL);
 
 	/*
-	 * Iterate blocks by popping one at a time from @list via
-	 * map_pop_next_block(), which runs the common per-block prologue
-	 * (IRQ yield / descriptor pop / state / level / bounds / PA
-	 * alignment). Stop and return progress on any per-block error,
-	 * on data_map_one_entry() failure, or on a mid-drain yield.
-	 *
-	 * On bail-out mid-iteration the popped block is discarded with
-	 * the local @list; the host learns @out_top and reissues from
-	 * there.
-	 *
-	 * @idx is the loop cursor; @wi.index is left at the walk's
-	 * landing slot so it can be passed to helpers unchanged.
+	 * Map one entry in this RTT at a time. Take map_size bytes from the
+	 * PA list for each entry. Advance out_top only after the entry is ready.
 	 */
-	for (idx = wi.index; idx < S2TTES_PER_S2TT; idx++) {
+	for (idx = wi.index; (idx < S2TTES_PER_S2TT) && (out_top < top); idx++) {
 		unsigned long pa = 0UL;
 		bool need_drain = false;
-		bool yield = false;
 
-		ret = map_pop_next_block(&list, &s2_ctx,
-					 RMI_OP_MEM_DELEGATED,
-					 level, map_size, out_top, top,
-					 &pa, &yield);
-		if (yield || (ret != RMI_SUCCESS)) {
+		if (rtt_map_irq_pending()) {
+			break;
+		}
+
+		ret = map_next_leaf_pa(&list, &cursor, RMI_OP_MEM_DELEGATED, level,
+				       top - out_top, s2_ctx.s2oa_limit, &pa);
+		if (ret != RMI_SUCCESS) {
 			goto done;
 		}
+
 		if (map_size > tracking_region_get_size()) {
 			ret = pack_return_code_level_addr(RMI_ERROR_TRACKING, 0U, pa);
 			goto done;
@@ -1203,8 +1154,6 @@ static unsigned long validate_unprot_map_inputs(unsigned long base,
 						unsigned long oaddr,
 						struct rd *rd,
 						struct addr_list *list_out,
-						long *level_out,
-						unsigned long *map_size_out,
 						unsigned long *base_attrs_out)
 {
 	struct s2tt_context s2_ctx = rd->s2_ctx[PRIMARY_S2_CTX_ID];
@@ -1223,7 +1172,7 @@ static unsigned long validate_unprot_map_inputs(unsigned long base,
 					 oaddr, rd,
 					 RMI_OP_MEM_UNDELEGATED,
 					 /* must_be_in_par= */ false,
-					 list_out, level_out, map_size_out);
+					 list_out);
 	if (ret != RMI_SUCCESS) {
 		return ret;
 	}
@@ -1316,9 +1265,8 @@ static unsigned long unprot_map_one_entry(struct s2tt_context *s2_ctx,
  * (one descriptor in @oaddr) or LIST (LIST_COUNT descriptors at the
  * NS PA @oaddr); MEMATTR and S2AP are constant for the call and
  * compose the per-entry host_s2tte together with the per-descriptor
- * PA. The walk level is taken from the SZ field of the first
- * descriptor; a later descriptor at a different level stops the
- * iteration.
+ * PA. The walk determines the mapping size. A contiguous output PA
+ * range can supply multiple entries in the same leaf table.
  *
  * Output:
  *   x[0] = RMI_SUCCESS | RMI_ERROR_*
@@ -1338,6 +1286,7 @@ void smc_rtt_unprot_map(unsigned long rd_addr,
 {
 	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list = { .range_desc = descriptors };
+	struct map_range_cursor cursor = {0};
 	struct granule *g_rd = NULL;
 	struct rd *rd;
 	struct s2tt_context s2_ctx;
@@ -1345,10 +1294,10 @@ void smc_rtt_unprot_map(unsigned long rd_addr,
 	unsigned long *s2tt = NULL;
 	unsigned long out_top = base;
 	unsigned long ret;
-	unsigned long map_size = 0UL;
+	unsigned long map_size;
 	unsigned long base_attrs = 0UL;
 	unsigned long idx;
-	long level = 0L;
+	long level;
 
 	ret = tr_find_lock_granule(rd_addr, GRANULE_SIZE,
 				   GRANULE_STATE_RD, &g_rd);
@@ -1361,8 +1310,7 @@ void smc_rtt_unprot_map(unsigned long rd_addr,
 	assert(rd != NULL);
 
 	ret = validate_unprot_map_inputs(base, top, flags, oaddr, rd,
-					 &list, &level, &map_size,
-					 &base_attrs);
+					 &list, &base_attrs);
 	if (ret != RMI_SUCCESS) {
 		buffer_unmap(rd);
 		granule_unlock(g_rd);
@@ -1381,10 +1329,11 @@ void smc_rtt_unprot_map(unsigned long rd_addr,
 	buffer_unmap(rd);
 	granule_unlock(g_rd);
 
-	s2tt_walk_lock_unlock(&s2_ctx, base, level, &wi);
-	if (wi.last_level != level) {
-		ret = pack_return_code_level(RMI_ERROR_RTT,
-				       (unsigned char)wi.last_level);
+	s2tt_walk_lock_unlock(&s2_ctx, base, S2TT_PAGE_LEVEL, &wi);
+	level = wi.last_level;
+	map_size = s2tte_map_size(level);
+	if ((level < S2TT_MIN_BLOCK_LEVEL) || !ALIGNED(base, map_size)) {
+		ret = pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
 		goto out_unlock_llt;
 	}
 
@@ -1392,37 +1341,31 @@ void smc_rtt_unprot_map(unsigned long rd_addr,
 	assert(s2tt != NULL);
 
 	/*
-	 * Iterate blocks by popping one at a time from @list via
-	 * map_pop_next_block(), which runs the common per-block prologue
-	 * (IRQ yield / descriptor pop / state / level / bounds / PA
-	 * alignment). Stop and return progress on any per-block error or
-	 * on unprot_map_one_entry() failure.
-	 *
-	 * @idx is the loop cursor; @wi.index is left at the walk's
-	 * landing slot.
+	 * Map one entry in this RTT at a time. Take map_size bytes from the
+	 * PA list for each entry. Advance out_top only after the entry is ready.
 	 */
-	for (idx = wi.index; idx < S2TTES_PER_S2TT; idx++) {
-		unsigned long pa = 0UL;
-		bool yield = false;
+	for (idx = wi.index; (idx < S2TTES_PER_S2TT) && (out_top < top); idx++) {
+		unsigned long pa;
 
-		ret = map_pop_next_block(&list, &s2_ctx,
-					 RMI_OP_MEM_UNDELEGATED,
-					 level, map_size, out_top, top,
-					 &pa, &yield);
-		if (yield || (ret != RMI_SUCCESS)) {
-			goto done;
+		if (rtt_map_irq_pending()) {
+			break;
+		}
+
+		ret = map_next_leaf_pa(&list, &cursor, RMI_OP_MEM_UNDELEGATED, level,
+				       top - out_top, s2_ctx.s2oa_limit, &pa);
+		if (ret != RMI_SUCCESS) {
+			break;
 		}
 
 		ret = unprot_map_one_entry(&s2_ctx, s2tt, idx, pa, level,
 					   base_attrs);
 		if (ret != RMI_SUCCESS) {
-			goto done;
+			break;
 		}
 
 		out_top += map_size;
 	}
 
-done:
 	ret = map_partial_progress_finalize(res, ret, out_top, base);
 
 	buffer_unmap(s2tt);
@@ -1432,52 +1375,42 @@ out_unlock_llt:
 }
 
 /*
- * Returns true if the block [@pa, @pa + @block_size) is fully contained
- * in one of the VDEV's @n_ranges address ranges. Each addr_range is
- * half-open [base, top).
+ * Check up to size bytes from the PA list while the caller holds the VDEV
+ * lock. Return false if a requested span crosses a gap in the VDEV ranges.
+ * If the list ends before size bytes, accept the covered prefix only when
+ * clipped is true. The caller sets clipped at an NS granule boundary.
  */
-static bool block_in_vdev_range(const struct rmi_address_range *ranges,
-				unsigned long n_ranges,
-				unsigned long pa,
-				unsigned long block_size)
+static bool dev_map_ranges_in_vdev(const struct addr_list *list, unsigned long size,
+				   const struct vdev *vd, bool clipped)
 {
-	unsigned long block_end = pa + block_size;
+	unsigned int next = 0U;
+	unsigned long pa, count, state;
+	int desc_level;
 
-	for (unsigned long i = 0UL; i < n_ranges; i++) {
-		if ((pa >= ranges[i].base) && (block_end <= ranges[i].top)) {
+	while (addr_list_peek_next_desc(list, &next, &pa, &desc_level,
+					&count, &state)) {
+		unsigned long bytes = MIN(size, count * s2tte_map_size(desc_level));
+		unsigned long end = pa + bytes;
+
+		/* VDEV ranges are sorted; adjacent ranges can cover one descriptor. */
+		for (unsigned long j = 0UL; (j < vd->num_addr_range) && (pa < end); j++) {
+			if (pa < vd->addr_range[j].base) {
+				return false;
+			}
+			if (pa < vd->addr_range[j].top) {
+				pa = MIN(end, vd->addr_range[j].top);
+			}
+		}
+		if (pa != end) {
+			return false;
+		}
+		size -= bytes;
+		if (size == 0UL) {
 			return true;
 		}
 	}
-	return false;
-}
-
-/*
- * Validate inputs to RMI_RTT_DEV_MAP. Thin wrapper around
- * validate_map_inputs_common() that decodes RmiRttProtMapFlags
- * (OADDR_TYPE / LIST_COUNT). Descriptors must carry
- * RMI_OP_MEM_DELEGATED and the range must lie inside PAR. @rd is locked;
- * @list_out receives a snapshot of the input descriptors.
- * Return RMI_SUCCESS with the selected level/size or the validation error.
- */
-static unsigned long validate_dev_map_inputs(unsigned long base,
-					     unsigned long top,
-					     unsigned long flags,
-					     unsigned long oaddr,
-					     struct rd *rd,
-					     struct addr_list *list_out,
-					     long *level_out,
-					     unsigned long *map_size_out)
-{
-	unsigned long oaddr_type = EXTRACT(
-			RMI_RTT_PROT_MAP_FLAGS_OADDR_TYPE, flags);
-	unsigned long list_count = EXTRACT(
-			RMI_RTT_PROT_MAP_FLAGS_LIST_COUNT, flags);
-
-	return validate_map_inputs_common(base, top, oaddr_type, list_count,
-					  oaddr, rd,
-					  RMI_OP_MEM_DELEGATED,
-					  /* must_be_in_par= */ true,
-					  list_out, level_out, map_size_out);
+	/* A list spanning NS granules is consumed one snapshot at a time. */
+	return clipped;
 }
 
 /*
@@ -1732,9 +1665,7 @@ static unsigned long dev_map_one_entry(struct s2tt_context *s2_ctx,
  * Validate both object addresses before acquiring their fine granules in
  * RD -> VDEV lock order. A lookup failure releases any acquired lock.
  *
- * The walk level is taken from the SZ field of the first descriptor;
- * supported levels are L1/L2 blocks and L3 pages. A later descriptor
- * at a different level stops the iteration.
+ * The RTT walk selects the level for each mapping in this leaf table.
  * Each dev_granule remains locked until its state change is complete. Each block
  * must fit in one physical tracking region and completes before the next block,
  * which may use a different region.
@@ -1760,20 +1691,20 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 {
 	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list = { .range_desc = descriptors };
+	struct map_range_cursor cursor = {0};
 	struct granule *g_rd = NULL;
 	struct granule *g_vdev;
 	struct rd *rd;
 	struct vdev *vd;
 	struct s2tt_walk wi;
 	struct s2tt_context s2_ctx;
-	struct rmi_address_range vdev_ranges[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
-	unsigned long n_vdev_ranges;
+	bool clipped;
 	unsigned long *s2tt = NULL;
 	unsigned long out_top = base;
 	unsigned long ret;
-	unsigned long map_size = 0UL;
+	unsigned long map_size;
 	unsigned long idx;
-	long level = 0L;
+	long level;
 	bool yielded = false;
 
 	/* Reserve an SRO context up front. */
@@ -1794,8 +1725,7 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 	rd = buffer_granule_map(g_rd, SLOT_RD);
 	assert(rd != NULL);
 
-	ret = validate_dev_map_inputs(base, top, flags, oaddr, rd,
-				      &list, &level, &map_size);
+	ret = validate_prot_map_inputs(base, top, flags, oaddr, rd, &list);
 	if (ret != RMI_SUCCESS) {
 		buffer_unmap(rd);
 		granule_unlock(g_vdev);
@@ -1806,7 +1736,9 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (vd->g_rd != g_rd) {
+	clipped = (EXTRACT(RMI_RTT_PROT_MAP_FLAGS_OADDR_TYPE, flags) == RMI_ADDR_TYPE_LIST) &&
+		  (EXTRACT(RMI_RTT_PROT_MAP_FLAGS_LIST_COUNT, flags) > list.count);
+	if ((vd->g_rd != g_rd) || !dev_map_ranges_in_vdev(&list, top - base, vd, clipped)) {
 		ret = RMI_ERROR_INPUT;
 		buffer_unmap(vd);
 		granule_unlock(g_vdev);
@@ -1815,14 +1747,6 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 		goto out_release_sro;
 	}
 
-	/*
-	 * Snapshot the VDEV's address ranges so we can release the
-	 * VDEV slot before holding the leaf RTT mapping.
-	 */
-	n_vdev_ranges = vd->num_addr_range;
-	for (unsigned long i = 0UL; i < n_vdev_ranges; i++) {
-		vdev_ranges[i] = vd->addr_range[i];
-	}
 	buffer_unmap(vd);
 	granule_unlock(g_vdev);
 
@@ -1837,35 +1761,36 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 	buffer_unmap(rd);
 	granule_unlock(g_rd);
 
-	s2tt_walk_lock_unlock(&s2_ctx, base, level, &wi);
-	if (wi.last_level != level) {
-		ret = pack_return_code_level(RMI_ERROR_RTT,
-				       (unsigned char)wi.last_level);
+	s2tt_walk_lock_unlock(&s2_ctx, base, S2TT_PAGE_LEVEL, &wi);
+	level = wi.last_level;
+	map_size = s2tte_map_size(level);
+	if ((level < S2TT_MIN_BLOCK_LEVEL) || !ALIGNED(base, map_size)) {
+		ret = pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
 		goto out_unlock_llt;
 	}
 
 	s2tt = buffer_granule_mecid_map(wi.g_llt, SLOT_RTT, s2_ctx.mecid);
 	assert(s2tt != NULL);
 
-	for (idx = wi.index; idx < S2TTES_PER_S2TT; idx++) {
-		struct sro_map_ctx *ctx;
+	/*
+	 * Take map_size bytes from the PA list for each RTT entry. Advance
+	 * out_top after the backing granules transition to MAPPED.
+	 */
+	for (idx = wi.index; (idx < S2TTES_PER_S2TT) && (out_top < top); idx++) {
 		unsigned long pa = 0UL;
-		bool yield = false;
+		struct sro_map_ctx *ctx;
 
-		ret = map_pop_next_block(&list, &s2_ctx,
-					 RMI_OP_MEM_DELEGATED,
-					 level, map_size, out_top, top,
-					 &pa, &yield);
-		if (yield || (ret != RMI_SUCCESS)) {
+		if (rtt_map_irq_pending()) {
+			break;
+		}
+
+		ret = map_next_leaf_pa(&list, &cursor, RMI_OP_MEM_DELEGATED, level,
+				       top - out_top, s2_ctx.s2oa_limit, &pa);
+		if (ret != RMI_SUCCESS) {
 			goto done;
 		}
 		if (map_size > tracking_region_get_size()) {
 			ret = pack_return_code_level_addr(RMI_ERROR_TRACKING, 0U, pa);
-			goto done;
-		}
-		if (!block_in_vdev_range(vdev_ranges, n_vdev_ranges,
-					 pa, map_size)) {
-			ret = RMI_ERROR_INPUT;
 			goto done;
 		}
 

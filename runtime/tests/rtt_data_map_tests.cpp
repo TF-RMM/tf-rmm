@@ -272,6 +272,51 @@ TEST(rtt_data_map_tests, l2_block_single_descriptor_happy_path)
 }
 
 /*
+ * TC8: Map one L2 block from two PA ranges.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_map().
+ *
+ * Aim:
+ *   Check that the two ranges supply consecutive PAs for the whole block.
+ *
+ * Method:
+ *   Request a 2 MiB mapping with the same 1 MiB PA range twice. Retry with the
+ *   second range immediately after the first.
+ *
+ * Expected results:
+ *   The first call returns RMI_ERROR_RTT at L2. All 512 granules stay
+ *   DELEGATED. The retry returns RMI_SUCCESS, maps one L2 block and sets
+ *   out_top to the end of the block.
+ */
+TEST(rtt_data_map_tests, l2_leaf_requires_contiguous_pas_across_list_entries)
+{
+	struct test_data_ctx ctx;
+	struct smc_result res = {};
+	uintptr_t list_pa = reserve_list_granule();
+	unsigned long flags = make_data_map_flags(RMI_ADDR_TYPE_LIST, 2UL);
+	unsigned long half = S2TTES_PER_S2TT / 2UL;
+
+	CHECK_TRUE(create_data_rtt_ctx_l2_only(&ctx));
+	CHECK_TRUE(init_ripas_range(&ctx, TEST_DATA_IPA_BASE, TEST_DATA_L2_BLOCK_TOP));
+	uintptr_t pa = reserve_delegated_granules_l2_aligned(S2TTES_PER_S2TT);
+
+	write_list_input_entry(list_pa, 0U, make_data_map_desc(half, pa));
+	write_list_input_entry(list_pa, 1U, make_data_map_desc(half, pa));
+	smc_rtt_data_map_complete(ctx.rd, TEST_DATA_IPA_BASE, TEST_DATA_L2_BLOCK_TOP,
+				  flags, list_pa, &res);
+	CHECK_EQUAL(pack_return_code_level(RMI_ERROR_RTT, 2U), res.x[0]);
+	expect_data_granules_delegated(pa, S2TTES_PER_S2TT);
+
+	write_list_input_entry(list_pa, 1U, make_data_map_desc(half, pa + half * GRANULE_SIZE));
+	smc_rtt_data_map_complete(ctx.rd, TEST_DATA_IPA_BASE, TEST_DATA_L2_BLOCK_TOP,
+				  flags, list_pa, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(TEST_DATA_L2_BLOCK_TOP, res.x[1]);
+	expect_ipa_assigned_ram_to_pa(&ctx, TEST_DATA_IPA_BASE, pa, 2L);
+}
+
+/*
  * Re-map an IPA to the same PA and verify the operation remains idempotent.
  */
 TEST(rtt_data_map_tests, already_mapped_same_pa_is_idempotent)
@@ -374,10 +419,24 @@ TEST(rtt_data_map_tests, single_descriptor_count_stops_at_requested_top)
 }
 
 /*
- * Stop cleanly after progress when a list descriptor changes translation
- * level before the requested top IPA.
+ * TC12: Map two L3 pages from descriptors of different sizes.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_map().
+ *
+ * Aim:
+ *   Check that the second descriptor can supply a single L3 page.
+ *
+ * Method:
+ *   Request two pages. Supply a 4 KiB descriptor followed by a 2 MiB
+ *   descriptor.
+ *
+ * Expected results:
+ *   The call returns RMI_SUCCESS with out_top at the end of the second page.
+ *   Each L3 entry maps the first PA of its descriptor. Both granules enter
+ *   DATA state.
  */
-TEST(rtt_data_map_tests, list_level_change_after_progress_stops_cleanly)
+TEST(rtt_data_map_tests, list_block_size_change_maps_next_page)
 {
 	struct test_data_ctx ctx;
 	struct smc_result res = {};
@@ -401,9 +460,10 @@ TEST(rtt_data_map_tests, list_level_change_after_progress_stops_cleanly)
 				  (unsigned long)list_pa, &res);
 
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
-	CHECK_EQUAL(TEST_DATA_IPA_BASE + GRANULE_SIZE, res.x[1]);
+	CHECK_EQUAL(top, res.x[1]);
 	expect_data_granule_data_state(data0);
-	expect_data_granule_delegated(data1);
+	expect_data_granule_data_state(data1);
+	expect_ipa_assigned_ram_to_pa(&ctx, TEST_DATA_IPA_BASE + GRANULE_SIZE, data1);
 	expect_ipa_assigned_ram_to_pa(&ctx, TEST_DATA_IPA_BASE, data0);
 }
 
@@ -922,14 +982,28 @@ TEST(rtt_data_map_tests, existing_mapping_to_different_pa_returns_rtt_error)
 }
 
 /*
- * Report an RTT error when an L2 map collides with an existing L3 RTT.
+ * TC34: Map a 2 MiB data range through an existing L3 table.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_map().
+ *
+ * Aim:
+ *   Check that one descriptor supplies all 512 L3 entries.
+ *
+ * Method:
+ *   Set RIPAS to RAM for the full IPA range. Delegate an aligned 2 MiB PA
+ *   range and map it with one descriptor.
+ *
+ * Expected results:
+ *   The call completes with RMI_SUCCESS and out_top at the end of the range.
+ *   All 512 L3 entries map consecutive PAs. Each backing granule enters DATA
+ *   state.
  */
-TEST(rtt_data_map_tests, l2_map_rejects_existing_l3_table)
+TEST(rtt_data_map_tests, l2_descriptor_maps_existing_l3_table)
 {
 	struct test_data_ctx ctx;
 	struct smc_result res = {};
 	uintptr_t data_base;
-	return_code_t rc;
 
 	CHECK_TRUE(create_data_rtt_ctx(&ctx));
 	CHECK_TRUE(init_ripas_range(&ctx, TEST_DATA_IPA_BASE,
@@ -944,11 +1018,12 @@ TEST(rtt_data_map_tests, l2_map_rejects_existing_l3_table)
 						     RMI_BLOCK_L2),
 				  &res);
 
-	rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_ERROR_RTT, rc.status);
-	CHECK_EQUAL(2U, rc.data.level.level);
-	expect_data_granules_delegated(data_base,
-				       (unsigned int)S2TTES_PER_S2TT);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(TEST_DATA_L2_BLOCK_TOP, res.x[1]);
+	expect_data_granules_data_state(data_base, S2TTES_PER_S2TT);
+	for (unsigned long off = 0UL; off < TEST_DATA_L2_BLOCK_SIZE; off += GRANULE_SIZE) {
+		expect_ipa_assigned_ram_to_pa(&ctx, TEST_DATA_IPA_BASE + off, data_base + off);
+	}
 }
 
 /*
