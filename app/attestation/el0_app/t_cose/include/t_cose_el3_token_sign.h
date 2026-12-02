@@ -6,17 +6,17 @@
 #ifndef T_COSE_EL3_TOKEN_SIGN_H
 #define T_COSE_EL3_TOKEN_SIGN_H
 
+#include <psa/crypto.h>
 #include <spinlock.h>
-#include <t_cose_psa_crypto.h>
 
 struct t_cose_el3_token_sign_ctx {
 
 	/*
 	 * Some of the operations in the crypto adaption layer might use the
 	 * crypto context. Make sure that casting this context to
-	 * `struct t_cose_psa_crypto_context` by them is safe.
+	 * `psa_sign_hash_interruptible_operation_t` by them is safe.
 	 */
-	struct t_cose_psa_crypto_context psa_crypto_context;
+	psa_sign_hash_interruptible_operation_t psa_crypto_context;
 
 	spinlock_t lock;
 	struct {

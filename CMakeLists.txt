@@ -5,6 +5,13 @@
 
 cmake_minimum_required(VERSION 3.20.0)
 
+# QCBOR defines install(EXPORT qcborTargets), but RMM links qcbor
+# against rmm-lib-libc, which is not in an export set. This makes CMake
+# generation fail when installation rules are enabled. RMM embeds its
+# dependencies in firmware, so skip installation rules rather than export RMM's
+# internal targets.
+set(CMAKE_SKIP_INSTALL_RULES ON)
+
 # allow target_link_libraries() to be used with targets in other directories
 cmake_policy(SET CMP0079 NEW)
 

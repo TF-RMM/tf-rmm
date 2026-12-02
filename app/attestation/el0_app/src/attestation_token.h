@@ -14,6 +14,7 @@
 
 #include <attest_defs.h>
 #ifndef CBMC
+#include <psa/crypto.h>
 #include <qcbor/qcbor.h>
 #endif /* CBMC */
 #include <stddef.h>
@@ -23,7 +24,6 @@
 #include <t_cose/t_cose_sign_sign.h>
 #include <t_cose/t_cose_signature_sign_restart.h>
 #include <t_cose_el3_token_sign.h>
-#include <t_cose_psa_crypto.h>
 #endif /* CBMC */
 
 /* The state of the CCA token generation */
@@ -61,7 +61,7 @@ struct attest_token_encode_ctx {
 #if ATTEST_EL3_TOKEN_SIGN
 	struct t_cose_el3_token_sign_ctx              crypto_ctx;
 #else
-	struct t_cose_psa_crypto_context              crypto_ctx;
+	psa_sign_hash_interruptible_operation_t       crypto_ctx;
 #endif
 
 	size_t                                        completed_token_len;
