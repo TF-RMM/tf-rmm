@@ -179,3 +179,107 @@ TEST(rtt_dev_map_tests, l2_descriptor_reports_ripas_ram_at_level_three)
 			make_data_map_desc(1UL, pa, RMI_BLOCK_L2), &res);
 	CHECK_EQUAL(pack_return_code_level(RMI_ERROR_RTT, 3U), res.x[0]);
 }
+
+/*
+ * TC4: Fill a hole between two matching device mappings.
+ *
+ * Public APIs tested:
+ *   smc_rtt_dev_map().
+ *
+ * Aim:
+ *   Count matching pages as progress and preserve their RIPAS and permissions.
+ *
+ * Method:
+ *   Map the first and third pages. Set the third entry to RIPAS DEV.
+ *   Map the full three-page range twice.
+ *
+ * Expected results:
+ *   Both range calls return RMI_SUCCESS with out_top at the end. The middle
+ *   page maps its expected PA. The other entries keep their original values.
+ *   Only the new mapping adds a reference to the L3 table.
+ */
+TEST(rtt_dev_map_tests, matching_entries_around_a_hole)
+{
+	struct smc_result res = {};
+	struct s2tt_context s2_ctx;
+	const uintptr_t pa = host_util_get_dev_granule_base();
+	const unsigned long ipa = TEST_DATA_IPA_BASE;
+	const unsigned long last = 2UL * GRANULE_SIZE;
+	const unsigned long top = ipa + 3UL * GRANULE_SIZE;
+	const unsigned long flags = make_data_map_flags(RMI_ADDR_TYPE_SINGLE);
+	struct granule *leaf = tr_find_fine_granule(ctx.rtt_l3);
+
+	set_vdev_ranges(pa, pa + GRANULE_SIZE, pa + 3UL * GRANULE_SIZE);
+	rmi_test_delegate(pa, 3U);
+	smc_rtt_dev_map(ctx.rd, vdev_pa, ipa, ipa + GRANULE_SIZE,
+			flags, make_data_map_desc(1UL, pa), &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	smc_rtt_dev_map(ctx.rd, vdev_pa, ipa + last, top,
+			flags, make_data_map_desc(1UL, pa + last), &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_TRUE(install_assigned_dev_mapping(&ctx, ipa + last, pa + last, S2TT_PAGE_LEVEL));
+	unsigned long first_entry = read_data_ipa_raw_s2tte(&ctx, ipa);
+	unsigned long last_entry = read_data_ipa_raw_s2tte(&ctx, ipa + last);
+	unsigned long refs = granule_refcount_read(leaf);
+
+	init_data_s2_ctx(&ctx, &s2_ctx);
+
+	for (unsigned int attempt = 0U; attempt < 2U; attempt++) {
+		smc_rtt_dev_map(ctx.rd, vdev_pa, ipa, top, flags,
+				make_data_map_desc(3UL, pa), &res);
+		CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+		CHECK_EQUAL(top, res.x[1]);
+		CHECK_EQUAL(first_entry, read_data_ipa_raw_s2tte(&ctx, ipa));
+		CHECK_EQUAL(last_entry, read_data_ipa_raw_s2tte(&ctx, ipa + last));
+		unsigned long middle = read_data_ipa_raw_s2tte(&ctx, ipa + GRANULE_SIZE);
+
+		CHECK_TRUE(s2tte_is_assigned_dev_empty(&s2_ctx, middle, S2TT_PAGE_LEVEL));
+		CHECK_EQUAL(pa + GRANULE_SIZE, s2tte_pa(&s2_ctx, middle, S2TT_PAGE_LEVEL));
+		expect_dev_granule_state(pa + GRANULE_SIZE, DEV_GRANULE_STATE_MAPPED);
+		CHECK_EQUAL(refs + 1UL, granule_refcount_read(leaf));
+	}
+}
+
+/*
+ * TC5: Stop at a device mapping with a different PA.
+ *
+ * Public APIs tested:
+ *   smc_rtt_dev_map().
+ *
+ * Aim:
+ *   Check the progress address and error level for a conflicting mapping.
+ *
+ * Method:
+ *   Map the second IPA to a different device PA. Map both pages, then
+ *   retry at the IPA returned in out_top.
+ *
+ * Expected results:
+ *   The first range call returns RMI_SUCCESS with out_top at the second
+ *   page. The retry returns RMI_ERROR_RTT at L3. The second page keeps
+ *   its original mapping and the requested granule stays DELEGATED.
+ */
+TEST(rtt_dev_map_tests, conflicting_pa_stops_range)
+{
+	struct smc_result res = {};
+	const uintptr_t pa = host_util_get_dev_granule_base();
+	const unsigned long ipa = TEST_DATA_IPA_BASE;
+	const unsigned long second = ipa + GRANULE_SIZE;
+	const unsigned long top = second + GRANULE_SIZE;
+	const unsigned long flags = make_data_map_flags(RMI_ADDR_TYPE_SINGLE);
+
+	set_vdev_ranges(pa, pa + GRANULE_SIZE, pa + 3UL * GRANULE_SIZE);
+	rmi_test_delegate(pa, 3U);
+	smc_rtt_dev_map(ctx.rd, vdev_pa, second, top, flags,
+			make_data_map_desc(1UL, pa + 2UL * GRANULE_SIZE), &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	unsigned long original = read_data_ipa_raw_s2tte(&ctx, second);
+
+	smc_rtt_dev_map(ctx.rd, vdev_pa, ipa, top, flags, make_data_map_desc(2UL, pa), &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(second, res.x[1]);
+	smc_rtt_dev_map(ctx.rd, vdev_pa, res.x[1], top, flags,
+			make_data_map_desc(1UL, pa + GRANULE_SIZE), &res);
+	CHECK_EQUAL(pack_return_code_level(RMI_ERROR_RTT, 3U), res.x[0]);
+	CHECK_EQUAL(original, read_data_ipa_raw_s2tte(&ctx, second));
+	expect_dev_granule_state(pa + GRANULE_SIZE, DEV_GRANULE_STATE_DELEGATED);
+}

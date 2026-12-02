@@ -1607,38 +1607,59 @@ static unsigned long dev_map_drain_pending(struct sro_map_ctx *ctx,
 }
 
 /*
- * Prepare one block of DELEGATED device memory at @pa for mapping into
- * the leaf RTT slot &s2tt[index] (already locked and mapped) at level
- * @level. The block covers s2tte_map_size(@level) bytes and is backed
- * by map_size / GRANULE_SIZE consecutive dev_granules starting at @pa.
- *
- * This function performs only the prepare phase (validate + stamp the
- * leaf s2tte with the drain-pending marker carrying the current SRO
- * handle + take one refcount on @g_llt). The actual dev_granule lock /
- * state-transition work is run by dev_map_drain_pending() one granule
- * at a time so the call can yield to pending IRQs between granules.
- *
- * Returns:
- *   RMI_SUCCESS      slot prepared. The caller must populate the SRO
- *                    ctx and invoke dev_map_drain_pending().
- *   pack_return_code_level(RMI_ERROR_RTT, level)
- *                    slot is not unassigned (empty / destroyed).
- *   RMI_BUSY         slot still owes deferred maintenance from a
- *                    previous SRO (concurrent unmap drain in flight).
+ * Check the locked leaf entry for DEV_MAP. If it already maps @pa as
+ * device memory, check the backing granule and return success with
+ * @need_drain clear. DEV_MAP preserves the entry's RIPAS and permissions.
+ * For a new mapping, stamp the entry, take a leaf reference and set
+ * @need_drain. The caller then transitions the backing memory to MAPPED.
  */
 static unsigned long dev_map_one_entry(struct s2tt_context *s2_ctx,
 				       unsigned long *s2tt,
 				       unsigned long index,
 				       struct granule *g_llt,
-				       long level)
+				       unsigned long pa, long level,
+				       bool *need_drain)
 {
 	unsigned long s2tte, stamped;
 
+	*need_drain = false;
 	s2tte = s2tte_read(&s2tt[index]);
+
+	/* Assigned device entries retain their PA even when EMPTY or DESTROYED. */
+	if (s2tte_is_assigned_dev_empty(s2_ctx, s2tte, level) ||
+	    s2tte_is_assigned_dev_destroyed(s2_ctx, s2tte, level) ||
+	    s2tte_is_assigned_dev_dev(s2_ctx, s2tte, level)) {
+		struct dev_granule *g_dev;
+		enum dev_coh_type type;
+		unsigned long tracking_size, ret;
+
+		/* Reusing this device entry requires the same backing PA. */
+		if (s2tte_pa(s2_ctx, s2tte, level) != pa) {
+			return pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
+		}
+
+		ret = tr_find_lock_active_dev_granule(pa, DEV_GRANULE_STATE_MAPPED,
+						      &g_dev, &type, &tracking_size);
+		if (ret != RMI_SUCCESS) {
+			return ret;
+		}
+
+		/* The leaf must start on a tracking boundary and cover a whole unit. */
+		if ((tracking_size > s2tte_map_size(level)) || !ALIGNED(pa, tracking_size)) {
+			ret = pack_return_code_level_addr(RMI_ERROR_TRACKING, 0U, pa);
+		}
+
+		dev_granule_unlock(g_dev);
+		return ret;
+	}
+
+	/* A new device mapping requires an unassigned EMPTY or DESTROYED entry. */
 	if (!(s2tte_is_unassigned_empty(s2_ctx, s2tte) ||
 	      s2tte_is_unassigned_destroyed(s2_ctx, s2tte))) {
 		return pack_return_code_level(RMI_ERROR_RTT, (unsigned char)level);
 	}
+
+	/* A pending drain reserves the unassigned entry for another SRO. */
 	if (s2tte_drain_pending(s2tte)) {
 		return RMI_BUSY;
 	}
@@ -1647,6 +1668,7 @@ static unsigned long dev_map_one_entry(struct s2tt_context *s2_ctx,
 	s2tte_write(&s2tt[index], stamped);
 	atomic_granule_get(g_llt);
 
+	*need_drain = true;
 	return RMI_SUCCESS;
 }
 
@@ -1773,12 +1795,13 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 	assert(s2tt != NULL);
 
 	/*
-	 * Take map_size bytes from the PA list for each RTT entry. Advance
-	 * out_top after the backing granules transition to MAPPED.
+	 * Take map_size bytes from the PA list for each RTT entry. Keep a
+	 * matching device mapping. For a new mapping, transition the backing
+	 * granules to MAPPED. Advance out_top only after the entry is ready.
 	 */
 	for (idx = wi.index; (idx < S2TTES_PER_S2TT) && (out_top < top); idx++) {
 		unsigned long pa = 0UL;
-		struct sro_map_ctx *ctx;
+		bool need_drain;
 
 		if (rtt_map_irq_pending()) {
 			break;
@@ -1794,21 +1817,20 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 			goto done;
 		}
 
-		ret = dev_map_one_entry(&s2_ctx, s2tt, idx, wi.g_llt, level);
+		ret = dev_map_one_entry(&s2_ctx, s2tt, idx, wi.g_llt, pa, level, &need_drain);
 		if (ret != RMI_SUCCESS) {
 			goto done;
 		}
 
-		ctx = &my_sro_ctx()->map_ctx;
-		sro_map_ctx_init(ctx, wi.g_llt, rd_addr, pa,
-				 out_top, base, idx, level);
+		if (need_drain) {
+			struct sro_map_ctx *ctx = &my_sro_ctx()->map_ctx;
 
-		ret = dev_map_drain_pending(ctx, &s2_ctx, s2tt, &yielded);
-		if (ret != RMI_SUCCESS) {
-			goto done;
-		}
-		if (yielded) {
-			goto done;
+			sro_map_ctx_init(ctx, wi.g_llt, rd_addr, pa,
+					 out_top, base, idx, level);
+			ret = dev_map_drain_pending(ctx, &s2_ctx, s2tt, &yielded);
+			if ((ret != RMI_SUCCESS) || yielded) {
+				goto done;
+			}
 		}
 
 		out_top += map_size;

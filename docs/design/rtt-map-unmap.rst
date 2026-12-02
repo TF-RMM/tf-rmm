@@ -495,7 +495,12 @@ VDEV belongs to the target RD, and checks the requested PA spans in the
 snapshotted input against the locked VDEV before walking the RTT. Adjacent
 VDEV ranges may cover a span. A gap returns ``RMI_ERROR_INPUT``.
 
-The leaf entry must be ``unassigned_empty`` or ``unassigned_destroyed``. The
+An existing device mapping to the requested PA counts as progress after the
+backing granule passes the MAPPED state and tracking checks. DEV map preserves
+its RIPAS, permissions and leaf reference. A different PA stops the walk at
+that entry.
+
+A new mapping requires an ``unassigned_empty`` or ``unassigned_destroyed`` leaf. The
 entry is stamped with the SRO handle and drain-pending bit, then each backing
 ``dev_granule`` is locked in DELEGATED state and transitioned to MAPPED. The
 coherency type of the first ``dev_granule`` is recorded, and every later
