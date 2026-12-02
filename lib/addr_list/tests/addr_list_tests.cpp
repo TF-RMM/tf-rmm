@@ -746,6 +746,100 @@ TEST(addr_list_tests, peek_input_list_preserves_reduce_order)
 	UNSIGNED_LONGS_EQUAL(base + blk_size, addr);
 }
 
+/*
+ * TC12: Peek across empty slots in an input list.
+ *
+ * Public APIs tested:
+ *   addr_list_peek_next_desc().
+ *
+ * Aim:
+ *   Read each nonempty descriptor without consuming blocks or moving the
+ *   list's block cursor.
+ *
+ * Method:
+ *   Place two ranges in slots 1 and 3, set the block cursor to slot 3,
+ *   and peek repeatedly with a caller-owned index starting at zero.
+ *
+ * Expected results:
+ *   Both peeks return true with the decoded fields and advance the index
+ *   to 2 and 4. The trailing empty slot advances the index to 5 and the
+ *   call returns false. The descriptors, count and block cursor are intact.
+ */
+TEST(addr_list_tests, peek_next_desc_skips_empty_slots)
+{
+	unsigned long descriptors[5], original[5];
+	struct addr_list list;
+	const int page_level = XLAT_TABLE_LEVEL_MAX;
+	const int block_level = page_level - 1;
+	uintptr_t page = tr_granule_addr(700U);
+	const uintptr_t block = round_up(page, XLAT_BLOCK_SIZE(block_level));
+	unsigned int next = 0U;
+	unsigned long addr, cnt, st;
+	int level;
+
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ARRAY_SIZE(descriptors));
+	build_input_list(&list, page, 0UL, page_level, RMI_OP_MEM_DELEGATED);
+	build_input_list(&list, page, 2UL, page_level, RMI_OP_MEM_DELEGATED);
+	build_input_list(&list, page, 0UL, page_level, RMI_OP_MEM_DELEGATED);
+	build_input_list(&list, block, 3UL, block_level, RMI_OP_MEM_UNDELEGATED);
+	build_input_list(&list, block, 0UL, block_level, RMI_OP_MEM_UNDELEGATED);
+	list.cur_idx = 3U;
+	memcpy(original, descriptors, sizeof(original));
+
+	CHECK_TRUE(addr_list_peek_next_desc(&list, &next, &addr, &level, &cnt, &st));
+	UNSIGNED_LONGS_EQUAL(2U, next);
+	UNSIGNED_LONGS_EQUAL(page, addr);
+	LONGS_EQUAL(page_level, level);
+	UNSIGNED_LONGS_EQUAL(2UL, cnt);
+	UNSIGNED_LONGS_EQUAL(RMI_OP_MEM_DELEGATED, st);
+
+	CHECK_TRUE(addr_list_peek_next_desc(&list, &next, &addr, &level, &cnt, &st));
+	UNSIGNED_LONGS_EQUAL(4U, next);
+	UNSIGNED_LONGS_EQUAL(block, addr);
+	LONGS_EQUAL(block_level, level);
+	UNSIGNED_LONGS_EQUAL(3UL, cnt);
+	UNSIGNED_LONGS_EQUAL(RMI_OP_MEM_UNDELEGATED, st);
+
+	CHECK_FALSE(addr_list_peek_next_desc(&list, &next, &addr, &level, &cnt, &st));
+	UNSIGNED_LONGS_EQUAL(5U, next);
+	UNSIGNED_LONGS_EQUAL(5U, list.count);
+	UNSIGNED_LONGS_EQUAL(3U, list.cur_idx);
+	MEMCMP_EQUAL(original, descriptors, sizeof(original));
+}
+
+/*
+ * TC13: Peek at the end of an empty list.
+ *
+ * Public APIs tested:
+ *   addr_list_peek_next_desc().
+ *
+ * Aim:
+ *   Verify the end-of-list return value and output parameters.
+ *
+ * Method:
+ *   Peek at index zero of an empty output list with sentinel values in
+ *   each descriptor output.
+ *
+ * Expected results:
+ *   The call returns false, the index stays zero and all sentinels survive.
+ */
+TEST(addr_list_tests, peek_next_desc_empty_list)
+{
+	unsigned long descriptors[1];
+	struct addr_list list;
+	unsigned int next = 0U;
+	unsigned long addr = 1UL, cnt = 2UL, st = 3UL;
+	int level = -1;
+
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ARRAY_SIZE(descriptors));
+	CHECK_FALSE(addr_list_peek_next_desc(&list, &next, &addr, &level, &cnt, &st));
+	UNSIGNED_LONGS_EQUAL(0U, next);
+	UNSIGNED_LONGS_EQUAL(1UL, addr);
+	LONGS_EQUAL(-1, level);
+	UNSIGNED_LONGS_EQUAL(2UL, cnt);
+	UNSIGNED_LONGS_EQUAL(3UL, st);
+}
+
 /* ----------------------------------------------------------------
  * TC_REDUCE_01: Reduce on empty list returns false, list unchanged.
  * ----------------------------------------------------------------

@@ -48,6 +48,15 @@ static bool desc_is_empty(unsigned long desc)
 	return (get_cnt_from_desc(desc) == 0UL);
 }
 
+/* Skip zero-count slots starting at idx. Stop at the first range or at the end. */
+static unsigned int next_nonempty_idx(const struct addr_list *list, unsigned int idx)
+{
+	while ((idx < list->count) && desc_is_empty(list->range_desc[idx])) {
+		idx++;
+	}
+	return idx;
+}
+
 /*
  * Extend the nonempty output range at cur_idx with an adjacent, aligned
  * block of matching size and state. Return true if the block was merged.
@@ -226,7 +235,10 @@ bool addr_list_add_desc(struct addr_list *list, unsigned long desc)
 	return true;
 }
 
-/* Reduces the first memory block from the list and returns its address & size */
+/*
+ * Consume the next input block and report its address, RTT level and state.
+ * The cursor may reach count when the list is exhausted. Return false there.
+ */
 /* cppcheck-suppress misra-c2012-8.7 */
 bool addr_list_reduce_first_block(struct addr_list *list,
 			       unsigned long *block_addr,
@@ -242,23 +254,14 @@ bool addr_list_reduce_first_block(struct addr_list *list,
 	unsigned int cur_idx;
 	unsigned long blk_size;
 
-	if (list->count == 0U) {
-		return false;
-	}
-
-	/* Find the next non-empty `range` descriptor starting from cur_idx */
-	while ((list->cur_idx < list->count) &&
-	       (desc_is_empty(list->range_desc[list->cur_idx]))) {
-		list->cur_idx++;
-	}
-
+	list->cur_idx = next_nonempty_idx(list, list->cur_idx);
+	assert(list->cur_idx <= list->count);
 	if (list->cur_idx == list->count) {
 		/* All `range` descriptors are empty */
 		return false;
 	}
 
 	cur_idx = list->cur_idx;
-	assert(cur_idx < list->count);
 	blk_size = desc_blk_size(list->range_desc[cur_idx]);
 
 	*block_addr = get_addr_from_desc(list->range_desc[cur_idx]);
@@ -275,9 +278,8 @@ bool addr_list_reduce_first_block(struct addr_list *list,
 }
 
 /*
- * Reduces the entire contiguous block from the list and returns
- * its base address and total size in bytes.
- * The list must contain at most one range descriptor.
+ * Consume the input list's sole nonempty range and report its base address,
+ * total size in bytes and state. Return false if all slots are empty.
  */
 /* cppcheck-suppress misra-c2012-8.7 */
 bool addr_list_reduce_contig_block(struct addr_list *list,
@@ -294,22 +296,15 @@ bool addr_list_reduce_contig_block(struct addr_list *list,
 	assert(st != NULL);
 	assert(list->type == LIST_TYPE_INPUT);
 
-	/* Find the first non-empty range descriptor */
-	unsigned int idx = 0U;
+	unsigned int idx = next_nonempty_idx(list, 0U);
 
-	while ((idx < list->count) &&
-	       (desc_is_empty(list->range_desc[idx]))) {
-		idx++;
-	}
-
+	assert(idx <= list->count);
 	if (idx == list->count) {
 		return false;
 	}
 
 	/* Assert that no further non-empty entry exists */
-	for (unsigned int j = idx + 1U; j < list->count; j++) {
-		assert(desc_is_empty(list->range_desc[j]));
-	}
+	assert(next_nonempty_idx(list, idx + 1U) == list->count);
 
 	blk_size = desc_blk_size(list->range_desc[idx]);
 	count = get_cnt_from_desc(list->range_desc[idx]);
@@ -346,6 +341,21 @@ bool addr_list_peek_desc(const struct addr_list *list, unsigned int idx,
 				get_sz_from_desc(list->range_desc[idx]));
 	*cnt = get_cnt_from_desc(list->range_desc[idx]);
 	*st = get_st_from_desc(list->range_desc[idx]);
+	return true;
+}
+
+bool addr_list_peek_next_desc(const struct addr_list *list, unsigned int *next,
+			      unsigned long *base_addr, int *xlat_level,
+			      unsigned long *cnt, unsigned long *st)
+{
+	assert(list != NULL);
+	assert(next != NULL);
+
+	*next = next_nonempty_idx(list, *next);
+	if (!addr_list_peek_desc(list, *next, base_addr, xlat_level, cnt, st)) {
+		return false;
+	}
+	(*next)++;
 	return true;
 }
 

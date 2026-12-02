@@ -105,7 +105,7 @@ bool addr_list_add_desc(struct addr_list *list, unsigned long desc);
 /*
  * Removes the leading memory block from the address list. It returns its
  * address and the RTT level that matches its size.
- * It returns `false` if the list is empty.
+ * It skips zero-count descriptors and returns false when no blocks remain.
  *
  * Args:
  * - list: the address list to consume the block from.
@@ -159,6 +159,15 @@ bool addr_list_reduce_contig_block(struct addr_list *list,
 bool addr_list_peek_desc(const struct addr_list *list, unsigned int idx,
 			 unsigned long *base_addr, int *xlat_level,
 			 unsigned long *cnt, unsigned long *st);
+
+/*
+ * Read the next nonempty descriptor into base_addr, xlat_level, cnt and st.
+ * Start with *next = 0. On success, advance *next past the descriptor.
+ * Return false at the end. The list and its block cursor stay unchanged.
+ */
+bool addr_list_peek_next_desc(const struct addr_list *list, unsigned int *next,
+			      unsigned long *base_addr, int *xlat_level,
+			      unsigned long *cnt, unsigned long *st);
 
 /*
  * Validates the address list `ranges` and returns the total memory described.
