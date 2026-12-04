@@ -7,6 +7,7 @@
 #include <granule.h>
 #include <psmmu.h>
 #include <smmuv3_psmmu.h>
+#include <sro.h>
 #include <sro_context.h>
 #include <sro_smmu.h>
 #include <status.h>

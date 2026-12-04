@@ -256,7 +256,7 @@ static unsigned long tracking_region_fine_descriptors_lock(
 				*state = current;
 				state_valid = true;
 			}
-			if (current == GRANULE_STATE_PARTIAL) {
+			if (granule_state_is_partial(current)) {
 				/* Only the owning SRO can complete this intermediate state. */
 				ret = RMI_BLOCKED;
 				goto out_err;
@@ -359,7 +359,7 @@ static unsigned long tracking_region_coarse_lock(struct tracking_region *tr,
 			return RMI_BUSY;
 		}
 		*state = granule_get_state(&tr->coarse_granule);
-		if (*state == GRANULE_STATE_PARTIAL) {
+		if (granule_state_is_partial(*state)) {
 			/* Only the owning SRO can complete this intermediate state. */
 			granule_unlock(&tr->coarse_granule);
 			return RMI_BLOCKED;

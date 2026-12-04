@@ -20,6 +20,7 @@
 #include <smc-handler.h>
 #include <smc-rmi.h>
 #include <smc.h>
+#include <sro_aux_object.h>
 #include <sro_context.h>
 #include <status.h>
 #include <stdbool.h>
@@ -178,40 +179,17 @@ static void init_vttbr(struct rec *rec, struct rd *rd)
 	}
 }
 
-static void init_rec_regs(struct rec *rec,
-			  struct rmi_rec_params *rec_params,
-			  struct rd *rd)
+/* Initialize the per-plane system registers stored in donated REC AUX memory. */
+static void init_rec_aux_regs(struct rec *rec, struct rd *rd)
 {
-	/* Plane N context is initialized in plane_enter() */
 	void *rec_aux = buffer_rec_aux_granules_map(rec->g_aux, rec->num_rec_aux);
 
 	for (unsigned int i = 0U; i < rec_num_planes(rec); i++) {
 		STRUCT_TYPE sysreg_state *sysregs = REC_GET_SYSREGS_FROM_AUX(rec, i);
 
-		if (i == PLANE_0_ID) {
-			struct rec_plane *plane = rec_plane_0(rec);
-
-			/* Initialize Plane 0 GPRS */
-			for (unsigned int j = 0U; j < REC_CREATE_NR_GPRS; j++) {
-				plane->regs[j] = rec_params->gprs[j];
-			}
-
-			plane->pc = rec_params->pc;
-
-			plane->pstate = SPSR_EL2_MODE_EL1h |
-				  SPSR_EL2_nRW_AARCH64 |
-				  SPSR_EL2_F_BIT |
-				  SPSR_EL2_I_BIT |
-				  SPSR_EL2_A_BIT |
-				  SPSR_EL2_D_BIT;
-		}
-
-		init_rec_sysregs(sysregs, rec_params->mpidr);
+		init_rec_sysregs(sysregs, rec->mpidr);
 	}
-
-	init_common_sysregs(rec, rd);
 	init_vttbr(rec, rd);
-
 	buffer_rec_aux_unmap(rec_aux, rec->num_rec_aux);
 }
 
@@ -359,11 +337,10 @@ static bool rec_mpidr_taken(struct mpidr_rec_map *mpidr_rec_map, unsigned long m
 	return map_mpidr_to_rec(mpidr_rec_map, mpidr) != NULL;
 }
 
-static void rd_add_rec(struct rd *rd, struct rmi_rec_params *p,
+static void rd_add_rec(struct rd *rd, unsigned long mpidr,
 			uintptr_t rec_addr, struct rd_aux *rd_aux)
 {
 	int ret __unused;
-	unsigned long mpidr = p->mpidr;
 	struct rec_map rec_map;
 
 	rec_map.rec = rec_addr;
@@ -375,111 +352,249 @@ static void rd_add_rec(struct rd *rd, struct rmi_rec_params *p,
 }
 
 /*
+ * Begin a REC create or destroy SRO and attach it to the current CPU.
+ * The caller supplies the mapped REC and RD with both locks held; the locks
+ * remain held on return.
+ * On success, increment num_rec_sros to block Realm activation until
+ * sro_rec_release() completes the operation.
+ *
+ * Return RMI_SUCCESS on attachment, RMI_ERROR_REALM if the RD reference count
+ * would overflow during creation, or RMI_BLOCKED/RMI_BUSY for an unfinished SRO.
+ */
+static unsigned long sro_rec_begin(struct granule *g_rec, struct rec *rec,
+				  struct granule *g_rd, struct rd *rd, bool creating)
+{
+	unsigned long ret;
+
+	assert(LOCKED(g_rec) && LOCKED(g_rd));
+
+	if (creating && (granule_refcount_read(g_rd) == REFCOUNT_MAX)) {
+		return RMI_ERROR_REALM;
+	}
+
+	ret = sro_aux_begin(g_rec, &rec->sro,
+		creating ? SMC_RMI_REC_CREATE : SMC_RMI_REC_DESTROY);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+
+	/* Destruction inherits the reference held by the live REC. */
+	if (creating) {
+		atomic_granule_get(g_rd);
+	}
+
+	rec->realm_info.g_rd = g_rd;
+	rd->num_rec_sros++;
+	return RMI_SUCCESS;
+}
+
+/*
+ * Finish the REC SRO and update the parent RD's reference and SRO counts.
+ * Publish the REC if created; otherwise return its granule to DELEGATED.
+ */
+void sro_rec_release(bool created)
+{
+	struct rec *rec = (struct rec *)my_sro_aux_object();
+	struct granule *g_rec = my_sro_aux_object()->g_object;
+	struct granule *g_rd = rec->realm_info.g_rd;
+	struct rd *rd;
+
+	/*
+	 * The RD reference and RESERVED SRO keep both granules stable.
+	 * The helper enforces lock order without a fresh tracking lookup.
+	 */
+	granule_lock_two(g_rd, GRANULE_STATE_RD,
+			 g_rec, GRANULE_STATE_PARTIAL_SRO);
+
+	rd = buffer_granule_map(g_rd, SLOT_RD);
+	assert(rd->num_rec_sros != 0U);
+	rd->num_rec_sros--;
+
+	/* Undo the MPIDR reservation if creation failed or was cancelled. */
+	if (!created && (rec->sro.protocol.init_command == SMC_RMI_REC_CREATE)) {
+		struct rd_aux *rd_aux = buffer_rd_aux_granules_map(rd->aux_granules,
+							       rd->num_rd_aux);
+		int ret __unused;
+
+		/* Release the MPIDR reserved before donation, including on cancellation. */
+		ret = sarray_delete_rec_map(&rd_aux->mpidr_rec_map.rec_map_hnd,
+					   rec->mpidr, NULL);
+		assert(ret == 0);
+		inc_rd_obj_map_epoch(rd);
+		buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
+	}
+	/* Finish the SRO and release the REC granule. */
+	sro_aux_finish(&rec->sro);
+	buffer_unmap(rd);
+	/* A successful creation transfers the reference to the completed REC. */
+	if (!created) {
+		atomic_granule_put_release(g_rd);
+	}
+
+
+	granule_unlock(g_rd);
+	if (created) {
+		granule_unlock_transition(g_rec, GRANULE_STATE_REC);
+	} else {
+		granule_unlock_transition_to_delegated(g_rec);
+	}
+}
+
+/*
  * SRO handle callback for RMI_OP_CONTINUE during RMI_REC_CREATE.
  *
  * This callback is executed after all the necessary memory has been donated.
  * The assigned SRO owns its REC_AUX pages, keeping their fine granules
  * usable during pending tracking transitions. Report the RMI result via @res.
  */
-static void rec_create_continue(unsigned long fid, struct smc_result *res)
+void rec_create_continue(unsigned long fid, struct smc_result *res)
 {
-	struct granule *g_rd;
-	struct granule *g_rec;
-	struct granule *rec_aux_granules[MAX_REC_AUX_GRANULES];
-	struct rec *rec;
+	struct granule *g_rec = my_sro_aux_object()->g_object;
+	struct rec *rec = (struct rec *)my_sro_aux_object();
+	struct granule *g_rd = rec->realm_info.g_rd;
 	struct rd *rd;
-	struct rmi_rec_params rec_params;
-	unsigned long ret;
-	bool ns_access_ok;
-	unsigned int num_rec_aux;
-	unsigned long rd_addr, rec_addr, rec_params_addr;
-	struct sro_context *sro = my_sro_ctx();
-	struct rd_aux *rd_aux = NULL;
+	unsigned long ret = RMI_SUCCESS;
 
-	assert(sro != NULL);
 	assert(fid == SMC_RMI_OP_CONTINUE);
 	(void)fid;
+	assert(my_sro_aux_object()->total_transferred ==
+	       my_sro_aux_object()->requested_aux_granules);
 
-	/* Get the information from the SRO Context */
-	rd_addr = sro->rec_ctx.rd_addr;
-	rec_addr = sro->aux_op_ctx.obj_addr;
-	rec_params_addr = sro->rec_ctx.rec_params_addr;
+	/* The parent reference pins the RD, and the reserved SRO pins the REC. */
+	granule_lock_two(g_rd, GRANULE_STATE_RD,
+			 g_rec, GRANULE_STATE_PARTIAL_SRO);
 
-	/* Ensure all requested aux granules have been transferred */
-	assert(sro->aux_op_ctx.total_transferred ==
-			sro->aux_op_ctx.requested_aux_granules);
-	num_rec_aux = (unsigned int)sro->aux_op_ctx.requested_aux_granules;
+	/* Map the RD granule to access its metadata. */
+	rd = buffer_granule_map(g_rd, SLOT_RD);
+	if (get_rd_state_locked(rd) != REALM_NEW) {
+		ret = RMI_ERROR_REALM;
+		goto out;
+	}
 
-	ns_access_ok = ns_buffer_read_addr(SLOT_NS, rec_params_addr, 0U,
-				      sizeof(rec_params), &rec_params);
+	/* Map the REC granule to access its metadata. */
+	rec = buffer_granule_map(g_rec, SLOT_REC);
+	assert(rec->num_rec_aux == my_sro_aux_object()->requested_aux_granules);
 
-	if (!ns_access_ok) {
-		/*
-		 * The command failed, so request the host to reclaim
-		 * the donated memory and return.
-		 */
-		sro_aux_op_start_reclaim(sro, res,
-					 sro->aux_op_ctx.obj_addr,
-					 false,
-					 RMI_ERROR_INPUT,
-					 sro->aux_op_ctx.total_transferred,
-					 GRANULE_STATE_REC_AUX);
+	/* Initialize the REC's AUX granules based on the requested AUX granules. */
+	for (unsigned int i = 0U; i < rec->num_rec_aux; i++) {
+		unsigned long addr = my_sro_aux_object()->aux_granules_pa[i];
+
+		rec->g_aux[i] = tr_addr_to_granule(addr);
+		assert(rec->g_aux[i] != NULL);
+		assert(granule_unlocked_state(rec->g_aux[i]) == GRANULE_STATE_REC_AUX);
+	}
+
+	/* Only RECs created with the RUNNABLE flag contribute their boot parameters to the RIM. */
+	if (rec->runnable) {
+		struct rmi_rec_params params = {0};
+		struct rec_plane *plane = rec_plane_0(rec);
+
+		params.flags = rec->create_flags;
+		params.pc = plane->pc;
+		for (unsigned int i = 0U; i < REC_CREATE_NR_GPRS; i++) {
+			params.gprs[i] = plane->regs[i];
+		}
+		measurement_rec_params_measure(rd->measurement[RIM_MEASUREMENT_SLOT],
+					       rd->algorithm, &params);
+	}
+
+	rec->create_flags = 0UL;
+
+	rec_aux_granules_init(rec);
+	init_rec_aux_regs(rec, rd);
+	buffer_unmap(rec);
+
+out:
+	buffer_unmap(rd);
+	granule_unlock(g_rec);
+	granule_unlock(g_rd);
+
+	if (ret != RMI_SUCCESS) {
+		sro_aux_start_reclaim(res, ret);
+	} else {
+		res->x[0] = RMI_SUCCESS;
+		assert(res->x[1] == 0UL);
+		assert(res->x[2] == 0UL);
+	}
+}
+
+/* Initialize Plane 0's boot registers from validated creation parameters. */
+static void init_rec_plane_0(struct rec *rec, const struct rmi_rec_params *params)
+{
+	struct rec_plane *plane = rec_plane_0(rec);
+
+	for (unsigned int i = 0U; i < REC_CREATE_NR_GPRS; i++) {
+		plane->regs[i] = params->gprs[i];
+	}
+	plane->pc = params->pc;
+	plane->pstate = SPSR_EL2_MODE_EL1h | SPSR_EL2_nRW_AARCH64 |
+			SPSR_EL2_F_BIT | SPSR_EL2_I_BIT | SPSR_EL2_A_BIT | SPSR_EL2_D_BIT;
+}
+
+/*
+ * Create a REC identified by its address.
+ *
+ * @rd_addr: The address of the parent RD.
+ * @rec_addr: The address of the REC to create.
+ * @rec_params_addr: The address of the REC creation parameters from the Host.
+ * @res: Pointer to the structure to store the result of the operation.
+ *
+ * This function validates the REC creation parameters, locks and maps the RD and REC
+ * granules, checks for MPIDR conflicts, and initializes the REC's state and auxiliary
+ * granules. The caller must check the result in @res to determine success or failure.
+ */
+void smc_rec_create(unsigned long rd_addr,
+		    unsigned long rec_addr,
+		    unsigned long rec_params_addr,
+		    struct smc_result *res)
+{
+	struct granule *g_rd, *g_rec;
+	struct rec *rec;
+	struct rd *rd;
+	struct rd_aux *rd_aux;
+	struct rmi_rec_params rec_params;
+	unsigned long ret;
+
+	/* Validate REC creation parameters from the Host. */
+	if (!GRANULE_ALIGNED(rec_params_addr) ||
+	    !ns_buffer_read_addr(SLOT_NS, rec_params_addr, 0U,
+				 sizeof(rec_params), &rec_params) ||
+	    !rec_mpidr_is_valid(rec_params.mpidr)) {
+		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
 
-	for (unsigned int i = 0U; i < num_rec_aux; i++) {
-		unsigned long addr = sro->aux_op_ctx.aux_granules_pa[i];
-		rec_aux_granules[i] = tr_addr_to_granule(addr);
-
-		/* The granules should have been transitioned during donation */
-		assert(rec_aux_granules[i] != NULL);
-		assert(granule_unlocked_state(rec_aux_granules[i]) == GRANULE_STATE_REC_AUX);
-	}
-
-	ret = tr_find_lock_two_fine_granules(rec_addr,
-				GRANULE_STATE_PARTIAL,
-				&g_rec,
-				rd_addr,
-				GRANULE_STATE_RD,
-				&g_rd);
+	/* Find and lock the RD and REC granules. */
+	ret = tr_find_lock_two_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
+					   rec_addr, GRANULE_STATE_DELEGATED, &g_rec);
 	if (ret != RMI_SUCCESS) {
-		goto out_free_aux;
+		res->x[0] = ret;
+		return;
 	}
 
-	/*
-	 * Check if the maximum supported number of granules
-	 * was already reached
-	 */
-	if (granule_refcount_read(g_rd) == REFCOUNT_MAX) {
-		ret = RMI_ERROR_REALM;
-		goto out_unlock;
-	}
-
+	/* Map the RD granule for access. */
 	rd = buffer_granule_map(g_rd, SLOT_RD);
-	assert(rd != NULL);
-
 	if (get_rd_state_locked(rd) != REALM_NEW) {
 		ret = RMI_ERROR_REALM;
-		goto out_unmap;
+		goto out;
 	}
-	rd_aux = buffer_rd_aux_granules_map(&rd->aux_granules[0],
-						rd->num_rd_aux);
-	assert(rd_aux != NULL);
 
-	if (!rec_mpidr_is_valid(rec_params.mpidr) ||
-	    rec_mpidr_taken(&(rd_aux->mpidr_rec_map), rec_params.mpidr)) {
+	/* Map the RD auxiliary granules for access. */
+	rd_aux = buffer_rd_aux_granules_map(rd->aux_granules, rd->num_rd_aux);
+	/* Check if the requested MPIDR is already taken in the RD auxiliary mapping. */
+	if (rec_mpidr_taken(&rd_aux->mpidr_rec_map, rec_params.mpidr)) {
 		ret = RMI_ERROR_INPUT;
-		goto out_unmap;
+		goto out_aux;
 	}
 
-	/* Verify the auxiliary granule count with rd lock held */
-	if (num_rec_aux != rd->num_rec_aux) {
-		ret = RMI_ERROR_INPUT;
-		goto out_unmap;
-	}
-
+	/* Map the REC granule for access and zero it. */
 	rec = buffer_granule_map_zeroed(g_rec, SLOT_REC);
-	assert(rec != NULL);
+	/* Begin the REC creation process with the SRO. */
+	ret = sro_rec_begin(g_rec, rec, g_rd, rd, true);
+	if (ret != RMI_SUCCESS) {
+		buffer_unmap(rec);
+		goto out_aux;
+	}
 
 	rec->g_rec = g_rec;
 	rec->mpidr = rec_params.mpidr;
@@ -489,12 +604,11 @@ static void rec_create_continue(unsigned long fid, struct smc_result *res)
 	/* REC always boots in PLANE_0_ID plane */
 	rec->active_plane_id = PLANE_0_ID;
 
-	rec->num_rec_aux = num_rec_aux;
-
+	rec->num_rec_aux = rd->num_rec_aux;
+	/* Initialize the REC pending operation to none. */
 	rec_set_pending_op(rec, REC_PENDING_NONE);
 
 	rec->realm_info.primary_s2_ctx = rd->s2_ctx[PRIMARY_S2_CTX_ID];
-	rec->realm_info.g_rd = g_rd;
 	rec->realm_info.pmu_enabled = rd->pmu_enabled;
 	rec->realm_info.cached_rsi_feature_reg0 = get_rsi_feature_register_0(rd);
 	rec->realm_info.pmu_num_ctrs = rd->pmu_num_ctrs;
@@ -504,248 +618,128 @@ static void rec_create_continue(unsigned long fid, struct smc_result *res)
 	rec->realm_info.rtt_s2ap_encoding = rd->rtt_s2ap_encoding;
 	rec->da_enabled = rd->da_enabled;
 
-	/* Copy addresses of auxiliary granules */
-	(void)memcpy((void *)rec->g_aux, (const void *)rec_aux_granules,
-			(size_t)(num_rec_aux * sizeof(struct granule *)));
-
+	rec->create_flags = rec_params.flags;
 	rec->runnable = (rec_params.flags & REC_PARAMS_FLAG_RUNNABLE) != 0UL;
-	if (rec->runnable) {
-		measurement_rec_params_measure(rd->measurement[RIM_MEASUREMENT_SLOT],
-					       rd->algorithm,
-					       &rec_params);
-	}
+	/* Initialize the REC plane 0 and common system registers. */
+	init_rec_plane_0(rec, &rec_params);
+	init_common_sysregs(rec, rd);
 
-	/*
-	 * RD has a lock-free access from RMI_REC_DESTROY, hence increment
-	 * refcount atomically.
-	 */
-	atomic_granule_get(g_rd);
-
-	/*
-	 * Map REC aux granules, initialize aux data and unmap REC aux
-	 * granules.
-	 */
-	rec_aux_granules_init(rec);
-
-	/* Initialize system registers */
-	init_rec_regs(rec, &rec_params, rd);
-
-	rd_add_rec(rd, &rec_params, rec_addr, rd_aux);
+	/* REALM_NEW and num_rec_sros keep this reservation hidden from running RECs. */
+	rd_add_rec(rd, rec->mpidr, rec_addr, rd_aux);
+	sro_aux_init_create(&rec->sro, rd->num_rec_aux, res);
 
 	buffer_unmap(rec);
+	buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
 
-	ret = RMI_SUCCESS;
-
-out_unmap:
-	if (rd_aux != NULL) {
-		buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
-	}
 	buffer_unmap(rd);
-
-out_unlock:
 	granule_unlock(g_rd);
-	if (ret == RMI_SUCCESS) {
-		granule_unlock_transition(g_rec, GRANULE_STATE_REC);
-	} else {
-		granule_unlock(g_rec);
 
-	}
+	granule_unlock_transition(g_rec, GRANULE_STATE_PARTIAL_SRO);
+	res->x[1] = sro_aux_yield();
 
-out_free_aux:
-	if (ret != RMI_SUCCESS) {
-		/*
-		 * The command failed, so request the host to reclaim
-		 * the donated memory and return.
-		 */
-		sro_aux_op_start_reclaim(sro, res,
-					 rec_addr,
-					 false,
-					 ret,
-					 sro->aux_op_ctx.total_transferred,
-					 GRANULE_STATE_REC_AUX);
-	} else {
-		/* Finish the command with SUCCESS */
-		res->x[0] = ret;
-		assert(res->x[2] == 0UL);
-		assert(res->x[1] == 0UL);
-	}
+	return;
+out_aux:
+	buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
+out:
+	buffer_unmap(rd);
+	granule_unlock(g_rec);
+	granule_unlock(g_rd);
+	res->x[0] = ret;
 }
 
-void rec_continue_handler(unsigned long fid, struct smc_result *res)
-{
-	/* List of handlers that can be invoked from here */
-	const sro_handle_cb sro_callbacks[] = {
-		[SRO_OBJ_MEM_RECLAIM] = sro_obj_memory_reclaim,
-		[SRO_OBJ_MEM_DONATE] = sro_obj_memory_donate,
-		[SRO_OBJ_CREATE_CONTINUE] = rec_create_continue,
-		[SRO_OBJ_DESTROY_FINISH] = sro_aux_op_reclaim_finish
-	};
-	struct sro_context *sro = my_sro_ctx();
-
-	assert(sro != NULL);
-	assert((size_t)(sro->aux_op_ctx.cb_id) < ARRAY_SIZE(sro_callbacks));
-
-	sro_callbacks[sro->aux_op_ctx.cb_id](fid, res);
-}
-
-void smc_rec_create(unsigned long rd_addr,
-		    unsigned long rec_addr,
-		    unsigned long rec_params_addr,
-		    struct smc_result *res)
-{
-	struct sro_context *sro;
-	struct granule *gr;
-	unsigned long ret;
-
-	if (!GRANULE_ALIGNED(rec_params_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	ret = tr_find_lock_granule(rec_addr, GRANULE_SIZE,
-				   GRANULE_STATE_DELEGATED, &gr);
-	if (ret != RMI_SUCCESS) {
-		res->x[0] = ret;
-		return;
-	}
-
-	/*
-	 * Reserve an SRO context handle.
-	 * The memory is not required to be contiguous.
-	 * The operaton cannot cancel.
-	 */
-	ret = sro_ctx_reserve(SMC_RMI_REC_CREATE, MAX_REC_AUX_GRANULES * GRANULE_SIZE,
-			      false, false,
-			      SMC_RMI_OP_MEM_DONATE);
-	if (ret != RMI_SUCCESS) {
-		granule_unlock(gr);
-		res->x[0] = ret;
-		return;
-	}
-
-	/* Transition to PARTIAL state while SRO flow is ongoing */
-	granule_unlock_transition(gr, GRANULE_STATE_PARTIAL);
-
-	sro = my_sro_ctx();
-	assert(sro != NULL);
-
-	/*
-	 * The first step of REC_CREATE will be to request memory for
-	 * the aux granules.
-	 */
-	/* Initialize the sro context for the command */
-	sro->rec_ctx.rd_addr = rd_addr;
-	sro->rec_ctx.rec_params_addr = rec_params_addr;
-	sro_aux_op_init_donate(sro, res, rec_addr,
-			       (unsigned long)MAX_REC_AUX_GRANULES,
-			       GRANULE_STATE_REC_AUX);
-}
-
+/*
+ * Destroy a REC identified by its address.
+ *
+ * @rec_addr: The address of the REC to destroy.
+ * @res: Pointer to the structure to store the result of the operation.
+ *
+ * This function locks and maps the REC and its parent RD, performs the
+ * necessary cleanup, and transitions the REC granule to the PARTIAL_SRO state.
+ * The caller must check the result in @res to determine success or failure.
+ */
 void smc_rec_destroy(unsigned long rec_addr, struct smc_result *res)
 {
-	struct granule *g_rec;
-	struct granule *g_rd;
+	struct granule *g_rec, *g_rd;
 	struct rec *rec;
 	struct rd *rd;
 	struct rd_aux *rd_aux;
-	struct sro_context *sro;
-	unsigned long mpidr;
-	int map_ret __unused;
-	unsigned long ret;
-	unsigned long ctx_reserved;
-
-	/*
-	 * Reserve the context here before any other operation so we return
-	 * error if no contexts available. Otherwise, by reserving the context
-	 * later, we could end up with a partially destroyed REC after its state
-	 * and reference count checks pass but no context is available.
-	 *
-	 * The memory operation is not required to be contiguous.
-	 * The operation cannot be cancelled.
-	 */
-	ctx_reserved = sro_ctx_reserve(SMC_RMI_REC_DESTROY, 0UL, false, false,
-				      SMC_RMI_OP_MEM_RECLAIM);
-	if (ctx_reserved != RMI_SUCCESS) {
-		res->x[0] = ctx_reserved;
-		return;
-	}
+	int ret __unused;
+	unsigned long rd_addr, status;
 
 	/* REC should not be destroyed if refcount != 0 */
-	ret = tr_find_lock_granule(rec_addr, GRANULE_SIZE,
+	status = tr_find_lock_granule(rec_addr, GRANULE_SIZE,
 				  GRANULE_STATE_REC, &g_rec);
-	if (ret != RMI_SUCCESS) {
-		sro_ctx_release();
-		res->x[0] = ret;
+	if (status != RMI_SUCCESS) {
+		res->x[0] = status;
 		return;
 	}
+
+	/* Check if the REC has a non-zero reference count */
 	if (granule_refcount_read_acquire(g_rec) != 0U) {
 		granule_unlock(g_rec);
-		sro_ctx_release();
 		res->x[0] = RMI_ERROR_REC;
 		return;
 	}
 
 	rec = buffer_granule_map(g_rec, SLOT_REC);
-	assert(rec != NULL);
-
-	g_rd = rec->realm_info.g_rd;
-	mpidr = rec->mpidr;
-
-	/* Clean up the attestation app spawned by the REC */
-	(void)attest_app_delete(&rec->attest_app_data);
-
-	/* Memory to reclaim */
-	sro = my_sro_ctx();
-	assert(sro != NULL);
-
-	unsigned long num_rec_aux = rec->num_rec_aux;
-
-	for (unsigned int i = 0U; i < num_rec_aux; i++) {
-		sro->aux_op_ctx.aux_granules_pa[i] = tr_granule_addr(rec->g_aux[i]);
-	}
+	rd_addr = tr_granule_addr(rec->realm_info.g_rd);
 
 	buffer_unmap(rec);
-
-	granule_unlock_transition(g_rec, GRANULE_STATE_PARTIAL);
+	granule_unlock(g_rec);
 
 	/*
-	 * REC is now unlocked, but the RD refcount for it is still held. So we
-	 * can be sure that the RD we are locking here is the same that
-	 * the REC was created in.
+	 * The REC refcount is visible to PSCI as execution state. Keep only
+	 * the parent PA across the unlock and look up both granules afresh.
 	 */
-	granule_lock(g_rd, GRANULE_STATE_RD);
+	status = tr_find_lock_two_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
+					       rec_addr, GRANULE_STATE_REC, &g_rec);
+	if (status != RMI_SUCCESS) {
+		res->x[0] = status;
+		return;
+	}
+
+	/* REC_ENTER or another lifecycle operation may have won the race. */
+	if (granule_refcount_read_acquire(g_rec) != 0U) {
+		status = RMI_ERROR_REC;
+		goto out_unlock;
+	}
+	rec = buffer_granule_map(g_rec, SLOT_REC);
+	if (rec->realm_info.g_rd != g_rd) {
+		status = RMI_ERROR_INPUT;
+		goto out_unmap_rec;
+	}
 	rd = buffer_granule_map(g_rd, SLOT_RD);
-	assert(rd != NULL);
+	status = sro_rec_begin(g_rec, rec, g_rd, rd, false);
+	if (status != RMI_SUCCESS) {
+		buffer_unmap(rd);
+		goto out_unmap_rec;
+	}
 
-	rd_aux = buffer_rd_aux_granules_map(
-		&rd->aux_granules[0], rd->num_rd_aux);
-	assert(rd_aux != NULL);
-
-	/* NOLINTNEXTLINE(clang-analyzer-deadcode.DeadStores) */
-	map_ret = sarray_delete_rec_map(&rd_aux->mpidr_rec_map.rec_map_hnd,
-					mpidr, NULL);
-	assert(map_ret == 0);
-
+	/* Perform REC-specific cleanup, including deleting the attestation app and auxiliary data. */
+	(void)attest_app_delete(&rec->attest_app_data);
+	sro_aux_init_destroy(&rec->sro, rec->g_aux, rec->num_rec_aux, res);
+	rd_aux = buffer_rd_aux_granules_map(rd->aux_granules, rd->num_rd_aux);
+	ret = sarray_delete_rec_map(&rd_aux->mpidr_rec_map.rec_map_hnd,
+				   rec->mpidr, NULL);
+	assert(ret == 0);
 	inc_rd_obj_map_epoch(rd);
+
 	buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
 	buffer_unmap(rd);
+	buffer_unmap(rec);
+
 	granule_unlock(g_rd);
+	granule_unlock_transition(g_rec, GRANULE_STATE_PARTIAL_SRO);
 
-	/*
-	 * Decrement refcount. The refcount should be balanced before
-	 * RMI_REC_DESTROY returns, and until this occurs a transient
-	 * over-estimate of the refcount (in-between the unlock and decreasing
-	 * the refcount) is legitimate.
-	 * We use release semantic here to match acquire semantic for refcount
-	 * in RMI_REALM_DESTROY.
-	 */
-	atomic_granule_put_release(g_rd);
+	res->x[1] = sro_aux_yield();
+	return;
 
-	sro_aux_op_start_reclaim(sro, res,
-				 rec_addr,
-				 true,
-				 RMI_SUCCESS, num_rec_aux,
-				 GRANULE_STATE_REC_AUX);
+out_unmap_rec:
+	buffer_unmap(rec);
+out_unlock:
+	granule_unlock(g_rec);
+	granule_unlock(g_rd);
+	res->x[0] = status;
 }
 
 /*

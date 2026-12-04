@@ -153,6 +153,7 @@ unsigned long host_util_get_dev_granule_base(void);
 void *host_util_slot_map(unsigned int slot, unsigned long addr);
 void host_util_slot_unmap(void *buf);
 unsigned int host_util_buf_to_slot(void *buf);
+void host_util_slot_switch(unsigned int cpuid);
 void host_util_slot_reset(void);
 
 /*

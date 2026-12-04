@@ -1189,10 +1189,10 @@ rtt_unmap_run(struct granule *g_rd, struct rd *rd,
 	enum rtt_unmap_flavor flavor;
 
 	assert(sro != NULL);
-	assert((sro->init_command == SMC_RMI_RTT_DATA_UNMAP) ||
-	       (sro->init_command == SMC_RMI_RTT_UNPROT_UNMAP) ||
-	       (sro->init_command == SMC_RMI_RTT_DEV_UNMAP));
-	flavor = rtt_unmap_flavor_from_fid(sro->init_command);
+	assert((sro->protocol.init_command == SMC_RMI_RTT_DATA_UNMAP) ||
+	       (sro->protocol.init_command == SMC_RMI_RTT_UNPROT_UNMAP) ||
+	       (sro->protocol.init_command == SMC_RMI_RTT_DEV_UNMAP));
+	flavor = rtt_unmap_flavor_from_fid(sro->protocol.init_command);
 
 	s2_ctx = rd->s2_ctx[PRIMARY_S2_CTX_ID];
 
@@ -1330,12 +1330,12 @@ void rtt_unmap_continue_handler(unsigned long fid,
 
 	assert(sro != NULL);
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert((sro->init_command == SMC_RMI_RTT_DATA_UNMAP) ||
-	       (sro->init_command == SMC_RMI_RTT_UNPROT_UNMAP) ||
-	       (sro->init_command == SMC_RMI_RTT_DEV_UNMAP));
+	assert((sro->protocol.init_command == SMC_RMI_RTT_DATA_UNMAP) ||
+	       (sro->protocol.init_command == SMC_RMI_RTT_UNPROT_UNMAP) ||
+	       (sro->protocol.init_command == SMC_RMI_RTT_DEV_UNMAP));
 	(void)fid;
 
-	flavor = rtt_unmap_flavor_from_fid(sro->init_command);
+	flavor = rtt_unmap_flavor_from_fid(sro->protocol.init_command);
 
 	ctx = &sro->unmap_ctx;
 	assert(ctx->g_llt != NULL);
@@ -1543,7 +1543,7 @@ void smc_rtt_data_unmap(unsigned long rd_addr,
 		max_count = (unsigned int)ADDR_LIST_MAX_RANGES;
 		break;
 	}
-	addr_list_init(&sro->addr_list, LIST_TYPE_OUTPUT, max_count);
+	addr_list_init(&sro->addr_list, sro->range_desc, LIST_TYPE_OUTPUT, max_count);
 
 
 	step = rtt_unmap_run(g_rd, rd, ctx, top, &sro->addr_list, res);
@@ -1673,7 +1673,7 @@ void smc_rtt_unprot_unmap(unsigned long rd_addr,
 		max_count = (unsigned int)ADDR_LIST_MAX_RANGES;
 		break;
 	}
-	addr_list_init(&sro->addr_list, LIST_TYPE_OUTPUT, max_count);
+	addr_list_init(&sro->addr_list, sro->range_desc, LIST_TYPE_OUTPUT, max_count);
 
 	step = rtt_unmap_run(g_rd, rd, ctx, top, &sro->addr_list, res);
 
@@ -1692,7 +1692,7 @@ void smc_rtt_unprot_unmap(unsigned long rd_addr,
  *
  * Mirrors smc_rtt_data_unmap, sharing the same yieldable sweep /
  * drain / clear pipeline via rtt_unmap_run(); the DEV flavor is
- * selected from sro->init_command. The drain phase first invalidates
+ * selected from sro->protocol.init_command. The drain phase first invalidates
  * the stamped stage-2 / SMMU mappings entry-by-entry with cooperative
  * IRQ checks, then transitions every freed dev_granule from MAPPED to
  * DELEGATED, also yieldably. On a pending IRQ, including while waiting for
@@ -1807,7 +1807,7 @@ void smc_rtt_dev_unmap(unsigned long rd_addr,
 		max_count = (unsigned int)ADDR_LIST_MAX_RANGES;
 		break;
 	}
-	addr_list_init(&sro->addr_list, LIST_TYPE_OUTPUT, max_count);
+	addr_list_init(&sro->addr_list, sro->range_desc, LIST_TYPE_OUTPUT, max_count);
 
 	step = rtt_unmap_run(g_rd, rd, ctx, top, &sro->addr_list, res);
 

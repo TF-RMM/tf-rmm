@@ -73,12 +73,12 @@ static unsigned long level_to_sz(unsigned long rtt_level)
 }
 
 /*
- * Helper: verify that all range_desc entries in [from, ADDR_LIST_MAX_RANGES)
+ * Helper: verify that all range_desc entries in [from, max_count)
  * are zero.
  */
 static void check_descs_zero(struct addr_list *list, unsigned long from)
 {
-	for (unsigned long i = from; i < ADDR_LIST_MAX_RANGES; i++) {
+	for (unsigned long i = from; i < list->max_count; i++) {
 		UNSIGNED_LONGS_EQUAL_TEXT(0UL, list->range_desc[i],
 			"Expected zero descriptor");
 	}
@@ -132,12 +132,13 @@ TEST_GROUP(addr_list_tests) {
  */
 TEST(addr_list_tests, init_input_list)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 
 	/* Poison the struct first so we can verify init clears it */
 	(void)memset(&list, 0xFF, sizeof(list));
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_is_empty(&list));
 	UNSIGNED_LONGS_EQUAL(LIST_TYPE_INPUT, list.type);
@@ -151,16 +152,54 @@ TEST(addr_list_tests, init_input_list)
  */
 TEST(addr_list_tests, init_output_list)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 
 	(void)memset(&list, 0xFF, sizeof(list));
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_is_empty(&list));
 	UNSIGNED_LONGS_EQUAL(LIST_TYPE_OUTPUT, list.type);
 	UNSIGNED_LONGS_EQUAL(0UL, list.count);
 	check_descs_zero(&list, 0);
+}
+
+/* ----------------------------------------------------------------
+ * TC_INIT_03: Bounded descriptor storage preserves adjacent owner fields.
+ *
+ * Verify output and input initialization clear the two-entry descriptor
+ * array without changing adjacent sentinels. Reject a third non-contiguous
+ * block while preserving the list count and sentinels.
+ * ----------------------------------------------------------------
+ */
+TEST(addr_list_tests, bounded_storage_preserves_adjacent_owner_fields)
+{
+	struct {
+		unsigned long before;
+		unsigned long descriptors[2];
+		unsigned long after;
+	} storage;
+	struct addr_list list;
+	const unsigned long sentinel = 0x5a5a5a5a5a5a5a5aUL;
+
+	storage.before = sentinel;
+	storage.after = sentinel;
+	(void)memset(storage.descriptors, 0xff, sizeof(storage.descriptors));
+	addr_list_init(&list, storage.descriptors, LIST_TYPE_OUTPUT,
+		       ARRAY_SIZE(storage.descriptors));
+	check_descs_zero(&list, 0UL);
+	CHECK_TRUE(addr_list_add_block(&list, 0UL, 3, RMI_OP_MEM_DELEGATED));
+	CHECK_TRUE(addr_list_add_block(&list, 2UL * GRANULE_SIZE, 3, RMI_OP_MEM_DELEGATED));
+	CHECK_FALSE(addr_list_add_block(&list, 4UL * GRANULE_SIZE, 3, RMI_OP_MEM_DELEGATED));
+	UNSIGNED_LONGS_EQUAL(sentinel, storage.before);
+	UNSIGNED_LONGS_EQUAL(sentinel, storage.after);
+	UNSIGNED_LONGS_EQUAL(2UL, list.count);
+	addr_list_init(&list, storage.descriptors, LIST_TYPE_INPUT,
+		       ARRAY_SIZE(storage.descriptors));
+	check_descs_zero(&list, 0UL);
+	UNSIGNED_LONGS_EQUAL(sentinel, storage.before);
+	UNSIGNED_LONGS_EQUAL(sentinel, storage.after);
 }
 
 /* ================================================================
@@ -175,12 +214,13 @@ TEST(addr_list_tests, init_output_list)
  */
 TEST(addr_list_tests, add_block_first_entry)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
 	uintptr_t addr = rand_aligned_addr(rtt_level);
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	bool ret = addr_list_add_block(&list, addr, rtt_level, st);
 
@@ -201,6 +241,7 @@ TEST(addr_list_tests, add_block_first_entry)
  */
 TEST(addr_list_tests, add_block_misaligned_addr)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -209,7 +250,7 @@ TEST(addr_list_tests, add_block_misaligned_addr)
 						blk_size - 1UL);
 	uintptr_t addr = rand_aligned_addr(rtt_level) + misalign;
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	bool ret = addr_list_add_block(&list, addr, rtt_level, st);
 
@@ -226,6 +267,7 @@ TEST(addr_list_tests, add_block_misaligned_addr)
  */
 TEST(addr_list_tests, add_block_append_to_range)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -233,7 +275,7 @@ TEST(addr_list_tests, add_block_append_to_range)
 	uintptr_t addr0 = rand_aligned_addr(rtt_level);
 	uintptr_t addr1 = addr0 + blk_size; /* contiguous, after addr0 */
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_add_block(&list, addr0, rtt_level, st));
 	CHECK_TRUE(addr_list_add_block(&list, addr1, rtt_level, st));
@@ -250,6 +292,7 @@ TEST(addr_list_tests, add_block_append_to_range)
  */
 TEST(addr_list_tests, add_block_prepend_to_range)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -257,7 +300,7 @@ TEST(addr_list_tests, add_block_prepend_to_range)
 	uintptr_t addr0 = rand_aligned_addr(rtt_level);
 	uintptr_t addr1 = addr0 + blk_size;
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	/* Add second (higher) address first, then prepend */
 	CHECK_TRUE(addr_list_add_block(&list, addr1, rtt_level, st));
@@ -275,6 +318,7 @@ TEST(addr_list_tests, add_block_prepend_to_range)
  */
 TEST(addr_list_tests, add_block_non_contiguous_creates_new_desc)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -283,7 +327,7 @@ TEST(addr_list_tests, add_block_non_contiguous_creates_new_desc)
 	/* Ensure a gap of at least 2 blocks */
 	uintptr_t addr1 = round_up(addr0 + blk_size * 10UL, blk_size);
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_add_block(&list, addr0, rtt_level, st));
 	CHECK_TRUE(addr_list_add_block(&list, addr1, rtt_level, st));
@@ -300,6 +344,7 @@ TEST(addr_list_tests, add_block_non_contiguous_creates_new_desc)
  */
 TEST(addr_list_tests, add_block_different_blk_size_no_merge)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t addr_l3 = tr_granule_addr(60U);
@@ -307,7 +352,7 @@ TEST(addr_list_tests, add_block_different_blk_size_no_merge)
 	uintptr_t addr_l2 = round_up(tr_granule_addr(70U), l2_size);
 	unsigned long l2_level = (unsigned long)XLAT_TABLE_LEVEL_MAX - 1UL;
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_add_block(&list, addr_l3,
 			(unsigned long)XLAT_TABLE_LEVEL_MAX, st));
@@ -326,13 +371,14 @@ TEST(addr_list_tests, add_block_different_blk_size_no_merge)
  */
 TEST(addr_list_tests, add_block_different_state_no_merge)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long blk_size = XLAT_BLOCK_SIZE(rtt_level);
 	uintptr_t addr0 = rand_aligned_addr(rtt_level);
 	uintptr_t addr1 = addr0 + blk_size; /* contiguous */
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_add_block(&list, addr0, rtt_level,
 			RMI_OP_MEM_DELEGATED));
@@ -353,12 +399,13 @@ TEST(addr_list_tests, add_block_different_state_no_merge)
  */
 TEST(addr_list_tests, add_block_max_count_overflow_creates_new_desc)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long max_cnt = (1UL << RMI_ADDR_RDESC_4K_CNT_WIDTH) - 1UL;
 	unsigned long st = rand_state();
 	uintptr_t base = tr_granule_addr(100U);
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	for (unsigned long i = 0; i < max_cnt; i++) {
 		CHECK_TRUE(addr_list_add_block(&list,
@@ -385,11 +432,12 @@ TEST(addr_list_tests, add_block_max_count_overflow_creates_new_desc)
  */
 TEST(addr_list_tests, add_block_list_full)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base = tr_granule_addr(100U);
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	/* Add non-contiguous blocks to fill all descriptors */
 	for (unsigned long i = 0; i < ADDR_LIST_MAX_RANGES; i++) {
@@ -420,6 +468,7 @@ TEST(addr_list_tests, add_block_list_full)
  */
 TEST(addr_list_tests, add_block_merge_with_second_descriptor)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -428,7 +477,7 @@ TEST(addr_list_tests, add_block_merge_with_second_descriptor)
 	/* Ensure a gap so two separate descriptors are created */
 	uintptr_t addr1 = round_up(addr0 + blk_size * 10UL, blk_size);
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_add_block(&list, addr0, rtt_level, st));
 	CHECK_TRUE(addr_list_add_block(&list, addr1, rtt_level, st));
@@ -447,6 +496,7 @@ TEST(addr_list_tests, add_block_merge_with_second_descriptor)
 
 TEST(addr_list_tests, sort_by_addr_orders_output_descriptors)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = (unsigned long)XLAT_TABLE_LEVEL_MAX;
 	unsigned long st = RMI_OP_MEM_DELEGATED;
@@ -454,7 +504,7 @@ TEST(addr_list_tests, sort_by_addr_orders_output_descriptors)
 	uintptr_t addr1 = tr_granule_addr(200U);
 	uintptr_t addr2 = tr_granule_addr(300U);
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 
 	CHECK_TRUE(addr_list_add_block(&list, addr2, rtt_level, st));
 	CHECK_TRUE(addr_list_add_block(&list, addr0, rtt_level, st));
@@ -479,6 +529,7 @@ TEST(addr_list_tests, sort_by_addr_orders_output_descriptors)
 
 TEST(addr_list_tests, add_desc_input_list_decodes_descriptor)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = (unsigned long)XLAT_TABLE_LEVEL_MAX - 1UL;
 	unsigned long blk_size = XLAT_BLOCK_SIZE(rtt_level);
@@ -490,7 +541,7 @@ TEST(addr_list_tests, add_desc_input_list_decodes_descriptor)
 	       INPLACE(RMI_ADDR_RDESC_4K_ADDR, base >> GRANULE_SHIFT) |
 	       INPLACE(RMI_ADDR_RDESC_4K_ST, RMI_OP_MEM_UNDELEGATED);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, 1U);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, 1U);
 	CHECK_TRUE(addr_list_add_desc(&list, desc));
 
 	UNSIGNED_LONGS_EQUAL(1UL, list.count);
@@ -540,6 +591,7 @@ static void build_input_list(struct addr_list *list,
  */
 TEST(addr_list_tests, peek_output_list)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -549,7 +601,7 @@ TEST(addr_list_tests, peek_output_list)
 	unsigned long addr, cnt, out_st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_OUTPUT, ADDR_LIST_MAX_RANGES);
 	CHECK_TRUE(addr_list_add_block(&list, base, rtt_level, st));
 	CHECK_TRUE(addr_list_add_block(&list, base + blk_size, rtt_level, st));
 	desc = list.range_desc[0];
@@ -571,6 +623,7 @@ TEST(addr_list_tests, peek_output_list)
  */
 TEST(addr_list_tests, peek_input_list_second_descriptor)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	uintptr_t base0 = tr_granule_addr(700U);
 	unsigned long l2_level = (unsigned long)XLAT_TABLE_LEVEL_MAX - 1UL;
@@ -579,7 +632,7 @@ TEST(addr_list_tests, peek_input_list_second_descriptor)
 	unsigned long addr, cnt, st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base0, 1UL,
 			 (unsigned long)XLAT_TABLE_LEVEL_MAX,
 			 RMI_OP_MEM_DELEGATED);
@@ -602,13 +655,14 @@ TEST(addr_list_tests, peek_input_list_second_descriptor)
  */
 TEST(addr_list_tests, peek_out_of_range)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long addr = 0x1234UL;
 	unsigned long cnt = 0x5678UL;
 	unsigned long st = 0x9abcUL;
 	int level = 0x5;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, tr_granule_addr(800U), 1UL,
 			 (unsigned long)XLAT_TABLE_LEVEL_MAX,
 			 RMI_OP_MEM_DELEGATED);
@@ -629,6 +683,7 @@ TEST(addr_list_tests, peek_out_of_range)
  */
 TEST(addr_list_tests, peek_input_list_preserves_reduce_order)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -638,7 +693,7 @@ TEST(addr_list_tests, peek_input_list_preserves_reduce_order)
 	unsigned long addr, cnt, out_st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, 2UL, rtt_level, st);
 	desc = list.range_desc[0];
 
@@ -667,11 +722,12 @@ TEST(addr_list_tests, peek_input_list_preserves_reduce_order)
  */
 TEST(addr_list_tests, reduce_empty_list)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long addr, st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 
 	bool ret = addr_list_reduce_first_block(&list, &addr, &level, &st);
 	CHECK_FALSE(ret);
@@ -686,6 +742,7 @@ TEST(addr_list_tests, reduce_empty_list)
  */
 TEST(addr_list_tests, reduce_single_block)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -693,7 +750,7 @@ TEST(addr_list_tests, reduce_single_block)
 	unsigned long addr, out_st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, 1UL, rtt_level, st);
 
 	bool ret = addr_list_reduce_first_block(&list, &addr, &level, &out_st);
@@ -722,6 +779,7 @@ TEST(addr_list_tests, reduce_single_block)
  */
 TEST(addr_list_tests, reduce_multiple_blocks)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -732,7 +790,7 @@ TEST(addr_list_tests, reduce_multiple_blocks)
 	unsigned long num_blocks = (unsigned long)test_helpers_get_rand_in_range(
 					2UL, 5UL);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, num_blocks, rtt_level, st);
 
 	for (unsigned long i = 0; i < num_blocks; i++) {
@@ -760,6 +818,7 @@ TEST(addr_list_tests, reduce_multiple_blocks)
  */
 TEST(addr_list_tests, reduce_skip_empty_descriptors)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -769,7 +828,7 @@ TEST(addr_list_tests, reduce_skip_empty_descriptors)
 	unsigned long addr, out_st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 
 	/* Create two non-contiguous descriptors */
 	build_input_list(&list, base0, 1UL, rtt_level, st);
@@ -797,6 +856,7 @@ TEST(addr_list_tests, reduce_skip_empty_descriptors)
  */
 TEST(addr_list_tests, reduce_all_descriptors_empty)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	unsigned long rtt_level = rand_level();
@@ -804,7 +864,7 @@ TEST(addr_list_tests, reduce_all_descriptors_empty)
 	uintptr_t base0 = rand_aligned_addr(rtt_level);
 	uintptr_t base1 = round_up(base0 + blk_size * 10UL, blk_size);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 
 	/* Create two non-contiguous descriptors */
 	build_input_list(&list, base0, 1UL, rtt_level, st);
@@ -834,13 +894,14 @@ TEST(addr_list_tests, reduce_all_descriptors_empty)
  */
 TEST(addr_list_tests, reduce_undelegate_state)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	uintptr_t base = rand_aligned_addr(rtt_level);
 	unsigned long addr, out_st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, 1UL, rtt_level,
 			      RMI_OP_MEM_UNDELEGATED);
 
@@ -866,6 +927,7 @@ TEST(addr_list_tests, reduce_undelegate_state)
  */
 TEST(addr_list_tests, reduce_across_two_descriptors)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rtt_level = rand_level();
 	unsigned long st = rand_state();
@@ -875,7 +937,7 @@ TEST(addr_list_tests, reduce_across_two_descriptors)
 	unsigned long addr, out_st;
 	int level;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 
 	/* First descriptor: 2 contiguous blocks */
 	build_input_list(&list, base0, 2UL, rtt_level, st);
@@ -926,13 +988,14 @@ TEST(addr_list_tests, reduce_across_two_descriptors)
  */
 TEST(addr_list_tests, validate_single_valid_entry)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long rand_cnt = (unsigned long)test_helpers_get_rand_in_range(
 					1UL, 10UL);
 	unsigned long st = rand_state();
 	uintptr_t base = tr_granule_addr(500U);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, rand_cnt,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 
@@ -948,10 +1011,11 @@ TEST(addr_list_tests, validate_single_valid_entry)
  */
 TEST(addr_list_tests, validate_zero_count)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 
 	unsigned long total_mem = 0UL;
 	bool ret = addr_list_validate(&list, false, &total_mem, st);
@@ -965,9 +1029,10 @@ TEST(addr_list_tests, validate_zero_count)
  */
 ASSERT_TEST(addr_list_tests, validate_count_exceeds_max)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	list.count = ADDR_LIST_MAX_RANGES + 1UL;
 
 	unsigned long total_mem = 0UL;
@@ -984,6 +1049,7 @@ ASSERT_TEST(addr_list_tests, validate_count_exceeds_max)
  */
 TEST(addr_list_tests, validate_unaligned_base_addr)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	unsigned long l2_level = (unsigned long)XLAT_TABLE_LEVEL_MAX - 1UL;
@@ -994,7 +1060,7 @@ TEST(addr_list_tests, validate_unaligned_base_addr)
 	uintptr_t aligned = round_up(base, l2_size);
 	base = aligned + GRANULE_SIZE;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, 1UL, l2_level, st);
 
 	unsigned long total_mem = 0UL;
@@ -1008,10 +1074,11 @@ TEST(addr_list_tests, validate_unaligned_base_addr)
  */
 TEST(addr_list_tests, validate_wrong_state)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	uintptr_t base = rand_aligned_addr((unsigned long)XLAT_TABLE_LEVEL_MAX);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, 1UL,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX,
 			      RMI_OP_MEM_UNDELEGATED);
@@ -1029,13 +1096,14 @@ TEST(addr_list_tests, validate_wrong_state)
  */
 TEST(addr_list_tests, validate_total_mem_calculation)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base = rand_aligned_addr((unsigned long)XLAT_TABLE_LEVEL_MAX);
 	unsigned long rand_cnt = (unsigned long)test_helpers_get_rand_in_range(
 					2UL, 20UL);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, rand_cnt,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 
@@ -1051,12 +1119,13 @@ TEST(addr_list_tests, validate_total_mem_calculation)
  */
 TEST(addr_list_tests, validate_contig_two_valid_entries)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base0 = tr_granule_addr(540U);
 	uintptr_t base1 = tr_granule_addr(550U);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base0, 1UL,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 	build_input_list(&list, base1, 1UL,
@@ -1073,12 +1142,13 @@ TEST(addr_list_tests, validate_contig_two_valid_entries)
  */
 TEST(addr_list_tests, validate_contig_non_power_of_two)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base = tr_granule_addr(560U);
 
 	/* 3 × 4KB = 12KB, not a power of 2 */
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, 3UL,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 
@@ -1093,6 +1163,7 @@ TEST(addr_list_tests, validate_contig_non_power_of_two)
  */
 TEST(addr_list_tests, validate_contig_addr_not_aligned_to_total)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	unsigned long cnt = 2UL;
@@ -1103,7 +1174,7 @@ TEST(addr_list_tests, validate_contig_addr_not_aligned_to_total)
 	uintptr_t aligned = round_up(pool, total);
 	uintptr_t base = aligned + GRANULE_SIZE;
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, cnt,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 
@@ -1118,6 +1189,7 @@ TEST(addr_list_tests, validate_contig_addr_not_aligned_to_total)
  */
 TEST(addr_list_tests, validate_contig_happy_path)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	unsigned long cnt = 2UL;
@@ -1126,7 +1198,7 @@ TEST(addr_list_tests, validate_contig_happy_path)
 	uintptr_t pool = tr_granule_addr(580U);
 	uintptr_t base = round_up(pool, total);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, cnt,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 
@@ -1145,12 +1217,13 @@ TEST(addr_list_tests, validate_contig_happy_path)
  */
 TEST(addr_list_tests, validate_skips_zero_count_entries)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base0 = tr_granule_addr(590U);
 	uintptr_t base1 = tr_granule_addr(600U);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base0, 1UL,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 	build_input_list(&list, base1, 1UL,
@@ -1176,13 +1249,14 @@ TEST(addr_list_tests, validate_skips_zero_count_entries)
  */
 TEST(addr_list_tests, validate_total_equals_req_mem)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base = tr_granule_addr(610U);
 	unsigned long rand_cnt = (unsigned long)test_helpers_get_rand_in_range(
 					1UL, 15UL);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, rand_cnt,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 
@@ -1198,12 +1272,13 @@ TEST(addr_list_tests, validate_total_equals_req_mem)
  */
 TEST(addr_list_tests, validate_multi_desc_within_req_mem)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base0 = tr_granule_addr(620U);
 	uintptr_t base1 = tr_granule_addr(640U);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base0, 1UL,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 	build_input_list(&list, base1, 1UL,
@@ -1221,12 +1296,13 @@ TEST(addr_list_tests, validate_multi_desc_within_req_mem)
  */
 TEST(addr_list_tests, validate_undelegate_state_match)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	uintptr_t base = rand_aligned_addr((unsigned long)XLAT_TABLE_LEVEL_MAX);
 	unsigned long rand_cnt = (unsigned long)test_helpers_get_rand_in_range(
 					1UL, 10UL);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, rand_cnt,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX,
 			      RMI_OP_MEM_UNDELEGATED);
@@ -1247,11 +1323,12 @@ TEST(addr_list_tests, validate_undelegate_state_match)
  */
 TEST(addr_list_tests, validate_contig_all_zero_count)
 {
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
 	struct addr_list list;
 	unsigned long st = rand_state();
 	uintptr_t base = rand_aligned_addr((unsigned long)XLAT_TABLE_LEVEL_MAX);
 
-	addr_list_init(&list, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
+	addr_list_init(&list, descriptors, LIST_TYPE_INPUT, ADDR_LIST_MAX_RANGES);
 	build_input_list(&list, base, 1UL,
 			      (unsigned long)XLAT_TABLE_LEVEL_MAX, st);
 

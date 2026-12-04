@@ -25,6 +25,7 @@
 #include <smc-rmi.h>
 #include <smc-rsi.h>
 #include <smmuv3.h>
+#include <sro_aux_layouts.h>
 #include <sro_context.h>
 #include <tracking_region.h>
 
@@ -260,7 +261,8 @@ uint64_t rmm_main(void)
 	mec_init_state(alloc, alloc_size);
 
 	alloc = glob_data_get_sro_ctx_va(&alloc_size);
-	sro_ctx_init(alloc, alloc_size);
+	sro_ctx_init(alloc, alloc_size, glob_data_get_sro_object_count());
+	sro_aux_layouts_init();
 
 	/* Initialize the NS SIMD context for all CPUs */
 	init_all_cpus_ns_simd_context();

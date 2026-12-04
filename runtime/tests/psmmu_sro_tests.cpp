@@ -505,9 +505,16 @@ TEST(psmmu_sro_tests, st_l2_create_non_delegated_granule)
 	unsigned long *addr_list = (unsigned long *)ns_buf;
 	addr_list[0] = encode_addr_desc(bad_pa, 1UL, RMI_OP_MEM_DELEGATED);
 
+	/* A failed donation must clear both the count and the prior request. */
+	res.x[1] = 1UL;
+	CHECK_TRUE(res.x[2] != 0UL);
 	smc_op_mem_donate(handle, ns_buf, 1UL, &res);
 	rc = unpack_return_code(res.x[0]);
 	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE,
+		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_EQUAL(0UL, res.x[1]);
+	CHECK_EQUAL(0UL, res.x[2]);
 
 	/*
 	 * The L2 donation failed. Since there were no previously
@@ -516,6 +523,7 @@ TEST(psmmu_sro_tests, st_l2_create_non_delegated_granule)
 	 */
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_FALSE(sro_ctx_find(handle));
 }
 
 /* ----------------------------------------------------------------

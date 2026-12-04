@@ -12,15 +12,16 @@
 #include <smc-rmi.h>
 #include <smc.h>
 #include <smmuv3.h>
-#include <sro_aux.h>
+#include <sro_object.h>
 #include <xlat_defs.h>
 
 /*
- * The `sro_context` library manages the storage space for the context of
- * Stateful RMM Operations (SROs).
+ * The `sro` library manages Stateful RMI Operation (SRO) contexts and
+ * the common lifecycle for Object-bound SROs with AUX storage. Contexts
+ * reside in the global pool or in the owning object.
  *
- * Usage:
- * - sro_ctx_reserve(command): Assigns SRO context to the running CPU.
+ * Global pool usage:
+ * - sro_ctx_reserve(command): Assigns a global pool context to the running CPU.
  *                             Called at the start of the handle that initiates
  *                             a stateful operation.
  * - sro_ctx_release(): Called at the end of the handle if the context is not needed.
@@ -31,6 +32,11 @@
  * - my_sro_ctx(): Returns pointer to the SRO context that is assigned to the
  *		   running CPU.
  *
+ * Object-bound SROs with AUX storage keep protocol state in their owning object.
+ * sro_aux_begin() and sro_aux_resume() attach per-CPU pointers to the owner,
+ * which remains mapped until the call yields or finishes.
+ * These Object-bound SROs allocate no global pool entry.
+ *
  * Note that the library is agnostic to the actual content of the objects as
  * the content is very specific to each command (or, to a family of commands).
  */
@@ -40,9 +46,6 @@
  * to host, this should be considerable larger than CPU count.
  */
 #define SRO_CTX_PER_CPU		(10UL)
-
-/* Macro to define an invalid RmiResult value */
-#define SRO_INVALID_RESULT	(~0UL)
 
 /*
  * Total allocation size required for the sro_ctx_pool:
@@ -59,15 +62,6 @@
  *   - SMMUv3 Event queue
  */
 #define SRO_SMMU_RANGES		3U
-
-/*
- * Data structure with the information to continue a REC related operation.
- */
-struct sro_rec_ctx {
-	/* Parameters for REC creation */
-	unsigned long rd_addr;
-	unsigned long rec_params_addr;
-};
 
 /*
  * Data structures with the information to continue a SMMU related operation.
@@ -114,33 +108,6 @@ struct sro_smmu_ctx {
 
 	/* Error condition in case operation fails */
 	unsigned long ret_err;
-};
-
-/* State of an SRO context */
-enum sro_state {
-	/* SRO is available */
-	SRO_STATE_FREE,
-
-	/* SRO is in used by a running RMI handler */
-	SRO_STATE_RESERVED,
-
-	/* SRO is reserved after exit to Host */
-	SRO_STATE_SEALED
-};
-
-/*
- * Data structure with the information to continue a PDEV related operation.
- */
-struct sro_pdev_ctx {
-	/* Parameters for PDEV creation */
-	unsigned long flags;
-	unsigned long hb_base;
-	unsigned long pdev_id;
-	uint16_t routing_id;
-	unsigned long id_index;
-	unsigned int rid_base;
-	unsigned int rid_top;
-	unsigned char hash_algo;
 };
 
 struct granule;
@@ -275,13 +242,6 @@ struct sro_map_ctx {
 	bool rollback;			/* Rollback in progress */
 };
 
-/*
- * Data structure with the information to continue a Realm related operation.
- */
-struct sro_realm_ctx {
-	unsigned long realm_params_addr;
-};
-
 /* PAS transition state for one tracking-metadata page retained across yields. */
 struct sro_tracking_gpi_ctx {
 	struct rmm_el3_gpi_state el3;	/* Current metadata page's EL3 operation. */
@@ -337,68 +297,17 @@ struct sro_granule_undelegate_ctx {
 	bool device;			/* Whether dev_granules are used. */
 };
 
+/* A global pool context stores its payload alongside the shared protocol. */
 struct sro_context {
-	/* State of this context */
-	enum sro_state state;
-
-	/* Initiating RMI command */
-	unsigned long init_command;
-
-	/* SRO Address List for the ongoing operation */
+	struct sro_protocol protocol;
 	struct addr_list addr_list;
-
-	/* Whether the command can be cancelled */
-	bool can_cancel;
-
-	/* Whether the donated memory needs to be contiguous */
-	bool is_contig;
-
-	/* The state of the memory associated with donate or reclaim */
-	unsigned long mem_state;
-
-	/* FID of the expected SRO RMI that should be invoked */
-	unsigned long expected_fid;
-
-	/*
-	 * Amount of memory that the handle needs to transfer.
-	 * This is setup by the ongoing SRO command when the context is created
-	 * and automatically updated by RMI_OP_MEM_DONATE/RMI_OP_MEM_RECLAIM
-	 * to ensure we do not request larger transfers than needed.
-	 */
-	unsigned long transfer_req;
-
-	/*
-	 * Keep a copy of the RmiResult for the current reclaim operation
-	 * in case the copy to NS memory fails and we need to retry.
-	 */
-	unsigned long reclaim_res;
-
-	/* Previous expected FID for the reclaim operation */
-	unsigned long prev_exp_fid;
-
-	/* Flags passed by the caller for continue operation */
-	unsigned long flags;
-
-	/*
-	 * Number of `ranges` allowed on the list if list_type is output
-	 * Else the number of valid `ranges` on the list if list_type is input.
-	 */
-	unsigned long range_desc_count;
-
-	/*
-	 * Common state for aux granule transfer handling
-	 * Only used for memory-transferring RMI Operations.
-	 */
-	struct sro_aux_op_ctx aux_op_ctx;
+	unsigned long range_desc[ADDR_LIST_MAX_RANGES];
 
 	/* Union with a structure for all the possible SRO commands */
 	union {
-		struct sro_rec_ctx rec_ctx;
 		struct sro_smmu_ctx smmu_ctx;
-		struct sro_pdev_ctx pdev_ctx;
 		struct sro_unmap_ctx unmap_ctx;
 		struct sro_map_ctx map_ctx;
-		struct sro_realm_ctx realm_ctx;
 		struct sro_tracking_ctx tracking_ctx;
 		struct sro_granule_delegate_ctx granule_delegate_ctx;
 		struct sro_granule_undelegate_ctx granule_undelegate_ctx;
@@ -465,14 +374,14 @@ static inline unsigned long rmi_op_donate_req_encode(unsigned long size_bytes,
 /*
  * Returns the number of `ranges` entries in the list which can be utilized by the callback.
  */
-static inline unsigned long sro_ctx_range_desc_count(const struct sro_context *sro)
+static inline unsigned long sro_ctx_range_desc_count(const struct sro_protocol *sro)
 {
 	assert(sro != NULL);
 	return sro->range_desc_count;
 }
 
 /*
- * Pool of SRO contexts managed by the sro_context library.
+ * The global pool of SRO contexts managed by the sro library.
  */
 /* cppcheck-suppress misra-c2012-2.4 */
 struct sro_ctx_pool {
@@ -487,19 +396,7 @@ struct sro_ctx_pool {
 };
 
 /*
- * Per_cpu reference to command context that is currently used by the CPU.
- */
-/* cppcheck-suppress misra-c2012-2.4 */
-struct sro_cpu_ctx_ref {
-	/* NULL if no SRO context is assigned to the CPU */
-	struct sro_context *ctx;
-
-	/* The unique identifier of a CPU' SRO context */
-	unsigned int op_handler;
-};
-
-/*
- * Reserve an SRO context for a given command.
+ * Reserve a global pool SRO context for a given command.
  *
  * Args:
  *	- command: Command to associate to the SRO context.
@@ -521,33 +418,42 @@ unsigned long sro_ctx_reserve(unsigned long command, unsigned long xfer,
 			      bool can_cancel, bool is_contig,
 			      unsigned long expected_fid);
 
+/* Detach the CPU from an Object-bound SRO after sealing its protocol state. */
+void sro_ctx_detach_object(void);
+
 /*
  * Release the SRO currently in use by the calling CPU.
  */
 void sro_ctx_release(void);
 
 /*
- * Return whether all SRO contexts are free under the pool lock. The caller
+ * Return whether global pool and Object-bound SROs are all idle. The caller
  * must exclude new RMI calls if it relies on the result remaining true.
  */
 bool sro_ctx_is_idle(void);
 
 /*
- * Seal an SRO context upon exiting to Host.
+ * Seal a global pool SRO context upon exiting to Host.
  */
 unsigned int sro_ctx_seal(void);
 
 /*
  * Locate a given SRO op handle and assign it to the current CPU.
  *
- * Returns true if the SRO op handle is found and not sealed, false otherwise.
+ * Return true if a sealed global pool context is found and reserved.
  */
 bool sro_ctx_find(unsigned long op_handle);
 
 /*
- * Return a pointer to the SRO context currently assigned to the calling CPU.
+ * Return the global pool context assigned to this CPU; invalid for Object-bound SROs.
  */
 struct sro_context *my_sro_ctx(void);
+
+/* Shared protocol for global pool and Object-bound SROs. */
+struct sro_protocol *my_sro_protocol(void);
+
+/* Resolve the current SRO address list. */
+struct addr_list *sro_ctx_addr_list(void);
 
 /*
  * Return the global pool index (handle) of the SRO context currently
@@ -557,28 +463,24 @@ struct sro_context *my_sro_ctx(void);
 unsigned int sro_ctx_my_handle(void);
 
 /*
- * Initialize the sro_context library.
+ * Initialize the sro library.
  *
  * Args:
- *      - va: VA of the memory block allocated for the library.
+ *      - va: VA of the memory block allocated for the global pool.
  *      - sz: Size of the allocated memory block.
+ *      - object_count: Persistent count of unfinished Object-bound SROs.
+ *        The caller initializes it to zero on cold boot and preserves it
+ *        across firmware activation.
  */
-void sro_ctx_init(uintptr_t va, size_t sz);
+void sro_ctx_init(uintptr_t va, size_t sz, unsigned long *object_count);
 
 /*
  * ONLY FOR TEST PURPOSE.
- * Reset all SRO context state for use between persistent-mode fuzzing
- * iterations.  Frees per-CPU references and resets all pool contexts to FREE.
+ * Clear transient references so sro_ctx_init() can rebind persistent data.
+ * The caller must also clear the backing data when discarding operations
+ * between persistent-mode fuzzing iterations.
  */
 void sro_ctx_reset(void);
-
-/*
- * Helper macro that reads the `is_contig` flag of a given sro context
- * passed by reference and returns the contig RMI flag value to be used
- * on an rmiOpMemDonateReq type.
- */
-#define SRO_CONTIG_FLAG(_sro)				\
-	(((_sro)->is_contig) ? RMI_OP_MEM_CONTIG : RMI_OP_MEM_NON_CONTIG)
 
 /*
  * Helper macro that reads the `can_cancel` flag of a given sro context

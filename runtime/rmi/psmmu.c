@@ -497,11 +497,11 @@ void psmmu_create_l2_start(unsigned long fid, struct smc_result *res)
 		 * There is nothing to reclaim, exit command with an error.
 		 */
 		sro->smmu_ctx.cb_id = (unsigned int)SRO_RECLAIM_FINISH;
-		return;
+		res->x[1] = 0UL;
+	} else {
+		/* Setup the callback for the next stage */
+		sro->smmu_ctx.cb_id = (unsigned int)SRO_CREATE_L2_FINISH;
 	}
-
-	/* Setup the callback for the next stage */
-	sro->smmu_ctx.cb_id = (unsigned int)SRO_CREATE_L2_FINISH;
 
 	/* RmiResult with RmiResultDataIncomplete */
 	res->x[0] = pack_return_code_incomplete(

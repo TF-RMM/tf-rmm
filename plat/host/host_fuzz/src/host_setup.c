@@ -61,7 +61,7 @@ static volatile unsigned long g_sro_consumed_entries;
  */
 static unsigned long sro_ctx_handle;
 static unsigned long sro_ctx_donate_req;
-static uintptr_t *sro_ctx_addr_list;
+static uintptr_t *fuzz_sro_addr_list;
 
 static void crash_signal_handler(int sig, siginfo_t *info, void *ctx)
 {
@@ -471,11 +471,14 @@ static void fast_reset(void)
 	/* Cancel any in-progress SRO from the previous iteration */
 	sro_cancel_if_active(&cancel_res);
 
-	/* Reset SRO context pool so sro_ctx_reserve() won't assert */
+	/* Discard all SRO operations before resetting their owning objects. */
 	sro_ctx_reset();
 	uintptr_t sro_va = glob_data_get_sro_ctx_va(&sro_sz);
+	unsigned long *object_count = glob_data_get_sro_object_count();
+
 	memset((void *)sro_va, 0, sro_sz);
-	sro_ctx_init(sro_va, sro_sz);
+	*object_count = 0UL;
+	sro_ctx_init(sro_va, sro_sz, object_count);
 
 	host_util_slot_reset();
 	host_util_pas_reset();
@@ -490,7 +493,7 @@ static void fast_reset(void)
 
 	sro_ctx_handle = 0UL;
 	sro_ctx_donate_req = 0UL;
-	sro_ctx_addr_list = NULL;
+	fuzz_sro_addr_list = NULL;
 
 	/* Reset RSI queue and destroy any live realm coroutine */
 	rsi_queue_reset();
@@ -894,12 +897,12 @@ int execute(unsigned char *buffer, size_t read_res)
 				donate_count = 512UL;
 			}
 
-			if (sro_ctx_addr_list == NULL) {
-				sro_ctx_addr_list = allocate_granule();
-				if (sro_ctx_addr_list == NULL) {
+			if (fuzz_sro_addr_list == NULL) {
+				fuzz_sro_addr_list = allocate_granule();
+				if (fuzz_sro_addr_list == NULL) {
 					break;
 				}
-				memset(sro_ctx_addr_list, 0, GRANULE_SIZE);
+				memset(fuzz_sro_addr_list, 0, GRANULE_SIZE);
 			}
 
 			for (unsigned int i = 0U; i < donate_count; i++) {
@@ -916,7 +919,7 @@ int execute(unsigned char *buffer, size_t read_res)
 					(void *)(aux_addr + GRANULE_SIZE),
 					&res);
 
-				sro_ctx_addr_list[i] = encode_rmi_addr_desc(
+				fuzz_sro_addr_list[i] = encode_rmi_addr_desc(
 					aux_addr, 1UL, RMI_OP_MEM_DELEGATED);
 			}
 
@@ -924,7 +927,7 @@ int execute(unsigned char *buffer, size_t read_res)
 
 			g_sro_phase = "donate";
 			host_rmi_op_mem_donate(sro_ctx_handle,
-					       sro_ctx_addr_list,
+					       fuzz_sro_addr_list,
 					       donate_count,
 					       &sro_ctx_donate_req,
 					       &consumed, &res);
@@ -941,19 +944,19 @@ int execute(unsigned char *buffer, size_t read_res)
 				list_entries = 512UL;
 			}
 
-			if (sro_ctx_addr_list == NULL) {
-				sro_ctx_addr_list = allocate_granule();
-				if (sro_ctx_addr_list == NULL) {
+			if (fuzz_sro_addr_list == NULL) {
+				fuzz_sro_addr_list = allocate_granule();
+				if (fuzz_sro_addr_list == NULL) {
 					break;
 				}
-				memset(sro_ctx_addr_list, 0, GRANULE_SIZE);
+				memset(fuzz_sro_addr_list, 0, GRANULE_SIZE);
 			}
 
 			unsigned long consumed = 0UL;
 
 			g_sro_phase = "reclaim";
 			host_rmi_op_mem_reclaim(sro_ctx_handle,
-						sro_ctx_addr_list,
+						fuzz_sro_addr_list,
 						list_entries,
 						&consumed, &res);
 			g_sro_consumed_entries = consumed;
@@ -967,7 +970,7 @@ int execute(unsigned char *buffer, size_t read_res)
 
 			g_sro_phase = "reclaim_undelegate";
 			for (unsigned int i = 0U; i < consumed; i++) {
-				unsigned long entry = (unsigned long)sro_ctx_addr_list[i];
+				unsigned long entry = (unsigned long)fuzz_sro_addr_list[i];
 				uintptr_t gptr = EXTRACT(RMI_ADDR_RDESC_4K_ADDR,
 							 entry) << GRANULE_SHIFT;
 				unsigned long bcnt = EXTRACT(RMI_ADDR_RDESC_4K_CNT,

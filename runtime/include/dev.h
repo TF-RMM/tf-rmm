@@ -14,6 +14,7 @@
 #include <granule.h>
 #include <sizes.h>
 #include <smc-rmi.h>
+#include <sro_aux_object.h>
 #include <utils_def.h>
 
 /*
@@ -136,12 +137,12 @@ struct pdev_op {
 
 /*
  * PDEV aux granules:
- * idx 0: The granule containing the stream objects associated with this ep_pdev
+ * idx 0: The granule containing stream objects associated with this ep_pdev
  * idx 1..N: pages storing cached VDEV address ranges, where N depends on the
  * requested max_vdevs_order
  * idx after the range pages: app aux pages
  */
-#define PDEV_STREAM_AUX_GRANULE_IDX		0U
+#define PDEV_STREAM_AUX_GRANULE_IDX		U(0)
 #define MAX_PDEV_STREAM_AUX_COUNT		1U
 #define PDEV_VDEV_RANGES_AUX_GRANULE_IDX					\
 		(PDEV_STREAM_AUX_GRANULE_IDX + MAX_PDEV_STREAM_AUX_COUNT)
@@ -157,6 +158,9 @@ COMPILER_ASSERT(MAX_PDEV_APP_AUX_GRANULES ==
  */
 /* NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding) as fields are in logical order */
 struct pdev {
+	/* Common header for PARTIAL_SRO lookup; protected by the object lock. */
+	struct sro_aux_object sro;
+
 	/* Pointer to this granule */
 	struct granule *g_pdev;
 
@@ -220,6 +224,7 @@ struct pdev {
 	/* PDEV or VDEV granule whose operation yielded the DA app, or NULL. */
 	struct granule *da_app_yield_owner;
 };
+COMPILER_ASSERT(offsetof(struct pdev, sro) == 0U);
 COMPILER_ASSERT(sizeof(struct pdev) <= GRANULE_SIZE);
 
 struct vdev_freshness {
@@ -341,5 +346,6 @@ void pdev_stream_granules_unmap_unlock(struct granule *g_streams,
 void pdev_streams_granules_unmap_unlock(
 	struct granule *g_streams,
 	struct pdev_stream (*streams)[RMI_PDEV_STREAM_TYPE_COUNT]);
-void pdev_continue_handler(unsigned long fid, struct smc_result *res);
+void pdev_create_continue_ep(unsigned long fid, struct smc_result *res);
+void sro_pdev_release(bool created);
 #endif /* DEV_H */

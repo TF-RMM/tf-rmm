@@ -82,7 +82,7 @@ static unsigned long map_read_list(unsigned long oaddr_type, unsigned long list_
 				   unsigned long oaddr, struct addr_list *list_out)
 {
 	if (oaddr_type == RMI_ADDR_TYPE_SINGLE) {
-		addr_list_init(list_out, LIST_TYPE_INPUT, 1U);
+		addr_list_init(list_out, list_out->range_desc, LIST_TYPE_INPUT, 1U);
 		if (!addr_list_add_desc(list_out, oaddr)) {
 			return RMI_ERROR_INPUT;
 		}
@@ -106,7 +106,7 @@ static unsigned long map_read_list(unsigned long oaddr_type, unsigned long list_
 		if (list_count == 0UL) {
 			return RMI_ERROR_INPUT;
 		}
-		addr_list_init(list_out, LIST_TYPE_INPUT,
+		addr_list_init(list_out, list_out->range_desc, LIST_TYPE_INPUT,
 			       (unsigned int)list_count);
 		if (!addr_list_copy_from_host(list_out, oaddr,
 					      (unsigned int)list_count)) {
@@ -742,7 +742,8 @@ void smc_rtt_data_map(unsigned long rd_addr,
 		      unsigned long oaddr,
 		      struct smc_result *res)
 {
-	struct addr_list list;
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
+	struct addr_list list = { .range_desc = descriptors };
 	struct granule *g_rd = NULL;
 	struct rd *rd;
 	struct s2tt_context s2_ctx;
@@ -1075,7 +1076,7 @@ void data_map_continue_handler(unsigned long fid,
 
 	assert(sro != NULL);
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert(sro->init_command == SMC_RMI_RTT_DATA_MAP);
+	assert(sro->protocol.init_command == SMC_RMI_RTT_DATA_MAP);
 	(void)fid;
 
 	ctx = &sro->map_ctx;
@@ -1335,7 +1336,8 @@ void smc_rtt_unprot_map(unsigned long rd_addr,
 			unsigned long oaddr,
 			struct smc_result *res)
 {
-	struct addr_list list;
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
+	struct addr_list list = { .range_desc = descriptors };
 	struct granule *g_rd = NULL;
 	struct rd *rd;
 	struct s2tt_context s2_ctx;
@@ -1756,7 +1758,8 @@ void smc_rtt_dev_map(unsigned long rd_addr,
 		     unsigned long oaddr,
 		     struct smc_result *res)
 {
-	struct addr_list list;
+	unsigned long descriptors[ADDR_LIST_MAX_RANGES];
+	struct addr_list list = { .range_desc = descriptors };
 	struct granule *g_rd = NULL;
 	struct granule *g_vdev;
 	struct rd *rd;
@@ -1943,7 +1946,7 @@ void dev_map_continue_handler(unsigned long fid,
 
 	assert(sro != NULL);
 	assert(fid == SMC_RMI_OP_CONTINUE);
-	assert(sro->init_command == SMC_RMI_RTT_DEV_MAP);
+	assert(sro->protocol.init_command == SMC_RMI_RTT_DEV_MAP);
 	(void)fid;
 
 	ctx = &sro->map_ctx;

@@ -162,7 +162,7 @@ static inline bool s2tt_lpa2_enabled(const struct s2tt_context *s2_ctx)
  * deferred invalidation has been issued; the drain-pending bit and
  * the handle are cleared together by s2tte_clear_drain_pending() at
  * the end of the drain. The SRO handle is the index of the owning
- * sro_context in the global SRO pool which is guaranteed unique while
+ * sro_context in the global pool which is guaranteed unique while
  * the SRO is in flight.
  */
 #define S2TTE_SW_DRAIN_PENDING_BIT	(1UL << 32)

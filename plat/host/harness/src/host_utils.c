@@ -71,11 +71,14 @@ static void host_util_init_memfd(void)
 
 /*
  * Common slot buffer implementation using mmap aliasing.
- * Shared by host_build, host_fuzz, and host_test (as fallback).
+ * Shared by host_build, host_fuzz, and host_test (as fallback). Like the real
+ * per-CPU page tables, simulated CPUs share slot VAs but retain independent
+ * mappings. Restore those mappings whenever the harness switches CPUs.
  */
 static unsigned char *host_slot_region;
-static bool host_slot_active[(unsigned int)NR_CPU_SLOTS];
-static unsigned long host_slot_pa[(unsigned int)NR_CPU_SLOTS];
+static bool host_slot_active[MAX_CPUS][NR_CPU_SLOTS];
+static unsigned long host_slot_pa[MAX_CPUS][NR_CPU_SLOTS];
+static unsigned int host_slot_cpuid;
 
 /* PAS is independent of RMM's granule states, including PARTIAL and INTERNAL. */
 static bool host_pas_enabled;
@@ -182,9 +185,9 @@ bool host_util_ns_access_valid(const void *buf, unsigned long size)
 
 		offset %= GRANULE_SIZE;
 		/* Invalid slot use is an RMM bug, not a recoverable GPF. */
-		assert((slot == (unsigned long)SLOT_NS) && host_slot_active[slot]);
+		assert((slot == (unsigned long)SLOT_NS) && host_slot_active[host_slot_cpuid][slot]);
 		assert(size <= (GRANULE_SIZE - offset));
-		addr = host_slot_pa[slot] + offset;
+		addr = host_slot_pa[host_slot_cpuid][slot] + offset;
 	}
 
 	if (!host_pa_range_index(addr, size, &index)) {
@@ -253,24 +256,52 @@ void *host_util_slot_map(unsigned int slot, unsigned long addr)
 		 MAP_FIXED | MAP_SHARED, fd, file_offset);
 	assert(p == (void *)slot_va);
 
-	host_slot_active[slot] = true;
-	host_slot_pa[slot] = addr;
+	host_slot_active[host_slot_cpuid][slot] = true;
+	host_slot_pa[host_slot_cpuid][slot] = addr;
 	return (void *)slot_va;
 }
 
-void host_util_slot_unmap(void *buf)
+static void host_slot_clear(unsigned int slot)
 {
-	unsigned int slot = host_util_buf_to_slot(buf);
-
-	assert(host_slot_active[slot]);
-	host_slot_active[slot] = false;
-
 	void *slot_va = host_slot_region + (size_t)slot * GRANULE_SIZE;
 	void *p __attribute__((unused));
 
 	p = mmap(slot_va, GRANULE_SIZE, PROT_NONE,
 		 MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	assert(p == slot_va);
+}
+
+void host_util_slot_unmap(void *buf)
+{
+	unsigned int slot = host_util_buf_to_slot(buf);
+
+	assert(host_slot_active[host_slot_cpuid][slot]);
+	host_slot_active[host_slot_cpuid][slot] = false;
+	host_slot_clear(slot);
+}
+
+/*
+ * All simulated CPUs share one slot VA range in the host process, but each
+ * CPU has its own slot mappings. On a switch to cpuid, restore its active
+ * mappings and make slots used only by the previous CPU inaccessible.
+ * Otherwise a slot access could reach a page mapped by the previous CPU.
+ */
+void host_util_slot_switch(unsigned int cpuid)
+{
+	unsigned int previous = host_slot_cpuid;
+
+	assert(cpuid < MAX_CPUS);
+	if (cpuid == previous) {
+		return;
+	}
+	host_slot_cpuid = cpuid;
+	for (unsigned int slot = 0U; slot < NR_CPU_SLOTS; slot++) {
+		if (host_slot_active[cpuid][slot]) {
+			(void)host_util_slot_map(slot, host_slot_pa[cpuid][slot]);
+		} else if (host_slot_active[previous][slot]) {
+			host_slot_clear(slot);
+		}
+	}
 }
 
 void host_util_slot_reset(void)

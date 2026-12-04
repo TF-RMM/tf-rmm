@@ -29,10 +29,12 @@ enum list_type {
 
 /*
  * The structure implements the RMI Address List as it is described in the RMM
- * spec. The list may be of zero size and ignore `add` & `copy` requests.
+ * spec. Descriptor storage is supplied separately from retained list metadata.
+ * range_desc is a mapping valid only while the list is being accessed; users
+ * with remappable storage must rebind it before use and clear it before unmap.
  */
 struct addr_list {
-	unsigned long range_desc[ADDR_LIST_MAX_RANGES]; /* List of `ranges` */
+	unsigned long *range_desc; /* Descriptor storage; not owned by this list. */
 	unsigned int count; /* Number of `ranges` in the list */
 	unsigned int cur_idx; /* Current index in the list */
 	unsigned int max_count; /* Cap on number of `ranges` */
@@ -45,6 +47,8 @@ struct addr_list {
  *
  * Args:
  * - list: the address list to initialize.
+ * - range_desc: storage for max_count descriptors. Must not overlap
+ *               list; initialization clears both the metadata and storage.
  * - type: the type of the list (LIST_TYPE_INPUT or LIST_TYPE_OUTPUT).
  * - max_count: cap on the number of `range` descriptors the list will
  *              accept. Must be > 0 and <= ADDR_LIST_MAX_RANGES.
@@ -52,7 +56,8 @@ struct addr_list {
  *              a new descriptor past this cap; in-place merges into an
  *              existing descriptor are unaffected.
  */
-void addr_list_init(struct addr_list *list, enum list_type type,
+void addr_list_init(struct addr_list *list, unsigned long *range_desc,
+		    enum list_type type,
 		    unsigned int max_count);
 
 /*
@@ -195,6 +200,9 @@ bool addr_list_partial_copy_to_host(struct addr_list *list,
 
 /*
  * Copies the address list from NS memory into the list structure.
+ * If the Host supplies more slots than max_count, retain only nonempty
+ * descriptors without changing their encoding. The caller validates the
+ * complete copied list before accepting memory from it.
  *
  * Args:
  * - list: the address list to populate.
@@ -203,7 +211,8 @@ bool addr_list_partial_copy_to_host(struct addr_list *list,
  *
  * Returns:
  * - true if the list is read from NS host successfully.
- * - false if the list cannot be read from NS host.
+ * - false on a Host read fault or more than max_count nonempty descriptors.
+ *   The list may contain a partial copy, which must not be consumed.
  */
 bool addr_list_copy_from_host(struct addr_list *list,
 			      unsigned long ns_list_addr,

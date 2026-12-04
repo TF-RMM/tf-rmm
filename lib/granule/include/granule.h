@@ -68,6 +68,13 @@ static inline unsigned short granule_refcount_read_acquire(struct granule *g)
 	return SCA_READ16_ACQUIRE(&g->descriptor) & REFCOUNT_MASK;
 }
 
+/* Intermediate tracking operations and SRO objects share partial semantics. */
+static inline bool granule_state_is_partial(unsigned char state)
+{
+	return (state == GRANULE_STATE_PARTIAL) ||
+	       (state == GRANULE_STATE_PARTIAL_SRO);
+}
+
 /*
  * Sanity-check unlocked granule invariants.
  * This check is performed just after acquiring the lock and/or just before
@@ -94,6 +101,7 @@ static inline void __granule_assert_unlocked_invariants(struct granule *g,
 		assert(REFCOUNT(g) == 0U);
 		break;
 	case GRANULE_STATE_PARTIAL:
+	case GRANULE_STATE_PARTIAL_SRO:
 		assert(REFCOUNT(g) == 0U);
 		break;
 	case GRANULE_STATE_RD:
@@ -247,6 +255,18 @@ static inline void granule_lock(struct granule *g,
 	__granule_assert_unlocked_invariants(g, expected_state);
 }
 
+/*
+ * Lock two protected fine granules in global state and then PA order.
+ * The caller must keep both distinct granules, their expected states and fine
+ * metadata stable until both locks are held, and respect any locks already held.
+ * RTT, DATA and AUX granules still require their hierarchy and ownership rules.
+ * No tracking-region reader is acquired, so a pending tracking transition does
+ * not prevent locking granules whose representation is pinned by the caller.
+ * Return with both locks held; invalid pointers or states are programming errors.
+ */
+void granule_lock_two(struct granule *g1, unsigned char expected_state1,
+		      struct granule *g2, unsigned char expected_state2);
+
 static inline void granule_unlock(struct granule *g)
 {
 	__granule_assert_unlocked_invariants(g, granule_get_state(g));
@@ -269,7 +289,7 @@ static inline void granule_unlock_transition(struct granule *g,
 	 */
 	assert((new_state != GRANULE_STATE_DELEGATED) ||
 	       (granule_get_state(g) == GRANULE_STATE_NS) ||
-	       (granule_get_state(g) == GRANULE_STATE_PARTIAL));
+	       granule_state_is_partial(granule_get_state(g)));
 
 	__granule_set_state(g, new_state);
 	granule_unlock(g);

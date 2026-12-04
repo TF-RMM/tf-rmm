@@ -9,6 +9,7 @@
 #include <rmm_el3_ifc.h>
 #include <smc-rmi.h>
 #include <smc.h>
+#include <sro.h>
 #include <sro_context.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -445,7 +446,7 @@ static void tracking_sro_donation_next(struct sro_context *sro,
 	struct sro_tracking_ctx *ctx = &sro->tracking_ctx;
 
 	if (!ctx->gpi.pending && (ctx->transferred_pages < ctx->requested_pages)) {
-		tracking_sro_request_donation(sro, res, sro->mem_state, false);
+		tracking_sro_request_donation(sro, res, sro->protocol.mem_state, false);
 	} else {
 		/* NOLINTBEGIN(google-readability-casting) */
 		ctx->callback = ctx->gpi.pending ? (int)TRACKING_SRO_DELEGATE_CONTINUE :
@@ -803,7 +804,7 @@ static void tracking_sro_reclaim(unsigned long fid __unused,
 	assert((sro != NULL) && (fid == SMC_RMI_OP_MEM_RECLAIM));
 	ctx = &sro->tracking_ctx;
 	count = MIN(ctx->requested_pages - ctx->reclaim_page,
-		    sro_ctx_range_desc_count(sro));
+		    sro_ctx_range_desc_count(&sro->protocol));
 	for (unsigned long i = 0UL; i < count; i++) {
 		if (!tracking_sro_reclaim_page(sro, ctx->reclaim_page)) {
 			break;
@@ -835,7 +836,7 @@ static void tracking_sro_finish(unsigned long fid __unused,
 	unsigned long tr_idx __unused;
 
 	assert((sro != NULL) && (fid == SMC_RMI_OP_CONTINUE));
-	assert(sro->init_command == SMC_RMI_GRANULE_TRACKING_SET);
+	assert(sro->protocol.init_command == SMC_RMI_GRANULE_TRACKING_SET);
 	found = tracking_region_set_tracking_find(sro->tracking_ctx.addr,
 						  sro->tracking_ctx.category,
 						  &tr_idx, &tr);
@@ -995,7 +996,7 @@ void tracking_region_set_sro(unsigned long addr,
 		tracking_sro_set_context_init(sro, addr, tr_idx, category, state,
 					      pages, array_mask,
 					      TRACKING_SRO_SET_DONATE);
-		sro->mem_state = RMI_OP_MEM_CONDITIONAL;
+		sro->protocol.mem_state = RMI_OP_MEM_CONDITIONAL;
 		tracking_sro_request_donation(sro, res,
 					      RMI_OP_MEM_CONDITIONAL, true);
 		return;

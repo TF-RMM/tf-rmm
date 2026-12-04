@@ -14,7 +14,7 @@ target_link_libraries(rmm-lib-glob_data
             rmm-lib-granule
             rmm-lib-rmm_el3_ifc
             rmm-lib-smmuv3
-            rmm-lib-sro_context)
+            rmm-lib-sro)
 
 target_include_directories(rmm-lib-glob_data
     PUBLIC "include"

@@ -20,7 +20,9 @@
 #include <smc-handler.h>
 #include <smc-rmi.h>
 #include <smc.h>
+#include <sro_aux_object.h>
 #include <sro_context.h>
+#include <status.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -54,11 +56,13 @@ void smc_realm_activate(unsigned long rd_addr, struct smc_result *res)
 	rd = buffer_granule_map(g_rd, SLOT_RD);
 	assert(rd != NULL);
 
-	if (get_rd_state_locked(rd) == REALM_NEW) {
+	if (get_rd_state_locked(rd) != REALM_NEW) {
+		ret = RMI_ERROR_REALM;
+	} else if (rd->num_rec_sros != 0U) {
+		ret = RMI_BLOCKED;
+	} else {
 		set_rd_state(rd, REALM_ACTIVE);
 		ret = RMI_SUCCESS;
-	} else {
-		ret = RMI_ERROR_REALM;
 	}
 	buffer_unmap(rd);
 
@@ -524,7 +528,6 @@ static void revert_sl_rtts(unsigned long *rtt_base,
 	}
 }
 
-
 /*
  * Acquire delegated root tables and transition them to RTT for this creation
  * context. Return the RMI status, rolling back its owned prefix on failure.
@@ -645,21 +648,21 @@ static void init_obj_map(struct rd_aux *rd_aux)
 
 static void rd_init_aux_granules(struct rd *rd)
 {
-	struct rd_aux *rd_aux = buffer_rd_aux_granules_map_zeroed(
+	struct rd_aux *rd_aux = buffer_rd_aux_granules_map(
 					&rd->aux_granules[0], rd->num_rd_aux);
 
 	assert(rd_aux != NULL);
+	(void)memset(rd_aux, 0, rd->num_rd_aux * GRANULE_SIZE);
 	init_obj_map(rd_aux);
 	buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
 }
 
 /*
- * Release Realm-owned resources as part of Realm destruction.
- *
- * The caller must hold the RD granule lock, ensure that all root RTT and VDEV
- * reference counts are zero, and provide the mapped RD auxiliary data.
+ * Release the root RTTs, VMIDs and MECID reserved during REALM_CREATE.
+ * The caller holds the RD lock and has checked that no mappings remain.
+ * No AUX memory is needed, so cancelled creation can use this after reclaim.
  */
-static void realm_destroy_cleanup(struct rd *rd, struct rd_aux *rd_aux)
+static void realm_free_resources(struct rd *rd)
 {
 	struct granule *g_rtt;
 	unsigned int num_rtts;
@@ -668,11 +671,6 @@ static void realm_destroy_cleanup(struct rd *rd, struct rd_aux *rd_aux)
 
 	num_rtts = plane_to_s2_context(rd, PLANE_0_ID)->num_root_rtts;
 	mecid = plane_to_s2_context(rd, PLANE_0_ID)->mecid;
-
-	assert(sarray_num_elems(&rd_aux->vdev_map_hnd) == 0U);
-	sarray_destroy(&rd_aux->vdev_map_hnd);
-	assert(sarray_num_elems(&rd_aux->mpidr_rec_map.rec_map_hnd) == 0U);
-	sarray_destroy(&rd_aux->mpidr_rec_map.rec_map_hnd);
 
 	/* Free root tables in all RTT trees */
 	for (unsigned int i = 0U; i < realm_num_s2_rtts(rd); i++) {
@@ -705,91 +703,40 @@ static void realm_destroy_cleanup(struct rd *rd, struct rd_aux *rd_aux)
 	}
 }
 
+/* Release a live Realm's empty object maps and reserved resources under RD lock. */
+static void realm_destroy_cleanup(struct rd *rd, struct rd_aux *rd_aux)
+{
+	assert(sarray_num_elems(&rd_aux->vdev_map_hnd) == 0U);
+	sarray_destroy(&rd_aux->vdev_map_hnd);
+	assert(sarray_num_elems(&rd_aux->mpidr_rec_map.rec_map_hnd) == 0U);
+	sarray_destroy(&rd_aux->mpidr_rec_map.rec_map_hnd);
+	realm_free_resources(rd);
+}
+
+/* Validate and reserve all non-AUX resources before asking the Host to donate. */
 void smc_realm_create(unsigned long rd_addr,
 		      unsigned long realm_params_addr,
 		      struct smc_result *res)
 {
 	struct granule *g_rd;
-	struct sro_context *sro;
-	unsigned int num_rd_aux;
-	unsigned long ret;
-
-	num_rd_aux = realm_num_aux_granules();
-	if (num_rd_aux > MAX_RD_AUX_GRANULES) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	ret = tr_find_lock_granule(rd_addr, GRANULE_SIZE,
-				   GRANULE_STATE_DELEGATED, &g_rd);
-	if (ret != RMI_SUCCESS) {
-		res->x[0] = ret;
-		return;
-	}
-
-	ret = sro_ctx_reserve(SMC_RMI_REALM_CREATE, num_rd_aux * GRANULE_SIZE,
-			      false, false, SMC_RMI_OP_MEM_DONATE);
-	if (ret != RMI_SUCCESS) {
-		granule_unlock(g_rd);
-		res->x[0] = ret;
-		return;
-	}
-
-	granule_unlock_transition(g_rd, GRANULE_STATE_PARTIAL);
-
-	sro = my_sro_ctx();
-	assert(sro != NULL);
-	sro->realm_ctx.realm_params_addr = realm_params_addr;
-
-	sro_aux_op_init_donate(sro, res, rd_addr,
-			       num_rd_aux, GRANULE_STATE_RD_AUX);
-}
-
-/*
- * Complete Realm creation after donation and report the RMI status via @res.
- * The assigned SRO owns the PARTIAL RD and its RD_AUX pages, keeping their
- * fine struct granule objects alive until publication or rollback.
- * Successfully transitioned root RTTs are also owned until that point.
- * A failed LFA denial releases the root RTTs, VMIDs and MECID, then reclaims
- * the donated auxiliary granules before reporting RMI_ERROR_GLOBAL.
- */
-static void realm_create_continue(unsigned long fid, struct smc_result *res)
-{
-	struct sro_context *sro = my_sro_ctx();
-	struct granule *g_rd;
-	struct granule *g_aux_list[MAX_RD_AUX_GRANULES];
 	struct rd *rd;
-	struct sro_realm_ctx *realm_ctx;
 	struct rmi_realm_params p;
 	unsigned short vmid[MAX_S2_CTXS] = {[0 ... (MAX_S2_CTXS - 1)] = 0U};
 	unsigned long rtt_base[MAX_S2_CTXS] = {[0 ... (MAX_S2_CTXS - 1)] = 0U};
 	unsigned char realm_instance_id[REALM_INSTANCE_ID_SIZE];
-	unsigned long ret = RMI_SUCCESS;
-	unsigned long ats_plane;
-	unsigned long s2oa_limit;
-	unsigned int n_vmids = 0U;
-	unsigned int n_rtts = 0U;
-	unsigned int mecid = 0U;
-	unsigned int num_rd_aux;
-	unsigned int mec_policy;
-	unsigned long max_num_vdevs;
+	unsigned long ret = RMI_ERROR_INPUT;
+	unsigned long ats_plane, s2oa_limit, max_num_vdevs;
+	unsigned int n_vmids, n_rtts, mecid, num_rd_aux, mec_policy;
 	bool rtt_tree_pp;
+	bool lfa_denied = false;
 	int smmuv3_ret __unused;
+	int lfa_ret __unused;
 	unsigned int lfa_policy;
 
-	assert(sro != NULL);
-	assert(fid == SMC_RMI_OP_CONTINUE);
-	(void)fid;
-
-	realm_ctx = &sro->realm_ctx;
-	assert(sro->aux_op_ctx.total_transferred ==
-	       sro->aux_op_ctx.requested_aux_granules);
-	num_rd_aux = (unsigned int)sro->aux_op_ctx.requested_aux_granules;
-	assert(num_rd_aux <= MAX_RD_AUX_GRANULES);
-
-	if (!get_realm_params(&p, realm_ctx->realm_params_addr)) {
-		ret = RMI_ERROR_INPUT;
-		goto out_reclaim;
+	num_rd_aux = realm_num_aux_granules();
+	if ((num_rd_aux > MAX_RD_AUX_GRANULES) ||
+	    !get_realm_params(&p, realm_params_addr)) {
+		goto out;
 	}
 
 	/* coverity[uninit_use_in_call:SUPPRESS] */
@@ -797,73 +744,61 @@ static void realm_create_continue(unsigned long fid, struct smc_result *res)
 				   &rtt_tree_pp, rtt_base, &ats_plane,
 				   &mec_policy, &lfa_policy, &s2oa_limit,
 				   &max_num_vdevs)) {
-		ret = RMI_ERROR_INPUT;
-		goto out_reclaim;
+		goto out;
 	}
 
 	if (generate_realm_instance_id(realm_instance_id,
 				       REALM_INSTANCE_ID_SIZE) != 0) {
 		ret = RMI_ERROR_GLOBAL;
-		goto out_reclaim;
+		goto out;
 	}
 
-	/* Allocate VMIDs for all planes in the Realm. */
 	for (unsigned int i = 0U; i < n_vmids; i++) {
 		unsigned int allocated_vmid;
 
 		if (!vmid_alloc(&allocated_vmid)) {
 			free_vmids(vmid, i);
 			ret = RMI_ERROR_GLOBAL;
-			goto out_reclaim;
+			goto out;
 		}
 		vmid[i] = (unsigned short)allocated_vmid;
 	}
 
-	/* Allocate the MECID for the Realm. */
 	if (!mecid_alloc(&mecid, mec_policy == RMI_MEC_POLICY_SHARED)) {
-		free_vmids(vmid, n_vmids);
 		ret = RMI_ERROR_GLOBAL;
-		goto out_reclaim;
+		goto out_vmids;
 	}
 
-	/*
-	 * Transition the root RTT granules before locking the RD granule. This
-	 * also rejects aliasing with the RD or donated RD auxiliary granules.
-	 */
+	/* Acquire root RTTs without the RD lock, including checks for aliasing. */
 	ret = transition_sl_rtts(rtt_base, p.rtt_num_start, n_rtts);
 	if (ret != RMI_SUCCESS) {
-		free_vmids(vmid, n_vmids);
-		mecid_free(mecid);
-		goto out_reclaim;
+		goto out_mecid;
 	}
 
-	/* The SRO-owned PARTIAL state pins the fine struct granule. */
-	g_rd = tr_addr_to_granule(sro->aux_op_ctx.obj_addr);
-	granule_lock(g_rd, GRANULE_STATE_PARTIAL);
-
-	/* No recoverable failure follows a successful denial acquisition. */
-	if ((lfa_policy == RMI_LFA_POLICY_DISALLOW) &&
-	    (glob_data_lfa_disallow_get() != 0)) {
-		/* Release PARTIAL before taking RTT locks during rollback. */
-		granule_unlock(g_rd);
-		revert_sl_rtts(rtt_base, p.rtt_num_start, n_rtts);
-		free_vmids(vmid, n_vmids);
-		mecid_free(mecid);
-		ret = RMI_ERROR_GLOBAL;
-		goto out_reclaim;
+	/* Keep the denial until Realm destruction or cancellation. */
+	if (lfa_policy == RMI_LFA_POLICY_DISALLOW) {
+		if (glob_data_lfa_disallow_get() != 0) {
+			ret = RMI_ERROR_GLOBAL;
+			goto out_rtts;
+		}
+		lfa_denied = true;
 	}
 
-	for (unsigned int i = 0U; i < num_rd_aux; i++) {
-		struct granule *g_aux = tr_addr_to_granule(sro->aux_op_ctx.aux_granules_pa[i]);
-
-		assert(g_aux != NULL);
-		assert(granule_unlocked_state(g_aux) == GRANULE_STATE_RD_AUX);
-		g_aux_list[i] = g_aux;
+	ret = tr_find_lock_granule(rd_addr, GRANULE_SIZE,
+				   GRANULE_STATE_DELEGATED, &g_rd);
+	if (ret != RMI_SUCCESS) {
+		goto out_rtts;
 	}
 
 	rd = buffer_granule_map_zeroed(g_rd, SLOT_RD);
-	assert(rd != NULL);
+	ret = sro_aux_begin(g_rd, &rd->sro, SMC_RMI_REALM_CREATE);
+	if (ret != RMI_SUCCESS) {
+		buffer_unmap(rd);
+		granule_unlock(g_rd);
+		goto out_rtts;
+	}
 
+	/* Save validated configuration in the RD; never reread Host parameters. */
 	set_rd_state(rd, REALM_NEW);
 
 	rd->rtt_tree_pp = rtt_tree_pp;
@@ -910,10 +845,6 @@ static void realm_create_continue(unsigned long fid, struct smc_result *res)
 	rd->num_rec_aux = MAX_REC_AUX_GRANULES;
 	rd->num_rd_aux = num_rd_aux;
 
-	for (unsigned int i = 0U; i < rd->num_rd_aux; i++) {
-		rd->aux_granules[i] = g_aux_list[i];
-	}
-
 	rd->simd_cfg.sve_en = EXTRACT(RMI_REALM_FLAGS0_SVE, p.flags0) != 0UL;
 	if (rd->simd_cfg.sve_en) {
 		rd->simd_cfg.sve_vq = p.sve_vl;
@@ -941,7 +872,7 @@ static void realm_create_continue(unsigned long fid, struct smc_result *res)
 	rd->last_vdev_lock_seq = 0U;
 
 	smmuv3_ret = smmuv3_cmd_sync_init(&rd->smmu_cmd_sync,
-				  sro->aux_op_ctx.obj_addr +
+				  rd_addr +
 				  offsetof(struct rd, smmu_cmd_sync));
 	assert(smmuv3_ret == 0);
 
@@ -954,39 +885,76 @@ static void realm_create_continue(unsigned long fid, struct smc_result *res)
 
 	measurement_init_rim(rd->measurement[RIM_MEASUREMENT_SLOT],
 					 rd->algorithm);
-	rd_init_aux_granules(rd);
-
+	/* Cancellation retains these reservations until terminal release. */
+	sro_aux_init_create(&rd->sro, num_rd_aux, res);
 	buffer_unmap(rd);
-	granule_unlock_transition(g_rd, GRANULE_STATE_RD);
+	granule_unlock_transition(g_rd, GRANULE_STATE_PARTIAL_SRO);
+	res->x[1] = sro_aux_yield();
+	return;
 
+out_rtts:
+	if (lfa_denied) {
+		lfa_ret = glob_data_lfa_disallow_put();
+		assert(lfa_ret == 0);
+	}
+	revert_sl_rtts(rtt_base, p.rtt_num_start, n_rtts);
+out_mecid:
+	mecid_free(mecid);
+out_vmids:
+	free_vmids(vmid, n_vmids);
+out:
+	res->x[0] = ret;
+}
+
+/* Attach donated RD AUX pages and initialize their object maps. */
+void realm_create_continue(unsigned long fid, struct smc_result *res)
+{
+	struct sro_aux_object *aux = my_sro_aux_object();
+	struct granule *g_rd = my_sro_aux_object()->g_object;
+	struct rd *rd;
+
+	assert(fid == SMC_RMI_OP_CONTINUE);
+	(void)fid;
+	assert(aux->total_transferred == aux->requested_aux_granules);
+
+	granule_lock(g_rd, GRANULE_STATE_PARTIAL_SRO);
+	rd = buffer_granule_map(g_rd, SLOT_RD);
+	assert(rd->num_rd_aux == aux->requested_aux_granules);
+
+	for (unsigned int i = 0U; i < rd->num_rd_aux; i++) {
+		struct granule *g_aux = tr_addr_to_granule(aux->aux_granules_pa[i]);
+
+		assert(g_aux != NULL);
+		assert(granule_unlocked_state(g_aux) == GRANULE_STATE_RD_AUX);
+		rd->aux_granules[i] = g_aux;
+	}
+	rd_init_aux_granules(rd);
+	buffer_unmap(rd);
+	/* Terminal release clears the binding before publishing the live RD. */
+	granule_unlock(g_rd);
 	res->x[0] = RMI_SUCCESS;
 	assert(res->x[1] == 0UL);
 	assert(res->x[2] == 0UL);
-	return;
-
-out_reclaim:
-	sro_aux_op_start_reclaim(sro, res,
-				 sro->aux_op_ctx.obj_addr,
-				 false,
-				 ret,
-				 sro->aux_op_ctx.total_transferred,
-				 GRANULE_STATE_RD_AUX);
 }
 
-void realm_continue_handler(unsigned long fid, struct smc_result *res)
+void sro_realm_release(bool created)
 {
-	const sro_handle_cb sro_callbacks[] = {
-		[SRO_OBJ_MEM_RECLAIM] = sro_obj_memory_reclaim,
-		[SRO_OBJ_MEM_DONATE] = sro_obj_memory_donate,
-		[SRO_OBJ_CREATE_CONTINUE] = realm_create_continue,
-		[SRO_OBJ_DESTROY_FINISH] = sro_aux_op_reclaim_finish
-	};
-	struct sro_context *sro = my_sro_ctx();
+	struct granule *g_rd = my_sro_aux_object()->g_object;
+	struct rd *rd;
 
-	assert(sro != NULL);
-	assert((size_t)(sro->aux_op_ctx.cb_id) < ARRAY_SIZE(sro_callbacks));
-
-	sro_callbacks[sro->aux_op_ctx.cb_id](fid, res);
+	granule_lock(g_rd, GRANULE_STATE_PARTIAL_SRO);
+	rd = buffer_granule_map(g_rd, SLOT_RD);
+	if (!created && (rd->sro.protocol.init_command == SMC_RMI_REALM_CREATE)) {
+		/* A cancelled creation never initialized the AUX-resident maps. */
+		realm_free_resources(rd);
+	}
+	sro_aux_finish(&rd->sro);
+	buffer_unmap(rd);
+	if (created) {
+		granule_unlock_transition(g_rd, GRANULE_STATE_RD);
+	} else {
+		granule_unlock_transition_to_delegated(g_rd);
+	}
 }
 
 static unsigned long total_root_rtt_refcount(struct granule *g_rtt,
@@ -1051,31 +1019,20 @@ void smc_realm_destroy(unsigned long rd_addr, struct smc_result *res)
 	struct granule *g_rd;
 	struct granule *g_rtt;
 	struct rd *rd;
-	struct sro_context *sro;
 	unsigned int num_rtts;
 	unsigned int num_rd_aux;
 	struct rd_aux *rd_aux;
 	unsigned long ret;
-	unsigned long ctx_reserved;
-
-	ctx_reserved = sro_ctx_reserve(SMC_RMI_REALM_DESTROY, 0UL, false, false,
-				       SMC_RMI_OP_MEM_RECLAIM);
-	if (ctx_reserved != RMI_SUCCESS) {
-		res->x[0] = ctx_reserved;
-		return;
-	}
 
 	/* RD should not be destroyed if refcount != 0. */
 	ret = tr_find_lock_granule(rd_addr, GRANULE_SIZE,
 				  GRANULE_STATE_RD, &g_rd);
 	if (ret != RMI_SUCCESS) {
-		sro_ctx_release();
 		res->x[0] = ret;
 		return;
 	}
 	if (granule_refcount_read_acquire(g_rd) != 0U) {
 		granule_unlock(g_rd);
-		sro_ctx_release();
 		res->x[0] = RMI_ERROR_REALM;
 		return;
 	}
@@ -1101,6 +1058,14 @@ void smc_realm_destroy(unsigned long rd_addr, struct smc_result *res)
 		}
 	}
 
+	ret = sro_aux_begin(g_rd, &rd->sro, SMC_RMI_REALM_DESTROY);
+	if (ret != RMI_SUCCESS) {
+		buffer_unmap(rd);
+		granule_unlock(g_rd);
+		res->x[0] = ret;
+		return;
+	}
+
 	num_rd_aux = rd->num_rd_aux;
 
 	rd_aux = buffer_rd_aux_granules_map(&rd->aux_granules[0], num_rd_aux);
@@ -1110,28 +1075,16 @@ void smc_realm_destroy(unsigned long rd_addr, struct smc_result *res)
 
 	buffer_rd_aux_granules_unmap(rd_aux, num_rd_aux);
 
-	sro = my_sro_ctx();
-	assert(sro != NULL);
-
-	for (unsigned int i = 0U; i < num_rd_aux; i++) {
-		sro->aux_op_ctx.aux_granules_pa[i] =
-			tr_granule_addr(rd->aux_granules[i]);
-	}
+	sro_aux_init_destroy(&rd->sro, rd->aux_granules, num_rd_aux, res);
 
 	buffer_unmap(rd);
-	granule_unlock_transition(g_rd, GRANULE_STATE_PARTIAL);
+	granule_unlock_transition(g_rd, GRANULE_STATE_PARTIAL_SRO);
 
-	sro_aux_op_start_reclaim(sro, res,
-				 rd_addr,
-				 true,
-				 RMI_SUCCESS,
-				 num_rd_aux,
-				 GRANULE_STATE_RD_AUX);
+	res->x[1] = sro_aux_yield();
 	return;
 
 error_realm:
 	buffer_unmap(rd);
 	granule_unlock(g_rd);
-	sro_ctx_release();
 	res->x[0] = RMI_ERROR_REALM;
 }
