@@ -789,6 +789,86 @@ TEST(dev_assign_response_tests, abort_preserves_operation_params)
 	MEMCMP_EQUAL(&saved, &info->dev_assign_op_params, sizeof(saved));
 }
 
+/*
+ * TC13: Import a fresh START nonce after a previous LOCK.
+ *
+ * Public APIs tested:
+ *   el0_app_entry_func().
+ *
+ * Aim:
+ *   A new TDISP START must consume its supplied nonce even if the previous
+ *   command marked its nonce as output.
+ *
+ * Method:
+ *   Leave the shared and private output flags set. Supply a nonce filled
+ *   with 0x5a and enter START with the fixture's root port unconfigured.
+ *
+ * Expected results:
+ *   START returns a device error while enabling TDISP. Its private nonce
+ *   matches the supplied bytes and the returned output flag is clear.
+ */
+TEST(dev_assign_response_tests, start_imports_input_nonce)
+{
+	struct dev_comm_enter_shared *entry = (struct dev_comm_enter_shared *)shared_buf;
+	struct dev_comm_exit_shared *exit_args = (struct dev_comm_exit_shared *)shared_buf;
+	struct dev_assign_tdisp_params *params = &entry->dev_assign_op_params.tdisp_params;
+	uint8_t nonce[RDEV_START_INTERFACE_NONCE_SIZE];
+
+	(void)memset(nonce, 0x5a, sizeof(nonce));
+	entry->rmi_dev_comm_enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+	entry->dev_assign_op_params.param_type = DEV_ASSIGN_OP_PARAMS_TDISP;
+	params->nonce_ptr_is_valid = true;
+	params->nonce_is_output = true;
+	(void)memcpy(params->start_interface_nonce_buffer, nonce, sizeof(nonce));
+	info->dev_assign_op_params.tdisp_params.nonce_is_output = true;
+
+	UNSIGNED_LONGS_EQUAL(INT_TO_ULONG(DEV_ASSIGN_STATUS_DEVICE_ERROR),
+		el0_app_entry_func(DEVICE_ASSIGN_APP_FUNC_ID_VDM_TDISP_START, 0UL, 0UL, 0UL, 0UL));
+	MEMCMP_EQUAL(nonce, info->dev_assign_op_params.tdisp_params.start_interface_nonce_buffer,
+		     sizeof(nonce));
+	CHECK_FALSE(exit_args->dev_assign_op_params.tdisp_params.nonce_is_output);
+}
+
+/*
+ * TC14: Preserve a generated LOCK nonce across a normal SPDM yield.
+ *
+ * Public APIs tested:
+ *   The send_message callback registered by el0_app_entry_func().
+ *
+ * Aim:
+ *   Keep the generated nonce available while LOCK checks the interface state.
+ *
+ * Method:
+ *   Mark a private nonce filled with 0x5a as output. Send eight bytes and
+ *   resume with the fixture's cleared shared entry page.
+ *
+ * Expected results:
+ *   The send succeeds and yields once. Both the captured exit and the private
+ *   state after resume contain the generated nonce marked as TDISP output.
+ */
+TEST(dev_assign_response_tests, resume_preserves_output_nonce)
+{
+	struct dev_assign_op_params *params = &info->dev_assign_op_params;
+	const struct dev_assign_op_params *exit_params = &cache_exit.dev_assign_op_params;
+	uint8_t nonce[RDEV_START_INTERFACE_NONCE_SIZE];
+
+	(void)memset(nonce, 0x5a, sizeof(nonce));
+	params->param_type = DEV_ASSIGN_OP_PARAMS_TDISP;
+	params->tdisp_params.nonce_ptr_is_valid = true;
+	params->tdisp_params.nonce_is_output = true;
+	(void)memcpy(params->tdisp_params.start_interface_nonce_buffer, nonce, sizeof(nonce));
+
+	UNSIGNED_LONGS_EQUAL(LIBSPDM_STATUS_SUCCESS,
+		context->send_message(context, 8U, info->send_recv_buffer, 10UL));
+	UNSIGNED_LONGS_EQUAL(1U, cache_yields);
+	LONGS_EQUAL(DEV_ASSIGN_OP_PARAMS_TDISP, exit_params->param_type);
+	CHECK_TRUE(exit_params->tdisp_params.nonce_is_output);
+	MEMCMP_EQUAL(nonce, exit_params->tdisp_params.start_interface_nonce_buffer, sizeof(nonce));
+	LONGS_EQUAL(DEV_ASSIGN_OP_PARAMS_TDISP, params->param_type);
+	CHECK_TRUE(params->tdisp_params.nonce_is_output);
+	MEMCMP_EQUAL(nonce, params->tdisp_params.start_interface_nonce_buffer, sizeof(nonce));
+}
+
 /* Run independently of the RMM executable and its app service implementation. */
 int main(int argc, char *argv[])
 {

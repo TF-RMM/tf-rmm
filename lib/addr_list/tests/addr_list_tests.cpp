@@ -312,6 +312,36 @@ TEST(addr_list_tests, add_block_prepend_to_range)
 	check_descs_zero(&list, 1);
 }
 
+/*
+ * TC11: Merge adjacent blocks at address zero.
+ *
+ * Public APIs tested:
+ *   addr_list_add_block().
+ *
+ * Aim:
+ *   Check that a range can expand down to zero and then grow upwards.
+ *
+ * Method:
+ *   Add delegated level-3 blocks at 0x1000, 0 and 0x2000, in that order,
+ *   to an output list with room for one descriptor.
+ *
+ * Expected results:
+ *   All three additions succeed. The single descriptor starts at zero and
+ *   contains three delegated level-3 blocks.
+ */
+TEST(addr_list_tests, add_block_merge_at_zero)
+{
+	unsigned long descriptor;
+	struct addr_list list;
+
+	addr_list_init(&list, &descriptor, LIST_TYPE_OUTPUT, 1U);
+	CHECK_TRUE(addr_list_add_block(&list, GRANULE_SIZE, 3, RMI_OP_MEM_DELEGATED));
+	CHECK_TRUE(addr_list_add_block(&list, 0UL, 3, RMI_OP_MEM_DELEGATED));
+	CHECK_TRUE(addr_list_add_block(&list, 2UL * GRANULE_SIZE, 3, RMI_OP_MEM_DELEGATED));
+	UNSIGNED_LONGS_EQUAL(1UL, list.count);
+	check_desc(&list, 0UL, 0UL, 3UL, RMI_PAGE_L3, RMI_OP_MEM_DELEGATED);
+}
+
 /* ----------------------------------------------------------------
  * TC_ADD_05: Non-contiguous addresses create separate descriptors.
  * ----------------------------------------------------------------

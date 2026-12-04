@@ -20,8 +20,7 @@
 
 /*
  * Copy communication inputs and clear exit flags for an exclusively owned app
- * instance with a valid shared buffer. Preserve private operation parameters
- * on error so abort can resume without supplying new ones.
+ * instance with a valid shared buffer, both on command entry and after a yield.
  */
 static void copy_enter_args_from_shared(struct dev_assign_info *info)
 {
@@ -30,23 +29,29 @@ static void copy_enter_args_from_shared(struct dev_assign_info *info)
 	assert(shared != NULL);
 	info->enter_args = shared->rmi_dev_comm_enter;
 	(void)memset(&info->exit_args, 0, sizeof(info->exit_args));
+}
 
-	/* Abort resumes can leave the shared page in the previous exit layout. */
-	if (info->enter_args.status == RMI_DEV_COMM_ENTER_STATUS_ERROR) {
-		return;
-	}
+/*
+ * Import the operation parameters from a new command's shared entry buffer.
+ * The app keeps its private copy across yields, including a nonce produced
+ * by TDISP LOCK before its final interface state check.
+ */
+static void copy_op_params_from_shared(struct dev_assign_info *info)
+{
+	const struct dev_comm_enter_shared *shared = info->shared_buf;
 
 	info->dev_assign_op_params.param_type = shared->dev_assign_op_params.param_type;
 	if (shared->dev_assign_op_params.param_type == DEV_ASSIGN_OP_PARAMS_TDISP) {
-		struct dev_assign_tdisp_params *shared_tdisp_params =
+		const struct dev_assign_tdisp_params *shared_tdisp_params =
 			&shared->dev_assign_op_params.tdisp_params;
 		struct dev_assign_tdisp_params *info_tdisp_params =
 			&info->dev_assign_op_params.tdisp_params;
 
 		info_tdisp_params->nonce_ptr_is_valid = shared_tdisp_params->nonce_ptr_is_valid;
 		info_tdisp_params->tdi_id = shared_tdisp_params->tdi_id;
-		if (shared_tdisp_params->nonce_ptr_is_valid &&
-		    (!shared_tdisp_params->nonce_is_output)) {
+		/* Only a completed LOCK response marks the nonce as output. */
+		info_tdisp_params->nonce_is_output = false;
+		if (shared_tdisp_params->nonce_ptr_is_valid) {
 			(void)memcpy(info_tdisp_params->start_interface_nonce_buffer,
 				shared_tdisp_params->start_interface_nonce_buffer,
 				RDEV_START_INTERFACE_NONCE_SIZE);
@@ -1121,7 +1126,8 @@ void dev_assign_unset_pubkey(struct dev_assign_info *info)
 
 /*
  * Compute the digest of the public key data followed by the public key
- * metadata, using the PDEV hash algorithm.
+ * metadata, using the PDEV hash algorithm. Return DEV_ASSIGN_STATUS_SUCCESS
+ * on success or DEV_ASSIGN_STATUS_DEVICE_ERROR with a zero length on failure.
  */
 static int dev_assign_pubkey_digest(struct dev_assign_info *info,
 				    const struct public_key_params *params,
@@ -1137,7 +1143,7 @@ static int dev_assign_pubkey_digest(struct dev_assign_info *info,
 				    params->key, params->key_len, NULL, 0U,
 				    NULL);
 	if (rc != 0) {
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	if (params->metadata_len != 0UL) {
@@ -1147,7 +1153,7 @@ static int dev_assign_pubkey_digest(struct dev_assign_info *info,
 					    params->metadata_len, NULL, 0U,
 					    NULL);
 		if (rc != 0) {
-			return DEV_ASSIGN_STATUS_ERROR;
+			return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		}
 	}
 
@@ -1157,14 +1163,17 @@ static int dev_assign_pubkey_digest(struct dev_assign_info *info,
 				    &digest->len);
 	if (rc != 0) {
 		digest->len = 0U;
-		return DEV_ASSIGN_STATUS_ERROR;
+		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
 
 	return DEV_ASSIGN_STATUS_SUCCESS;
 }
 
 /*
- * Set public key context in libspdm connection
+ * Install the public key from the shared page in the libspdm connection for
+ * this heap. On success, replace the shared parameters with the key digest
+ * and return DEV_ASSIGN_STATUS_SUCCESS. Return DEV_ASSIGN_STATUS_DEVICE_ERROR
+ * if key setup or hashing fails.
  */
 static int dev_assign_set_pubkey(uintptr_t heap,
 				 unsigned long key_sig_algo)
@@ -1280,7 +1289,7 @@ end_ecdsa:
 	rc = dev_assign_pubkey_digest(info, params, &pubkey_digest);
 	if (rc != DEV_ASSIGN_STATUS_SUCCESS) {
 		dev_assign_unset_pubkey(info);
-		return DEV_ASSIGN_STATUS_ERROR;
+		return rc;
 	}
 	shared_ret = (struct dev_set_pubkey_exit_shared *)get_shared_mem_start();
 	(void)memcpy(&shared_ret->pubkey_digest, &pubkey_digest,
@@ -1607,6 +1616,11 @@ static int dev_assign_init(uintptr_t el0_heap, size_t heap_size, struct dev_assi
 	return DEV_ASSIGN_STATUS_SUCCESS;
 }
 
+/*
+ * Run a communication command for the initialized instance at heap. The
+ * caller owns the instance across yields. Return the command status after
+ * publishing the final exit arguments.
+ */
 static unsigned long dev_assign_communicate_cmd_cmn(unsigned long func_id, uintptr_t heap)
 {
 	struct dev_assign_info *info = heap_start_to_dev_assign_info(heap);
@@ -1620,6 +1634,7 @@ static unsigned long dev_assign_communicate_cmd_cmn(unsigned long func_id, uintp
 	}
 
 	copy_enter_args_from_shared(info);
+	copy_op_params_from_shared(info);
 
 	switch (func_id) {
 	case DEVICE_ASSIGN_APP_FUNC_ID_CONNECT_INIT:
