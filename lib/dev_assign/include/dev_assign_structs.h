@@ -222,9 +222,11 @@ struct public_key_params {
 /*
  * App function to store a public key in the app's keystore.
  *
- * Shared app buf == `struct rmi_public_key_params`
+ * The shared page contains public_key_params on entry and
+ * dev_set_pubkey_exit_shared on success.
  *
  * ret0 == DEV_ASSIGN_STATUS_SUCCESS if the public key is successfully set.
+ *         DEV_ASSIGN_STATUS_KEY_VALIDATION_ERROR for invalid key or metadata.
  *         DEV_ASSIGN_STATUS_DEVICE_ERROR if error occurred during key loading.
  */
 #define DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY		3

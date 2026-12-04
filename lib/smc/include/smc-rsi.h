@@ -620,6 +620,8 @@ struct rsi_host_call {
  */
 #define RSI_VDEV_FLAGS_VSMMU_SHIFT		U(0)
 #define RSI_VDEV_FLAGS_VSMMU_WIDTH		U(1)
+#define RSI_VDEV_FLAGS_PROTOCOL_DATA_SET_SHIFT	U(1)
+#define RSI_VDEV_FLAGS_PROTOCOL_DATA_SET_WIDTH	U(1)
 
 /*
  * RsiVdevInfo
@@ -651,10 +653,7 @@ struct rsi_vdev_info {
 	/* Includes spare bytes at offsets 0x30-0x37. */
 	SET_MEMBER_RSI(unsigned long report_seq, 0x28, 0x38);
 	/*
-	 * UInt64: Report format version.
-	 * If format_type is RSI_VDEV_REPORT_FORMAT_TDISP then this field
-	 * specifies the TDISP version, encoded as follows: bits[31:16]: major
-	 * version bits[15:0]: minor version
+	 * UInt64: TDISP version, with major in bits [31:16] and minor in [15:0].
 	 */
 	SET_MEMBER_RSI(unsigned long tdisp_version, 0x38, 0x40);
 	/* RsiVdevState: State of the device */

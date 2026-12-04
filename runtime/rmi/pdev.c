@@ -1353,7 +1353,8 @@ static bool ns_pubkey_buffer_read(unsigned long src_addr, size_t size,
 }
 
 /*
- * Provide public key associated with a PDEV.
+ * Install a public key on a PDEV in NEEDS_KEY under its granule lock.
+ * Return RMI_ERROR_INPUT for malformed key parameters through res->x[0].
  *
  * pdev_addr		- PA of the PDEV
  * pubkey_params_addr	- PA of the pubkey parameters
@@ -1389,11 +1390,11 @@ void smc_pdev_set_pubkey(unsigned long pdev_addr,
 		return;
 	}
 
-	/*
-	 * Check key_len and metadata_len with their max values.
-	 */
-	if (rmi_pubkey_params.key_len > PUBKEY_PARAM_KEY_LEN_MAX ||
-	    rmi_pubkey_params.metadata_len > PUBKEY_PARAM_METADATA_LEN_MAX) {
+	/* Reject impossible lengths before accessing either Non-secure payload. */
+	if (((rmi_pubkey_params.key_len != RMI_ALGORITHM_ECDSA_P256_LEN) &&
+	     (rmi_pubkey_params.key_len != RMI_ALGORITHM_ECDSA_P384_LEN) &&
+	     (rmi_pubkey_params.key_len != RMI_ALGORITHM_RSASSA_3072_LEN)) ||
+	    (rmi_pubkey_params.metadata_len > PUBKEY_PARAM_METADATA_LEN_MAX)) {
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}

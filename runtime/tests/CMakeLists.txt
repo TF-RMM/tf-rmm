@@ -66,6 +66,7 @@ rmm_build_unittest(NAME host_da_e2e_tests
                        pdev_yielded_abort_stop
                        pdev_failed_abort_stop
                        pdev_stop_cached_rp_ready
+                       pdev_pubkey_input_validation
                        pdev_stop_copyout
                        vdev_init_operation
                        vdev_duplicate_id
@@ -89,6 +90,7 @@ set_tests_properties(
     host_da_e2e_tests::pdev_yielded_abort_stop
     host_da_e2e_tests::pdev_failed_abort_stop
     host_da_e2e_tests::pdev_stop_cached_rp_ready
+    host_da_e2e_tests::pdev_pubkey_input_validation
     host_da_e2e_tests::pdev_stop_copyout
     host_da_e2e_tests::vdev_init_operation
     host_da_e2e_tests::vdev_duplicate_id
@@ -113,6 +115,12 @@ rmm_build_unittest(NAME rsi_logger_tests
                    TARGET rmm-runtime
                    SOURCES "tests/rsi_logger_tests.cpp"
                    ITERATIONS 10)
+
+rmm_build_unittest(NAME rsi_vdev_info_tests
+                   LIBRARIES rmm-platform
+                   TARGET rmm-runtime
+                   SOURCES "tests/rsi_vdev_info_tests.cpp"
+                   ITERATIONS 1)
 
 rmm_build_unittest(NAME rsi_memory_tests
                    LIBRARIES rmm-platform

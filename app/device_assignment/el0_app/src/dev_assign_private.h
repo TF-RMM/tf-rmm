@@ -274,17 +274,14 @@ struct dev_assign_info {
 
 	buffer_alloc_ctx mbedtls_heap_ctx;
 
-	/* Signature algorithm; can be update only during negotiation. */
-	uint32_t key_sig_algo;
-	bool negotiation_in_progress;
-
-	/* Public key context */
+	/* libspdm receives a pointer to the key in the first union member. */
 	struct {
-		union{
+		union {
 			mbedtls_ecdh_context ecdh;
 			mbedtls_rsa_context rsa;
 		};
-		bool initialised;
+		/* Zero until a key is imported. Retained through connection reset. */
+		uint32_t sig_algo;
 	} pk_ctx;
 
 	/* Exit and Entry args for dev_communicate cmds */

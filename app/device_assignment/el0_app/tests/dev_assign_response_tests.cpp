@@ -932,6 +932,17 @@ TEST(dev_assign_response_tests, stop_after_discarded_session)
 }
 
 /*
+ * Submit the shared key parameters through the app entry point and return
+ * its register-sized status code.
+ */
+static unsigned long set_public_key(void)
+{
+	return el0_app_entry_func(DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY, 0UL, 0UL, 0UL, 0UL);
+}
+
+static const unsigned long key_input_error = (unsigned long)DEV_ASSIGN_STATUS_KEY_VALIDATION_ERROR;
+
+/*
  * TC15: Reject empty, off-by-one, cross-algorithm, and oversized key lengths.
  *
  * Public APIs tested:
@@ -970,7 +981,10 @@ TEST(dev_assign_response_tests, public_key_rejects_wrong_lengths)
 	};
 
 	for (const auto test_case : cases) {
-		info->key_sig_algo = test_case.algorithm;
+		context->connection_info.algorithm.base_asym_algo = test_case.algorithm;
+		params->metadata_len =
+			(test_case.length == RMI_ALGORITHM_RSASSA_3072_LEN) ? 1U : 0U;
+		params->metadata[0] = 3U;
 		for (unsigned long length : { 0UL, 1UL,
 					      test_case.length - 1UL,
 					      test_case.length + 1UL,
@@ -983,30 +997,28 @@ TEST(dev_assign_response_tests, public_key_rejects_wrong_lengths)
 				continue;
 			}
 			params->key_len = length;
-			UNSIGNED_LONGS_EQUAL((unsigned long)DEV_ASSIGN_STATUS_KEY_VALIDATION_ERROR,
-				el0_app_entry_func(DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY,
-						   0UL, 0UL, 0UL, 0UL));
-			CHECK_FALSE(info->pk_ctx.initialised);
+			UNSIGNED_LONGS_EQUAL(key_input_error, set_public_key());
+			UNSIGNED_LONGS_EQUAL(0U, info->pk_ctx.sig_algo);
 		}
 	}
 }
 
 /*
- * TC16: Check all ECDSA algorithm types with valid key lengths.
+ * TC16: Validate ECDSA public points and metadata on both supported curves.
  *
  * Public APIs tested:
  *   el0_app_entry_func() with DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY.
  *
  * Aim:
- *   Ensure valid ECDSA-256 and ECDSA-384 public keys are accepted.
+ *   Accept valid P-256 and P-384 points only with empty metadata.
  *
  * Method:
- *   Encode each curve's generator as an uncompressed public key and submit
- *   its exact length with zero metadata bytes.
+ *   Submit (0, 0), then each curve's uncompressed generator with one byte of
+ *   metadata, then with zero metadata bytes.
  *
  * Expected results:
- *   Each call returns DEV_ASSIGN_STATUS_SUCCESS, and the public key context
- *   is initialised.
+ *   The first two calls return a key validation error. The last succeeds and
+ *   records the installed algorithm for teardown.
  */
 TEST(dev_assign_response_tests, public_key_accepts_ec_lengths)
 {
@@ -1026,6 +1038,13 @@ TEST(dev_assign_response_tests, public_key_accepts_ec_lengths)
 		mbedtls_ecp_group group;
 		size_t written = 0U;
 
+		context->connection_info.algorithm.base_asym_algo = test_case.algorithm;
+		params->key_len = test_case.length;
+		params->metadata_len = 0UL;
+		(void)memset(params->key, 0, params->key_len);
+		params->key[0] = 0x04U;
+		UNSIGNED_LONGS_EQUAL(key_input_error, set_public_key());
+
 		mbedtls_ecp_group_init(&group);
 		LONGS_EQUAL(0, mbedtls_ecp_group_load(&group, test_case.group_id));
 		LONGS_EQUAL(0, mbedtls_ecp_point_write_binary(&group, &group.G,
@@ -1033,92 +1052,107 @@ TEST(dev_assign_response_tests, public_key_accepts_ec_lengths)
 			sizeof(params->key)));
 		mbedtls_ecp_group_free(&group);
 		UNSIGNED_LONGS_EQUAL(test_case.length, written);
-		params->key_len = written;
+		params->metadata_len = 1UL;
+		UNSIGNED_LONGS_EQUAL(key_input_error, set_public_key());
 		params->metadata_len = 0UL;
-		info->key_sig_algo = test_case.algorithm;
-		UNSIGNED_LONGS_EQUAL(DEV_ASSIGN_STATUS_SUCCESS,
-			el0_app_entry_func(DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY,
-					   0UL, 0UL, 0UL, 0UL));
-		CHECK_TRUE(info->pk_ctx.initialised);
+		UNSIGNED_LONGS_EQUAL(DEV_ASSIGN_STATUS_SUCCESS, set_public_key());
+		UNSIGNED_LONGS_EQUAL(test_case.algorithm, info->pk_ctx.sig_algo);
 		dev_assign_unset_pubkey(info);
 	}
 }
 
-/*
- * TC17: Check RSA algorithm type, success case.
- *
- * Public APIs tested:
- *   el0_app_entry_func() with DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY.
- *
- * Aim:
- *   Ensure an RSA-3072 public key with the expected modulus length is accepted.
- *
- * Method:
- *   Fill the modulus with 0xff, set its length to RSA-3072's required length,
- *   supply exponent 65537 as metadata, and submit the key as RSA-3072.
- *
- * Expected results:
- *   The call returns DEV_ASSIGN_STATUS_SUCCESS, and the public key context
- *   is initialised.
- */
-TEST(dev_assign_response_tests, public_key_accepts_rsa_length)
+/* Put a 3072-bit modulus and exponent 65537 in the shared input page. */
+static void prepare_rsa_key(struct public_key_params *params)
 {
-	struct public_key_params *params = (struct public_key_params *)shared_buf;
-
 	(void)memset(params->key, 0xff, RMI_ALGORITHM_RSASSA_3072_LEN);
 	params->key_len = RMI_ALGORITHM_RSASSA_3072_LEN;
 	params->metadata[0] = 0x01U;
 	params->metadata[1] = 0x00U;
 	params->metadata[2] = 0x01U;
 	params->metadata_len = 3UL;
-	info->key_sig_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072;
-	UNSIGNED_LONGS_EQUAL(DEV_ASSIGN_STATUS_SUCCESS,
-		el0_app_entry_func(DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY,
-				   0UL, 0UL, 0UL, 0UL));
-	CHECK_TRUE(info->pk_ctx.initialised);
+}
+
+/*
+ * TC17: Validate the RSA modulus and public exponent.
+ *
+ * Public APIs tested:
+ *   el0_app_entry_func() with DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY.
+ *
+ * Aim:
+ *   Check RSA-3072 key material before installing the key.
+ *
+ * Method:
+ *   Submit empty and oversized metadata, exponent 65536, and a 3071-bit
+ *   modulus in a 384-byte buffer. Then submit a 3072-bit modulus with 65537.
+ *
+ * Expected results:
+ *   Each malformed input returns a key validation error. The final call succeeds.
+ */
+TEST(dev_assign_response_tests, public_key_validates_rsa_parameters)
+{
+	struct public_key_params *params = (struct public_key_params *)shared_buf;
+	const uint32_t rsa = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072;
+
+	context->connection_info.algorithm.base_asym_algo = rsa;
+	prepare_rsa_key(params);
+	params->metadata_len = 0UL;
+	UNSIGNED_LONGS_EQUAL(key_input_error, set_public_key());
+	params->metadata_len = sizeof(params->metadata) + 1UL;
+	UNSIGNED_LONGS_EQUAL(key_input_error, set_public_key());
+	params->metadata_len = 3UL;
+	params->metadata[2] = 0U;
+	UNSIGNED_LONGS_EQUAL(key_input_error, set_public_key());
+	params->metadata[2] = 1U;
+	params->key[0] = 0x7fU;
+	UNSIGNED_LONGS_EQUAL(key_input_error, set_public_key());
+	params->key[0] = 0xffU;
+	UNSIGNED_LONGS_EQUAL(DEV_ASSIGN_STATUS_SUCCESS, set_public_key());
+	UNSIGNED_LONGS_EQUAL(rsa, info->pk_ctx.sig_algo);
 	dev_assign_unset_pubkey(info);
 }
 
 /*
- * TC18: Update the selected key algorithm only during negotiation.
+ * TC18: Retry a failed key install on the negotiated connection.
  *
  * Public APIs tested:
- *   The registered transport_decode_message callback.
+ *   el0_app_entry_func() with DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY.
  *
  * Aim:
- *   Prevent a later ALGORITHMS response from changing the selected key
- *   algorithm after negotiation has finished.
+ *   Preserve the connection algorithm when rolling back an imported key.
  *
  * Method:
- *   Decode a ECDSA-256 ALGORITHMS response while negotiation is in progress, then
- *   decode an RSA ALGORITHMS response after negotiation has finished.
+ *   Select RSA-3072, decode a P-256 ALGORITHMS message without renegotiation,
+ *   and attempt to install an RSA key with PSA_ALG_NONE as the digest algorithm.
+ *   Restore SHA-384 and resubmit the same key.
  *
  * Expected results:
- *   Both responses decode successfully. The selected algorithm becomes P256
- *   during negotiation and remains P256 after the later response.
+ *   The failed digest returns a device error and clears the registered key.
+ *   The retry succeeds with RSA-3072 and returns a 48-byte digest.
  */
-TEST(dev_assign_response_tests, algorithms_update_key_only_during_negotiation)
+TEST(dev_assign_response_tests, public_key_retries_after_digest_failure)
 {
-	spdm_algorithms_response_t *rsp = (spdm_algorithms_response_t *)response;
-	const uint32_t p256 =
-		SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256;
 	const uint32_t rsa = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072;
+	spdm_algorithms_response_t *rsp = (spdm_algorithms_response_t *)response;
+	const struct dev_set_pubkey_exit_shared *result =
+		(const struct dev_set_pubkey_exit_shared *)shared_buf;
+	const auto *slot = &context->connection_info.peer_used_cert_chain[info->cert_slot_id];
 
-	reset_cache();
+	context->connection_info.algorithm.base_asym_algo = rsa;
 	rsp->header.request_response_code = SPDM_ALGORITHMS;
 	rsp->length = sizeof(*rsp);
-	rsp->base_asym_sel = p256;
-	info->negotiation_in_progress = true;
+	rsp->base_asym_sel = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256;
 	UNSIGNED_LONGS_EQUAL(LIBSPDM_STATUS_SUCCESS, decode(sizeof(*rsp), false));
-	UNSIGNED_LONGS_EQUAL(p256, info->key_sig_algo);
 
-	reset_cache();
-	rsp->header.request_response_code = SPDM_ALGORITHMS;
-	rsp->length = sizeof(*rsp);
-	rsp->base_asym_sel = rsa;
-	info->negotiation_in_progress = false;
-	UNSIGNED_LONGS_EQUAL(LIBSPDM_STATUS_SUCCESS, decode(sizeof(*rsp), false));
-	UNSIGNED_LONGS_EQUAL(p256, info->key_sig_algo);
+	prepare_rsa_key((struct public_key_params *)shared_buf);
+	info->psa_hash_algo = PSA_ALG_NONE;
+	UNSIGNED_LONGS_EQUAL((unsigned long)DEV_ASSIGN_STATUS_DEVICE_ERROR, set_public_key());
+	UNSIGNED_LONGS_EQUAL(0U, info->pk_ctx.sig_algo);
+	POINTERS_EQUAL(NULL, slot->leaf_cert_public_key);
+	info->psa_hash_algo = PSA_ALG_SHA_384;
+	UNSIGNED_LONGS_EQUAL(DEV_ASSIGN_STATUS_SUCCESS, set_public_key());
+	UNSIGNED_LONGS_EQUAL(rsa, info->pk_ctx.sig_algo);
+	UNSIGNED_LONGS_EQUAL(48U, result->pubkey_digest.len);
+	dev_assign_unset_pubkey(info);
 }
 
 /* Run independently of the RMM executable and its app service implementation. */
