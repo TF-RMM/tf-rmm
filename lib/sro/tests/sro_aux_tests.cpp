@@ -144,13 +144,11 @@ static void reclaim(uintptr_t output, unsigned long count = 1UL)
 	check_detached();
 }
 
-static void start_reclaim(void)
+static void cancel(void)
 {
 	CHECK_TRUE(sro_aux_resume(handle));
-	sro_aux_start_reclaim(&res, RMI_SUCCESS);
-	my_sro_protocol()->expected_fid =
-		(EXTRACT(RMI_OP_MEM_REQ, res.x[0]) == RMI_OP_MEM_REQ_RECLAIM) ?
-		SMC_RMI_OP_MEM_RECLAIM : SMC_RMI_OP_CONTINUE;
+	CHECK_TRUE(my_sro_protocol()->can_cancel);
+	sro_dispatch(SMC_RMI_OP_CANCEL, sro_aux_continue, &res);
 	CHECK_EQUAL(handle, sro_aux_yield());
 	check_detached();
 }
@@ -193,12 +191,12 @@ static void finish(unsigned long status)
  *   Resume the fixture operation, map the owner through SLOT_REC and update
  *   range_desc_count through the active protocol. Read the count again while
  *   SLOT_REC maps a different, zeroed granule. Yield and resume on simulated
- *   CPU 1 before starting reclaim and finishing.
+ *   CPU 1 before cancelling and finishing.
  *
  * Expected results:
  *   The owner alias immediately observes the protocol update and RESERVED
  *   state. The count read through SLOT_SRO_OBJECT stays at 7 during slot
- *   reuse. CPU 1 recovers that count from the owner on resume. Cleanup
+ *   reuse. CPU 1 recovers that count from the owner on resume. Cancellation
  *   completes successfully.
  *
  *   The host harness models slot reuse and CPU migration. AArch64 translation,
@@ -244,7 +242,7 @@ TEST(sro_aux_tests, owner_is_updated_in_place_and_survives_runtime_slot_reuse)
 	my_sro_protocol()->range_desc_count = 0UL;
 	CHECK_EQUAL(handle, sro_aux_yield());
 	check_detached();
-	start_reclaim();
+	cancel();
 	finish(RMI_SUCCESS);
 }
 
@@ -262,13 +260,13 @@ TEST(sro_aux_tests, owner_is_updated_in_place_and_survives_runtime_slot_reuse)
  * Method:
  *   Try handles with reserved bits, invalid or mismatched types, an NS owner
  *   address and a zero owner address. Resume the valid handle on CPU 0 and
- *   attempt to resume it on CPU 1 before CPU 0 yields. Start reclaim and
- *   finish through the genuine binding.
+ *   attempt to resume it on CPU 1 before CPU 0 yields. Cancel and finish
+ *   through the genuine binding.
  *
  * Expected results:
  *   Every invalid or concurrently owned handle is rejected without leaving a
- *   CPU attachment or mapping. The genuine handle remains usable, and cleanup
- *   completes with no reclaim request.
+ *   CPU attachment or mapping. The genuine handle remains usable, and
+ *   cancellation completes with no reclaim request.
  */
 TEST(sro_aux_tests, object_handles_validate_type_alignment_and_running_ownership)
 {
@@ -299,7 +297,7 @@ TEST(sro_aux_tests, object_handles_validate_type_alignment_and_running_ownership
 	host_util_set_cpuid(0U);
 	CHECK_EQUAL(handle, sro_aux_yield());
 	/* Rejected lookups leave the genuine binding usable. */
-	start_reclaim();
+	cancel();
 	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 	finish(RMI_SUCCESS);
 }
@@ -323,8 +321,8 @@ TEST(sro_aux_tests, object_handles_validate_type_alignment_and_running_ownership
  *
  * Expected results:
  *   Resume rejects the forged handle. Its protocol remains SEALED and its
- *   granule remains PARTIAL. The genuine operation still starts reclaim and
- *   finishes successfully.
+ *   granule remains PARTIAL. The genuine operation still cancels and finishes
+ *   successfully.
  */
 TEST(sro_aux_tests, ordinary_partial_granule_cannot_impersonate_aux_owner)
 {
@@ -348,7 +346,7 @@ TEST(sro_aux_tests, ordinary_partial_granule_cannot_impersonate_aux_owner)
 	granule_lock(g_fake, GRANULE_STATE_PARTIAL);
 	granule_unlock_transition(g_fake, GRANULE_STATE_NS);
 
-	start_reclaim();
+	cancel();
 	finish(RMI_SUCCESS);
 }
 
@@ -366,13 +364,13 @@ TEST(sro_aux_tests, ordinary_partial_granule_cannot_impersonate_aux_owner)
  * Method:
  *   Resume before any donation and compare the active address-list pointer
  *   with the owner range_desc array and its capacity. Yield, inspect the
- *   cleared persisted pointer and resume on CPU 1 before starting reclaim.
+ *   cleared persisted pointer and resume on CPU 1 before cancelling.
  *
  * Expected results:
  *   The transfer count is zero and the embedded list capacity is
  *   MAX_SRO_AUX_GRANULES. Yield clears the transient list pointer; CPU 1
- *   rebinds it to the owner array and retains the eight-page request. Cleanup
- *   needs no reclaim.
+ *   rebinds it to the owner array and retains the eight-page request.
+ *   Cancellation needs no reclaim.
  */
 TEST(sro_aux_tests, continuation_and_bounded_list_are_embedded_before_any_donation)
 {
@@ -390,7 +388,7 @@ TEST(sro_aux_tests, continuation_and_bounded_list_are_embedded_before_any_donati
 	POINTERS_EQUAL(my_sro_aux_object()->range_desc, sro_ctx_addr_list()->range_desc);
 	CHECK_EQUAL(8UL, my_sro_aux_object()->requested_aux_granules);
 	CHECK_EQUAL(handle, sro_aux_yield());
-	start_reclaim();
+	cancel();
 	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 	finish(RMI_SUCCESS);
 }
@@ -408,7 +406,7 @@ TEST(sro_aux_tests, continuation_and_bounded_list_are_embedded_before_any_donati
  * Method:
  *   Zero the host list and place one delegated-page descriptor in its final
  *   slot. Donate the full list, overwrite it with 0xFF and resume on CPU 1.
- *   Start reclaim, return the page and finish.
+ *   Cancel, reclaim the page and finish.
  *
  * Expected results:
  *   Donation consumes one entry. CPU 1 sees one transferred page with the
@@ -429,7 +427,7 @@ TEST(sro_aux_tests, sparse_full_host_list_uses_last_descriptor_across_cpus)
 	CHECK_EQUAL(1UL, my_sro_aux_object()->total_transferred);
 	CHECK_EQUAL(page, my_sro_aux_object()->aux_granules_pa[0]);
 	CHECK_EQUAL(handle, sro_aux_yield());
-	start_reclaim();
+	cancel();
 	reclaim(list_pa);
 	CHECK_EQUAL(desc(page), *(unsigned long *)list_pa);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
@@ -449,11 +447,11 @@ TEST(sro_aux_tests, sparse_full_host_list_uses_last_descriptor_across_cpus)
  * Method:
  *   Fill MAX_SRO_AUX_GRANULES + 1 list entries with a delegated-page
  *   descriptor and attempt donation. Inspect the donor state and owner
- *   transfer count, then start reclaim and finish.
+ *   transfer count, then cancel and finish.
  *
  * Expected results:
  *   Donation returns RMI_ERROR_INPUT. The donor remains DELEGATED and the
- *   transfer count remains zero. Cleanup finishes successfully without
+ *   transfer count remains zero. Cancellation finishes successfully without
  *   reclamation.
  */
 TEST(sro_aux_tests, bounded_copy_rejects_excess_nonempty_descriptors_before_donation)
@@ -471,7 +469,7 @@ TEST(sro_aux_tests, bounded_copy_rejects_excess_nonempty_descriptors_before_dona
 	CHECK_TRUE(sro_aux_resume(handle));
 	CHECK_EQUAL(0UL, my_sro_aux_object()->total_transferred);
 	CHECK_EQUAL(handle, sro_aux_yield());
-	start_reclaim();
+	cancel();
 	finish(RMI_SUCCESS);
 }
 
@@ -488,11 +486,11 @@ TEST(sro_aux_tests, bounded_copy_rejects_excess_nonempty_descriptors_before_dona
  * Method:
  *   Place a valid delegated-page descriptor first and an UNDELEGATED
  *   descriptor in the final slot of an otherwise empty host list. Donate the
- *   full list, then start reclaim and finish.
+ *   full list, then cancel and finish.
  *
  * Expected results:
  *   Donation returns RMI_ERROR_INPUT and the valid donor remains DELEGATED.
- *   Cleanup completes without reclaiming a prefix.
+ *   Cancellation completes without reclaiming a prefix.
  */
 TEST(sro_aux_tests, malformed_sparse_tail_does_not_accept_valid_prefix)
 {
@@ -506,7 +504,7 @@ TEST(sro_aux_tests, malformed_sparse_tail_does_not_accept_valid_prefix)
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
 		    granule_unlocked_state(tr_find_fine_granule(page)));
-	start_reclaim();
+	cancel();
 	finish(RMI_SUCCESS);
 }
 
@@ -522,8 +520,8 @@ TEST(sro_aux_tests, malformed_sparse_tail_does_not_accept_valid_prefix)
  *
  * Method:
  *   Donate an empty list with count ~0UL, then donate one page through the
- *   final list slot with the same count. Start reclaim with capacity zero and
- *   retry through the final slot with count ~0UL.
+ *   final list slot with the same count. Cancel, reclaim with capacity zero
+ *   and retry through the final slot with count ~0UL.
  *
  * Expected results:
  *   The empty donation consumes nothing and preserves the eight-page request.
@@ -542,7 +540,7 @@ TEST(sro_aux_tests, empty_list_and_page_boundary_preserve_pending_request)
 	((unsigned long *)list_pa)[ADDR_LIST_MAX_RANGES - 1UL] = desc(page);
 	donate(~0UL, GRANULE_SIZE - sizeof(unsigned long));
 	CHECK_EQUAL(1UL, res.x[1]);
-	start_reclaim();
+	cancel();
 	reclaim(list_pa, 0UL);
 	CHECK_EQUAL(0UL, res.x[1]);
 	CHECK_EQUAL(GRANULE_STATE_REC_AUX,
@@ -565,8 +563,8 @@ TEST(sro_aux_tests, empty_list_and_page_boundary_preserve_pending_request)
  *
  * Method:
  *   Donate a valid delegated page followed by the PARTIAL_SRO owner granule.
- *   Retry with the owner as the first donor, then start reclaim and return
- *   the accepted page.
+ *   Retry with the owner as the first donor, then cancel and reclaim the
+ *   accepted page.
  *
  * Expected results:
  *   The first call consumes one entry and requests seven more pages. The
@@ -587,7 +585,7 @@ TEST(sro_aux_tests, later_invalid_donor_keeps_prefix_and_first_invalid_donor_all
 	donate();
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	CHECK_EQUAL(0UL, res.x[1]);
-	start_reclaim();
+	cancel();
 	reclaim(list_pa);
 	CHECK_EQUAL(desc(page), list[0]);
 	finish(RMI_SUCCESS);
@@ -748,7 +746,7 @@ static void reclaim_copy_fault(unsigned int first_count, unsigned int retry_coun
 	list[0] = desc(pages[0]);
 	list[1] = desc(pages[1]);
 	donate(2UL);
-	start_reclaim();
+	cancel();
 	host_util_pas_enable(true);
 	CHECK_TRUE(host_util_pas_set(bad_list, 1UL, true));
 	reclaim(bad_list, first_count);
@@ -794,10 +792,10 @@ static void reclaim_copy_fault(unsigned int first_count, unsigned int retry_coun
  *   NS copy failure and CPU migration when retry capacity shrinks.
  *
  * Method:
- *   Donate two separated pages and start reclaim. Reclaim both through a
- *   secure output page, overwrite the now-DELEGATED AUX pages and repeat the
- *   faulty copy. Retry from CPU 1 with capacity one until both descriptors
- *   are returned.
+ *   Donate two separated pages and cancel. Reclaim both through a secure
+ *   output page, overwrite the now-DELEGATED AUX pages and repeat the faulty
+ *   copy. Retry from CPU 1 with capacity one until both descriptors are
+ *   returned.
  *
  * Expected results:
  *   Faulty copies return RMI_ERROR_INPUT with no descriptors written. The
@@ -821,10 +819,10 @@ TEST(sro_aux_tests, reclaim_copy_fault_survives_page_reuse_and_smaller_retry)
  *   pages when the retry capacity grows.
  *
  * Method:
- *   Donate two separated pages and start reclaim. Reclaim one through a
- *   secure output page, overwrite the now-DELEGATED first AUX page and repeat
- *   the faulty copy. Retry from CPU 1 with capacity two until both
- *   descriptors are returned.
+ *   Donate two separated pages and cancel. Reclaim one through a secure
+ *   output page, overwrite the now-DELEGATED first AUX page and repeat the
+ *   faulty copy. Retry from CPU 1 with capacity two until both descriptors
+ *   are returned.
  *
  * Expected results:
  *   Faulty copies return RMI_ERROR_INPUT with no descriptors written. The

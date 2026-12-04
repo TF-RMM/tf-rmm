@@ -3,7 +3,11 @@
  * SPDX-FileCopyrightText: Copyright TF-RMM Contributors.
  */
 
+#include <assert.h>
 #include <host_rmi_wrappers.h>
+#include <status.h>
+#include <stddef.h>
+#include <xlat_defs.h>
 
 /* Declaring SMC handler */
 void handle_ns_smc(unsigned int function_id,
@@ -56,6 +60,68 @@ void host_rmi_granule_range_undelegate(void *granule_start, void *granule_end,
 		      (uintptr_t)granule_end,
 		      0, 0, 0, 0, 0,
 		      res);
+}
+
+/* Finish each range operation before interpreting x1 as the progress address. */
+uintptr_t host_granule_range_transition(uintptr_t base, uintptr_t end, bool delegate)
+{
+	struct smc_result res;
+
+	while (base < end) {
+		if (delegate) {
+			host_rmi_granule_range_delegate((void *)base, (void *)end, &res);
+		} else {
+			host_rmi_granule_range_undelegate((void *)base, (void *)end, &res);
+		}
+
+		unsigned long handle = res.x[1];
+
+		while (unpack_return_code(res.x[0]).status == RMI_INCOMPLETE) {
+			unsigned long wrapper_handle = handle;
+			unsigned long donate_req;
+
+			assert(EXTRACT(RMI_OP_MEM_REQ, res.x[0]) == RMI_OP_MEM_REQ_NONE);
+			host_rmi_op_continue(&wrapper_handle, 0UL, &donate_req, &res);
+		}
+		if (res.x[0] != RMI_SUCCESS) {
+			break;
+		}
+		assert((res.x[1] > base) && (res.x[1] <= end));
+		base = res.x[1];
+	}
+	return base;
+}
+
+/*
+ * Convert each delegated range in the reclaimed descriptor list back to NS
+ * memory. Undelegated entries need no transition. Return zero on success or
+ * -1 for an invalid donor state or a failed undelegation.
+ */
+int host_sro_release_reclaimed(const uintptr_t *addr_list,
+				      unsigned long list_count)
+{
+	assert(addr_list != NULL);
+	for (unsigned long i = 0UL; i < list_count; i++) {
+		unsigned long desc = addr_list[i];
+		unsigned long state = EXTRACT(RMI_ADDR_RDESC_4K_ST, desc);
+
+		if (state == RMI_OP_MEM_DELEGATED) {
+			unsigned long level = XLAT_TABLE_LEVEL_MAX -
+				EXTRACT(RMI_ADDR_RDESC_4K_SZ, desc);
+			unsigned long size = XLAT_BLOCK_SIZE(level) *
+				EXTRACT(RMI_ADDR_RDESC_4K_CNT, desc);
+			uintptr_t base = EXTRACT(RMI_ADDR_RDESC_4K_ADDR, desc) <<
+					 GRANULE_SHIFT;
+
+			if (host_granule_range_transition(base, base + size, false) != base + size) {
+				return -1;
+			}
+		} else if (state != RMI_OP_MEM_UNDELEGATED) {
+			return -1;
+		}
+	}
+
+	return 0;
 }
 
 void host_rmi_rtt_data_map_init(void *rd, void *data, uintptr_t ipa, void *src,
@@ -575,13 +641,11 @@ void host_rmi_op_continue(void *handle, unsigned long flags,
 	*req = res->x[2];
 }
 
-void host_rmi_op_cancel(unsigned long handle, unsigned long flags,
-			struct smc_result *res)
+void host_rmi_op_cancel(unsigned long handle, struct smc_result *res)
 {
 	handle_ns_smc(SMC_RMI_OP_CANCEL,
-		      flags,
 		      handle,
-		      0, 0, 0, 0, 0,
+		      0, 0, 0, 0, 0, 0,
 		      res);
 }
 

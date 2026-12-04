@@ -39,7 +39,7 @@ struct smmuv3_dev *smmuv3_psmmu_find(unsigned long psmmu_ptr)
  * RMI_PSMMU_FLAGS_MSI is ignored. Setting RMI_PSMMU_FLAGS_PRI or
  * RMI_PSMMU_FLAGS_ATS results in an error.
  */
-bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, struct psmmu_params *params)
+bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, const struct psmmu_params *params)
 {
 	unsigned long flags = params->flags;
 
@@ -58,56 +58,30 @@ bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, struct psmmu_params *
 	return true;
 }
 
-void smmuv3_psmmu_set_active(struct smmuv3_dev *smmu)
+struct sro_smmu_object *smmuv3_psmmu_sro_lock(struct smmuv3_dev *smmu,
+					   unsigned int *state)
 {
 	assert(smmu != NULL);
+	assert(state != NULL);
 	spinlock_acquire(&smmu->lock);
-
-	assert(smmu->state == PSMMU_BUSY);
-
-	smmu->state = PSMMU_ACTIVE;
-	spinlock_release(&smmu->lock);
+	*state = smmu->state;
+	return &smmu->sro;
 }
 
-/*
- * Set the PSMMU state to PSMMU_INACTIVE.
- *
- * This function is called by the RMI_PSMMU_ACTIVATE
- * or RMI_PSMMU_DEACTIVATE command upon failure when
- * the expected PSMMU state is PSMMU_BUSY.
- */
-void smmuv3_psmmu_set_inactive(struct smmuv3_dev *smmu)
+void smmuv3_psmmu_sro_unlock(struct smmuv3_dev *smmu, unsigned int state)
 {
 	assert(smmu != NULL);
-	spinlock_acquire(&smmu->lock);
+	assert((state == PSMMU_ACTIVE) || (state == PSMMU_INACTIVE) ||
+	       (state == PSMMU_BUSY));
 
-	assert(smmu->state == PSMMU_BUSY);
-
-	smmu->state = PSMMU_INACTIVE;
-	spinlock_release(&smmu->lock);
-}
-
-/*
- * Set the PSMMU state to PSMMU_BUSY.
- *
- * This function is called by the RMI_PSMMU_ACTIVATE command
- * when the expected PSMMU state is PSMMU_INACTIVE, or by
- * RMI_PSMMU_DEACTIVATE when the PSMMU state is PSMMU_INACTIVE.
- */
-bool smmuv3_psmmu_set_busy(struct smmuv3_dev *smmu, unsigned int state)
-{
-	bool ret;
-
-	assert(smmu != NULL);
-	spinlock_acquire(&smmu->lock);
-
-	ret = (smmu->state == state);
-	if (ret) {
-		smmu->state = PSMMU_BUSY;
+	/* The SRO owner may read the state without holding the lock. */
+	if (smmu->state != state) {
+		/* Transitions between ACTIVE and INACTIVE must pass through BUSY. */
+		assert((smmu->state == PSMMU_BUSY) || (state == PSMMU_BUSY));
+		smmu->state = state;
 	}
 
 	spinlock_release(&smmu->lock);
-	return ret;
 }
 
 size_t smmuv3_psmmu_cmdq_alloc_size(struct smmuv3_dev *smmu)
@@ -142,7 +116,7 @@ int smmuv3_psmmu_activate(struct smmuv3_dev *smmu)
 		return ret;
 	}
 
-	smmuv3_psmmu_set_active(smmu);
+	/* Terminal SRO release publishes ACTIVE together with the idle binding. */
 
 	SMMU_DEBUG("PSMMU 0x%lx activated\n", smmu->ns_base_pa);
 	return 0;

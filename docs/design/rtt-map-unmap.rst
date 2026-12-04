@@ -139,7 +139,7 @@ descriptor, which the unassigned-form constructors leave clear:
      - Deferred work still owns the entry.
    * - ``[31:16]``
      - ``S2TTE_SW_HANDLE``
-     - 16-bit index of the owning SRO context in the global SRO pool.
+     - 16-bit index of the owning SRO context in the global pool.
 
 ``s2tte_set_drain_pending()`` stamps ``S2TTE_SW_DRAIN_PENDING_BIT`` and the
 SRO handle together. ``s2tte_set_tlbi_pending()`` adds

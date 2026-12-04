@@ -28,21 +28,28 @@ enum psmmu_l1_mem_range {
 
 struct smmuv3_dev;
 struct psmmu_params;
+struct sro_smmu_object;
 
 struct smmuv3_dev *smmuv3_psmmu_find(unsigned long psmmu_ptr);
-bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, struct psmmu_params *params);
+/* Caller holds the PSMMU lock while validating and saving parameters. */
+bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, const struct psmmu_params *params);
 bool smmuv3_psmmu_validate_sid(struct smmuv3_dev *smmu, unsigned long sid);
-bool smmuv3_psmmu_set_busy(struct smmuv3_dev *smmu, unsigned int state);
-void smmuv3_psmmu_set_active(struct smmuv3_dev *smmu);
-void smmuv3_psmmu_set_inactive(struct smmuv3_dev *smmu);
+
+/* Lock the PSMMU and return its Object-bound SRO and current device state. */
+struct sro_smmu_object *smmuv3_psmmu_sro_lock(struct smmuv3_dev *smmu,
+					   unsigned int *state);
+/* Publish the new state and release the lock after updating the binding. */
+void smmuv3_psmmu_sro_unlock(struct smmuv3_dev *smmu, unsigned int state);
+
+/* Allocation sizes depend only on configuration established at boot. */
+size_t smmuv3_psmmu_cmdq_alloc_size(struct smmuv3_dev *smmu);
+size_t smmuv3_psmmu_evtq_alloc_size(struct smmuv3_dev *smmu);
+size_t smmuv3_psmmu_strtab_size(struct smmuv3_dev *smmu);
 
 /*
  * These functions are called during RMI_PSMMU_ACTIVATE while
  * in the PSMMU_BUSY state. They do not acquire or release the lock.
  */
-size_t smmuv3_psmmu_cmdq_alloc_size(struct smmuv3_dev *smmu);
-size_t smmuv3_psmmu_evtq_alloc_size(struct smmuv3_dev *smmu);
-size_t smmuv3_psmmu_strtab_size(struct smmuv3_dev *smmu);
 int smmuv3_psmmu_register_st_l1(struct smmuv3_dev *smmu, uintptr_t l1_st_pa);
 int smmuv3_psmmu_register_queues(struct smmuv3_dev *smmu, uintptr_t cmdq_pa,
 				 uintptr_t evtq_pa);

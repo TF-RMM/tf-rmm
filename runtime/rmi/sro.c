@@ -69,14 +69,19 @@ sro_handle_cb sro_install_test_handler(unsigned long command, sro_handle_cb cb)
 
 static bool sro_find(unsigned long handle)
 {
-	return ((handle & SRO_OBJECT_HANDLE_FLAG_BIT) != 0UL) ?
-		sro_aux_resume(handle) : sro_ctx_find(handle);
+	if ((handle & SRO_OBJECT_HANDLE_FLAG_BIT) == 0UL) {
+		return sro_ctx_find(handle);
+	}
+	return (EXTRACT(SRO_OBJECT_HANDLE_TYPE, handle) == SRO_OBJECT_HANDLE_TYPE_PSMMU) ?
+		sro_smmu_resume(handle) : sro_aux_resume(handle);
 }
 
 static void sro_seal(void)
 {
 	if (sro_ctx_is_aux()) {
 		(void)sro_aux_yield();
+	} else if (sro_ctx_smmu_object() != NULL) {
+		(void)sro_smmu_yield();
 	} else {
 		(void)sro_ctx_seal();
 	}
@@ -86,6 +91,8 @@ static void sro_release(unsigned long result)
 {
 	if (sro_ctx_is_aux()) {
 		sro_aux_release(result);
+	} else if (sro_ctx_smmu_object() != NULL) {
+		sro_smmu_release(result);
 	} else {
 		sro_ctx_release();
 	}

@@ -292,7 +292,8 @@ unsigned long sro_aux_yield(void)
 /*
  * Invoke the layout's terminal release callback.
  * The callback finishes the binding and publishes the created object or releases
- * its owner after creation or rollback.
+ * its owner. Only success in CREATE counts as creation; successful cancellation
+ * after reclaim must release the owner instead.
  *
  * Args:
  *  result - terminal RMI result for the current RESERVED operation.
@@ -300,9 +301,12 @@ unsigned long sro_aux_yield(void)
 void sro_aux_release(unsigned long result)
 {
 	const struct sro_aux_layout *layout = sro_aux_layout();
-	bool created = (my_sro_protocol()->init_command == layout->create_fid) &&
-		       (result == RMI_SUCCESS);
 
+	/* Mark as created only when the create command succeeds in CREATE. */
+	bool created = (my_sro_protocol()->init_command == layout->create_fid) &&
+		       (my_sro_aux_object()->phase == SRO_AUX_CREATE) && (result == RMI_SUCCESS);
+
+	/* Cancelled creation also finishes with SUCCESS, after reclaim completes. */
 	layout->release(created);
 }
 
@@ -333,7 +337,9 @@ void sro_aux_init_create(struct sro_aux_object *object, unsigned int aux_count,
 	protocol->transfer_req = aux_count * GRANULE_SIZE;
 	protocol->expected_fid = (aux_count == 0U) ? SMC_RMI_OP_CONTINUE :
 		SMC_RMI_OP_MEM_DONATE;
-	protocol->can_cancel = false;
+	protocol->can_cancel = aux_count != 0U;
+
+	/* Return the initial response indicating the memory request status. */
 	res->x[0] = pack_return_code_incomplete((aux_count == 0U) ?
 		RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_DONATE, SRO_CAN_CANCEL_FLAG(protocol));
 	res->x[2] = (aux_count == 0U) ? 0UL :
@@ -365,6 +371,13 @@ void sro_aux_init_destroy(struct sro_aux_object *object, struct granule *g_aux[]
 /* Dispatch validated follow-ups; shared wrappers retain pending list output. */
 void sro_aux_continue(unsigned long fid, struct smc_result *res)
 {
+	/* Dispatch based on the follow-up command identifier. */
+	if (fid == SMC_RMI_OP_CANCEL) {
+		/* Handle the cancel follow-up command for the current AUX operation. */
+		assert(my_sro_aux_object()->phase == SRO_AUX_DONATE);
+		sro_aux_start_reclaim(res, RMI_SUCCESS);
+		return;
+	}
 	switch (my_sro_aux_object()->phase) {
 	case SRO_AUX_DONATE:
 		sro_obj_memory_donate(fid, res);

@@ -10,6 +10,8 @@
 
 #include <assert.h>
 #include <debug.h>
+#include <smmuv3.h>
+#include <smmuv3_sro.h>
 #include <spinlock.h>
 #include <utils_def.h>
 
@@ -587,6 +589,18 @@ struct smmuv3_dev {
 	 */
 	unsigned int state;
 
+	/*
+	 * The PSMMU lock protects the device state, SRO binding and
+	 * protocol ownership transitions.
+	 *
+	 * The CPU owning a RESERVED context has exclusive access to the
+	 * mutable continuation payload and address-list buffer.
+	 *
+	 * The initiating command and owning SMMU pointer remain unchanged
+	 * throughout the binding lifetime.
+	 */
+	struct sro_smmu_object sro;
+
 	spinlock_t lock;
 };
 
@@ -605,6 +619,10 @@ struct smmuv3_driv {
 	/* Indicates whether the driver is initialized */
 	bool is_init;
 };
+
+/* SMMUV3_DRIVER_MAX_SIZE reserves one header page and two per device. */
+COMPILER_ASSERT(sizeof(struct smmuv3_driv) <= GRANULE_SIZE);
+COMPILER_ASSERT(sizeof(struct smmuv3_dev) <= 2UL * GRANULE_SIZE);
 
 static inline uintptr_t smmu_l2tab_va(struct smmuv3_dev *smmu,
 				      unsigned long l1_idx)

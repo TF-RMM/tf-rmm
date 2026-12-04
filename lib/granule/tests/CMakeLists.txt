@@ -17,3 +17,9 @@ rmm_build_unittest(NAME granule
                    SOURCES "tests/granule.cpp"
                    ITERATIONS 10)
 
+rmm_build_unittest(NAME tracking_sro_cancel
+                   TARGET rmm-lib-granule
+                   LIBRARIES rmm-lib-slot_buf rmm-platform
+                   SOURCES "tests/tracking_sro_cancel.cpp"
+                   ITERATIONS 1)
+

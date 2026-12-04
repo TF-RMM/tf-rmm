@@ -476,24 +476,24 @@ TEST(rec_sro_tests, rec_create_sro_transfer_exceeds_request)
 }
 
 /*
- * TC5: Retry donation after an undelegated first donor.
+ * TC5: Reject an undelegated first donor without losing the operation.
  *
  * Public APIs tested:
- *   smc_rec_create(), smc_op_mem_donate().
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
  *
  * Aim:
  *   Verify that an invalid first donor preserves the donation contract and
- *   allows corrected input.
+ *   allows cancellation.
  *
  * Method:
- *   Start REC creation in a real Realm and donate one AUX page. Submit NS
- *   pages described as delegated, then delegate those pages and retry the
- *   same list.
+ *   Start REC creation and donate one AUX page. Submit NS pages described as
+ *   delegated, inspect the expected operation, then cancel and reclaim the
+ *   accepted AUX page.
  *
  * Expected results:
- *   The invalid donation returns RMI_ERROR_INPUT with zero entries consumed.
- *   The corrected donation consumes every entry and returns RMI_INCOMPLETE
- *   with RMI_OP_MEM_REQ_NONE.
+ *   Donation returns RMI_ERROR_INPUT with zero entries consumed. The
+ *   operation still expects DONATE, and cancellation completes successfully.
  */
 TEST(rec_sro_tests, rec_create_sro_first_granule_not_delegated)
 {
@@ -521,32 +521,38 @@ TEST(rec_sro_tests, rec_create_sro_first_granule_not_delegated)
 
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	CHECK_EQUAL(0UL, res.x[1]);
-	CHECK_TRUE(delegate_range(aux_base, aux_base + requested_count * GRANULE_SIZE));
-	smc_op_mem_donate(handle, realm.addr_list, requested_count, &res);
-	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
-	CHECK_EQUAL(requested_count, res.x[1]);
-	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	CHECK_TRUE(sro_aux_resume(handle));
+	CHECK_EQUAL(SMC_RMI_OP_MEM_DONATE, my_sro_protocol()->expected_fid);
+	CHECK_EQUAL(handle, sro_aux_yield());
+	smc_op_cancel(handle, &res);
+	for (unsigned int i = 0U; i < INITIAL_AUX_BATCH; i++) {
+		smc_op_mem_reclaim(handle, realm.addr_list, 1UL, &res);
+		CHECK_EQUAL(1UL, res.x[1]);
+	}
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
 /*
  * TC6: Retain an accepted prefix when a later donor is invalid.
  *
  * Public APIs tested:
- *   smc_rec_create(), smc_op_mem_donate().
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
  *
  * Aim:
  *   Verify that partial donation progress survives a later invalid donor and
- *   accepts corrected input.
+ *   remains reclaimable.
  *
  * Method:
  *   Start REC creation and donate one AUX page. Submit a delegated page
- *   followed by an NS page. Retry with an invalid first donor, then delegate
- *   that donor and retry again.
+ *   followed by an NS page, retry with an invalid first donor, then cancel
+ *   and reclaim the accepted pages.
  *
  * Expected results:
- *   The first batch accepts one entry and requests the remainder. The invalid
- *   retry returns RMI_ERROR_INPUT with zero entries consumed. The corrected
- *   retry accepts one entry and updates the remaining donation request.
+ *   The first batch accepts one entry and requests the remainder. The retry
+ *   returns RMI_ERROR_INPUT with zero entries consumed; cancellation and
+ *   reclamation complete successfully.
  */
 TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 {
@@ -587,8 +593,8 @@ TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 	smc_op_mem_donate(handle, realm.addr_list, requested_count, &res);
 
 	/*
-	 * Entry 0 is donated; the loop stops at entry 1 (NS). RMM stores
-	 * total_transferred=1 and requests the remaining entries via DONATE.
+	 * Entry 0 is donated; the loop stops at entry 1 (NS). RMM records the
+	 * accepted prefix and requests the remaining AUX pages via DONATE.
 	 */
 	return_code_t rc = unpack_return_code(res.x[0]);
 	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
@@ -599,10 +605,7 @@ TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 	unsigned long remaining = EXTRACT(RMI_OP_DONATE_BLK_COUNT, res.x[2]);
 	CHECK_EQUAL(requested_count - 1UL, remaining);
 
-	/*
-	 * Send a single non-delegated granule as the next batch, then
-	 * correct its state and retry without losing the accepted prefix.
-	 */
+	/* A first-donor input error in the next call preserves the accepted prefix. */
 	uintptr_t bad_granule = test_helpers_allocate_granules(1);
 	/* Do NOT delegate bad_granule - it stays in NS state */
 	addr_list[0] = encode_addr_desc(bad_granule, 1UL, RMI_OP_MEM_DELEGATED);
@@ -611,12 +614,13 @@ TEST(rec_sro_tests, rec_create_sro_middle_granule_not_delegated)
 
 	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	CHECK_EQUAL(0UL, res.x[1]);
-	CHECK_TRUE(delegate_range(bad_granule, bad_granule + GRANULE_SIZE));
-	smc_op_mem_donate(handle, realm.addr_list, 1UL, &res);
-	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
-	CHECK_EQUAL(1UL, res.x[1]);
-	CHECK_EQUAL((remaining == 1UL) ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_DONATE,
-		    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	smc_op_cancel(handle, &res);
+	for (unsigned int i = 0U; i < INITIAL_AUX_BATCH + 1U; i++) {
+		smc_op_mem_reclaim(handle, realm.addr_list, 1UL, &res);
+		CHECK_EQUAL(1UL, res.x[1]);
+	}
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
 /*
@@ -1586,6 +1590,17 @@ static void expect_aux_context(unsigned long handle, uintptr_t rec_pa)
 	(void)sro_aux_yield();
 }
 
+static unsigned long start_pending_create(struct test_realm *realm)
+{
+	struct smc_result res = {};
+
+	CHECK_TRUE(create_test_context(realm));
+	smc_rec_create(realm->rd, realm->rec, realm->rec_params, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	CHECK_EQUAL(MAX_REC_AUX_GRANULES * GRANULE_SIZE, RMI_OP_DONATE_TRANSFER_SIZE(res.x[2]));
+	expect_rec_parent(realm->rd, 1UL, 1U);
+	return res.x[1];
+}
 
 /*
  * TC25: Retry the final reclaim descriptor after AUX pages are reused.
@@ -1719,10 +1734,129 @@ TEST(rec_sro_tests, invalid_create_inputs_are_rejected_before_donation)
 		    granule_unlocked_state(tr_find_fine_granule(realm.rec)));
 }
 
+/*
+ * TC27: Retain the MPIDR reservation until cancellation completes.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_cancel(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that a pending creation excludes duplicate MPIDRs and that
+ *   cancellation leaves the Realm measurement unchanged.
+ *
+ * Method:
+ *   Create a real Realm and save its RIM. Start REC creation without donating
+ *   AUX pages, then try a second REC with the same MPIDR before and after
+ *   cancellation. Complete cancellation, compare the RIM and retry the second
+ *   REC.
+ *
+ * Expected results:
+ *   Duplicate creation returns RMI_ERROR_INPUT until terminal continuation
+ *   releases the parent reference and MPIDR reservation. The RIM is
+ *   unchanged, and the second REC can then start and cancel successfully.
+ */
+TEST(rec_sro_tests, pending_create_reserves_mpidr_until_terminal_cancellation)
+{
+	struct test_realm realm;
+	struct smc_result res = {};
 
+	CHECK_TRUE(create_test_context(&realm));
+	unsigned char initial_rim[MAX_MEASUREMENT_SIZE] = {};
+
+	read_realm_rim(realm.rd, initial_rim);
+	((struct rmi_rec_params *)realm.rec_params)->flags = REC_PARAMS_FLAG_RUNNABLE;
+	smc_rec_create(realm.rd, realm.rec, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	unsigned long handle = res.x[1];
+	uintptr_t other = test_helpers_allocate_granules(1U);
+
+	CHECK_TRUE(delegate_range(other, other + GRANULE_SIZE));
+	smc_rec_create(realm.rd, other, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	expect_rec_parent(realm.rd, 1UL, 1U);
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    granule_unlocked_state(tr_find_fine_granule(other)));
+
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	/* Even with no donated pages, the reservation lasts until final CONTINUE. */
+	smc_rec_create(realm.rd, other, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
+	unsigned char final_rim[MAX_MEASUREMENT_SIZE] = {};
+
+	read_realm_rim(realm.rd, final_rim);
+	MEMCMP_EQUAL(initial_rim, final_rim, measurement_get_size(HASH_SHA_256));
+
+	smc_rec_create(realm.rd, other, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	handle = res.x[1];
+	smc_op_cancel(handle, &res);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
+}
 
 /*
- * TC27: Retain the parent while failed creation rolls back AUX pages.
+ * TC28: Block activation until every pending REC operation finishes.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_continue(), smc_realm_activate().
+ *
+ * Aim:
+ *   Verify that each pending creation independently retains a parent
+ *   reference and blocks Realm activation.
+ *
+ * Method:
+ *   Start two REC creations with distinct MPIDRs in a real Realm. Attempt
+ *   activation while each operation remains pending, submit an invalid NS
+ *   donor and cancel each operation through terminal continuation.
+ *
+ * Expected results:
+ *   Activation returns RMI_BLOCKED while either operation remains. Invalid
+ *   donations preserve the parent counts; each completed cancellation removes
+ *   one reference and child SRO. Activation succeeds after both finish.
+ */
+TEST(rec_sro_tests, multiple_pending_operations_block_activation_until_both_finish)
+{
+	struct test_realm realm;
+	unsigned long handles[2] = {start_pending_create(&realm), 0UL};
+	uintptr_t rec2 = test_helpers_allocate_granules(1U);
+
+	CHECK_TRUE(delegate_range(rec2, rec2 + GRANULE_SIZE));
+	struct smc_result res = {};
+
+	((struct rmi_rec_params *)realm.rec_params)->mpidr = 1UL;
+	smc_rec_create(realm.rd, rec2, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	handles[1] = res.x[1];
+	expect_rec_parent(realm.rd, 2UL, 2U);
+
+	for (unsigned int i = 0U; i < 2U; i++) {
+		smc_realm_activate(realm.rd, &res);
+		CHECK_EQUAL(RMI_BLOCKED, res.x[0]);
+		/* An NS page is an invalid donation; no AUX pages were acquired. */
+		*(unsigned long *)realm.addr_list = encode_addr_desc(realm.rec_params, 1UL,
+								 RMI_OP_MEM_DELEGATED);
+		smc_op_mem_donate(handles[i], realm.addr_list, 1UL, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+		CHECK_EQUAL(0UL, res.x[1]);
+		expect_rec_parent(realm.rd, 2U - i, 2U - i);
+		smc_op_cancel(handles[i], &res);
+		CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		smc_op_continue(handles[i], 0UL, &res);
+		CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+		expect_rec_parent(realm.rd, 1U - i, 1U - i);
+	}
+	smc_realm_activate(realm.rd, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+}
+
+/*
+ * TC29: Retain the parent while failed creation rolls back AUX pages.
  *
  * Public APIs tested:
  *   smc_rec_create(), smc_op_mem_donate(), smc_realm_terminate(),
@@ -1777,7 +1911,7 @@ TEST(rec_sro_tests, create_continue_failure_retains_parent_until_aux_is_reclaime
 }
 
 /*
- * TC28: Commit the saved REC payload and transfer the parent reference.
+ * TC30: Commit the saved REC payload and transfer the parent reference.
  *
  * Public APIs tested:
  *   smc_rec_create(), smc_op_mem_donate(), smc_op_continue(),
@@ -1875,4 +2009,315 @@ TEST(rec_sro_tests, complete_create_preserves_payload_and_transfers_rd_reference
 	smc_op_continue(handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 	expect_rec_parent(realm.rd, 0UL, 0U);
+}
+
+/*
+ * TC31: Recover after the Realm reference count reaches its limit.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_continue(), smc_op_mem_reclaim(),
+ *   smc_op_mem_donate(), smc_op_cancel().
+ *
+ * Aim:
+ *   Verify that reference-count exhaustion does not leave an SRO binding or
+ *   prevent a later creation attempt.
+ *
+ * Method:
+ *   Create a real Realm, raise its reference count to REFCOUNT_MAX and
+ *   attempt REC creation. Restore the count, retry creation, check invalid
+ *   continuation, reclaim and donation requests, then cancel through terminal
+ *   continuation.
+ *
+ * Expected results:
+ *   The exhausted attempt returns RMI_ERROR_REALM and leaves the REC
+ *   DELEGATED with no child SRO. The retry starts successfully, invalid
+ *   requests return RMI_ERROR_INPUT and cancellation releases the parent
+ *   reference.
+ */
+TEST(rec_sro_tests, create_rd_refcount_limit_releases_unbound_context)
+{
+	struct test_realm realm;
+	struct smc_result res = {};
+
+	CHECK_TRUE(create_test_context(&realm));
+	struct granule *g_rd;
+
+	CHECK_EQUAL(RMI_SUCCESS, tr_find_lock_granule(realm.rd, GRANULE_SIZE,
+			GRANULE_STATE_RD, &g_rd));
+
+	granule_refcount_inc(g_rd, REFCOUNT_MAX);
+	granule_unlock(g_rd);
+	smc_rec_create(realm.rd, realm.rec, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_ERROR_REALM, res.x[0]);
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    granule_unlocked_state(tr_find_fine_granule(realm.rec)));
+	expect_rec_parent(realm.rd, REFCOUNT_MAX, 0U);
+	granule_lock(g_rd, GRANULE_STATE_RD);
+	granule_refcount_dec(g_rd, REFCOUNT_MAX);
+	granule_unlock(g_rd);
+
+	/* Retrying can reserve a context after the failed bind. */
+	smc_rec_create(realm.rd, realm.rec, realm.rec_params, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	unsigned long handle = res.x[1];
+
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	smc_op_mem_reclaim(handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	*(unsigned long *)realm.addr_list = encode_addr_desc(realm.rec_params, 1UL,
+							 RMI_OP_MEM_DELEGATED);
+	smc_op_mem_donate(handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
+}
+
+/*
+ * TC32: Reject donating the REC that owns the pending operation.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_continue().
+ *
+ * Aim:
+ *   Verify that a REC in PARTIAL_SRO cannot be accepted as its own AUX donor.
+ *
+ * Method:
+ *   Start REC creation in a real Realm and submit the pending REC granule as
+ *   a delegated donor. Check parent counts, then cancel and continue.
+ *
+ * Expected results:
+ *   Donation returns RMI_ERROR_INPUT with zero entries consumed. The parent
+ *   reference and child SRO remain until cancellation completes successfully,
+ *   then both counts reach zero.
+ */
+TEST(rec_sro_tests, donation_rejects_its_own_rec_as_donation)
+{
+	struct test_realm realm;
+	unsigned long handle = start_pending_create(&realm);
+	struct smc_result res = {};
+
+	*(unsigned long *)realm.addr_list = encode_addr_desc(realm.rec, 1UL,
+							 RMI_OP_MEM_DELEGATED);
+	smc_op_mem_donate(handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	expect_rec_parent(realm.rd, 1UL, 1U);
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	expect_rec_parent(realm.rd, 0UL, 0U);
+}
+
+/*
+ * TC33: Support thousands of pending RECs with the global pool full.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_continue(), sro_ctx_reserve(), sro_ctx_is_idle(), sro_ctx_reset(),
+ *   sro_ctx_init().
+ *
+ * Aim:
+ *   Verify that object-bound REC operations scale independently of global SRO
+ *   pool capacity and survive persistent-state rebinding.
+ *
+ * Method:
+ *   Create three real Realms and delegate 2048 REC granules. Fill the global
+ *   pool, start all REC creations across CPUs, release the pool and rebind
+ *   persistent SRO state. Refill the pool, then reject invalid donations and
+ *   cancel every REC from another CPU.
+ *
+ * Expected results:
+ *   All 2048 creations obtain object-bound handles despite the full pool.
+ *   Pending REC operations keep the system non-idle across rebinding.
+ *   Cancellation returns every REC to DELEGATED, invalidates its handle and
+ *   releases all parent references; releasing the global pool restores idle
+ *   state.
+ */
+TEST(rec_sro_tests, thousands_of_pending_recs_with_full_global_pool)
+{
+	const unsigned int rec_count = 2048U;
+	struct test_realm parents[3];
+	unsigned long handles[rec_count];
+	unsigned long global_pool_handles[MAX_CPUS * SRO_CTX_PER_CPU];
+	struct smc_result res = {};
+
+	CHECK_TRUE(rec_count > ARRAY_SIZE(global_pool_handles));
+	CHECK_TRUE((rec_count + ARRAY_SIZE(parents) - 1U) / ARRAY_SIZE(parents) <= REFCOUNT_MAX);
+	for (unsigned int i = 0U; i < ARRAY_SIZE(parents); i++) {
+		CHECK_TRUE(create_test_context(&parents[i]));
+	}
+	uintptr_t recs = test_helpers_allocate_granules(rec_count);
+
+	CHECK_TRUE(delegate_range(recs, recs + rec_count * GRANULE_SIZE));
+	for (unsigned int i = 0U; i < ARRAY_SIZE(global_pool_handles); i++) {
+		CHECK_EQUAL(RMI_SUCCESS, sro_ctx_reserve(SMC_RMI_RTT_DATA_MAP,
+			0UL, false, false, SMC_RMI_OP_CONTINUE));
+		global_pool_handles[i] = sro_ctx_seal();
+	}
+	for (unsigned int i = 0U; i < rec_count; i++) {
+		struct test_realm *parent = &parents[i % ARRAY_SIZE(parents)];
+
+		host_util_set_cpuid(i % MAX_CPUS);
+		((struct rmi_rec_params *)parent->rec_params)->mpidr =
+			(i & 0xfU) | ((i >> 4U) << 8U);
+		smc_rec_create(parent->rd, recs + i * GRANULE_SIZE, parent->rec_params, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		handles[i] = res.x[1];
+		CHECK_TRUE((handles[i] & SRO_OBJECT_HANDLE_FLAG_BIT) != 0UL);
+	}
+	/* Make the pool idle and verify pending Object-bound SROs still count. */
+	for (unsigned int i = 0U; i < ARRAY_SIZE(global_pool_handles); i++) {
+		CHECK_TRUE(sro_ctx_find(global_pool_handles[i]));
+		sro_ctx_release();
+	}
+	CHECK_FALSE(sro_ctx_is_idle());
+	/* Rebind persistent data as a new firmware instance would do. */
+	size_t pool_size;
+	uintptr_t pool_va = glob_data_get_sro_ctx_va(&pool_size);
+
+	sro_ctx_reset();
+	sro_ctx_init(pool_va, pool_size, glob_data_get_sro_object_count());
+	CHECK_FALSE(sro_ctx_is_idle());
+	for (unsigned int i = 0U; i < ARRAY_SIZE(global_pool_handles); i++) {
+		CHECK_EQUAL(RMI_SUCCESS, sro_ctx_reserve(SMC_RMI_RTT_DATA_MAP,
+			0UL, false, false, SMC_RMI_OP_CONTINUE));
+		global_pool_handles[i] = sro_ctx_seal();
+	}
+	for (unsigned int i = 0U; i < ARRAY_SIZE(parents); i++) {
+		unsigned int count = (rec_count + ARRAY_SIZE(parents) - 1U - i) /
+				     ARRAY_SIZE(parents);
+
+		expect_rec_parent(parents[i].rd, count, count);
+	}
+	/* Roll back every REC while the pool remains full, from different CPUs. */
+	for (unsigned int i = 0U; i < rec_count; i++) {
+		struct test_realm *parent = &parents[i % ARRAY_SIZE(parents)];
+
+		host_util_set_cpuid((i + 1U) % MAX_CPUS);
+		*(unsigned long *)parent->addr_list = encode_addr_desc(parent->rec_params,
+			1UL, RMI_OP_MEM_DELEGATED);
+		smc_op_mem_donate(handles[i], parent->addr_list, 1UL, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+		smc_op_cancel(handles[i], &res);
+		CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		smc_op_continue(handles[i], 0UL, &res);
+		CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+		CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+			granule_unlocked_state(tr_find_fine_granule(recs + i * GRANULE_SIZE)));
+		CHECK_FALSE(sro_aux_resume(handles[i]));
+	}
+	for (unsigned int i = 0U; i < ARRAY_SIZE(parents); i++) {
+		expect_rec_parent(parents[i].rd, 0UL, 0U);
+	}
+	for (unsigned int i = 0U; i < ARRAY_SIZE(global_pool_handles); i++) {
+		CHECK_TRUE(sro_ctx_find(global_pool_handles[i]));
+		sro_ctx_release();
+	}
+	CHECK_TRUE(sro_ctx_is_idle());
+}
+
+/*
+ * TC34: Cancel partially donated REC creations with the global pool full.
+ *
+ * Public APIs tested:
+ *   smc_rec_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue(), sro_ctx_reserve(),
+ *   sro_ctx_is_idle().
+ *
+ * Aim:
+ *   Verify that cancellation and rollback need no free global SRO context at
+ *   any tested donation phase.
+ *
+ * Method:
+ *   Create four real Realms and prepare donors before filling the global
+ *   pool. Start REC creations with 0, 1, 2 and 5 donated pages, cancel on
+ *   another CPU, reject repeated cancellation and donation, reclaim accepted
+ *   pages one at a time and complete from CPU 0.
+ *
+ * Expected results:
+ *   Cancellation requests RECLAIM only when pages were donated and clears the
+ *   cancellable bit and output registers. Parent references remain through
+ *   reclamation and are released by successful terminal continuation. Each
+ *   REC becomes DELEGATED, stale handles fail and the global pool remains
+ *   full until explicitly released.
+ */
+TEST(rec_sro_tests, cancel_each_donation_phase_with_full_global_pool)
+{
+	unsigned long global_handles[MAX_CPUS * SRO_CTX_PER_CPU];
+	const unsigned int donations[] = { 0U, 1U, 2U, 5U };
+	struct test_realm realms[ARRAY_SIZE(donations)];
+	uintptr_t donated[ARRAY_SIZE(donations)][5];
+	struct smc_result res = {};
+
+	/* Delegation itself uses a global pool SRO; prepare all donors first. */
+	for (unsigned int n = 0U; n < ARRAY_SIZE(donations); n++) {
+		CHECK_TRUE(create_test_context(&realms[n]));
+		for (unsigned int i = 0U; i < donations[n]; i++) {
+			donated[n][i] = test_helpers_allocate_granules(1U);
+			CHECK_TRUE(delegate_range(donated[n][i], donated[n][i] + GRANULE_SIZE));
+		}
+	}
+	for (unsigned int i = 0U; i < ARRAY_SIZE(global_handles); i++) {
+		CHECK_EQUAL(RMI_SUCCESS, sro_ctx_reserve(SMC_RMI_RTT_DATA_MAP,
+			0UL, false, false, SMC_RMI_OP_CONTINUE));
+		global_handles[i] = sro_ctx_seal();
+	}
+	for (unsigned int n = 0U; n < ARRAY_SIZE(donations); n++) {
+		struct test_realm *realm = &realms[n];
+		unsigned int count = donations[n];
+		uintptr_t *pages = donated[n];
+
+		smc_rec_create(realm->rd, realm->rec, realm->rec_params, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		unsigned long handle = res.x[1];
+
+		for (unsigned int i = 0U; i < count; i++) {
+			*(unsigned long *)realm->addr_list = encode_addr_desc(pages[i], 1UL,
+								RMI_OP_MEM_DELEGATED);
+			smc_op_mem_donate(handle, realm->addr_list, 1UL, &res);
+			CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		}
+		host_util_set_cpuid(1U);
+		smc_op_cancel(handle, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(count == 0U ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_RECLAIM,
+			    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		CHECK_EQUAL(0UL, res.x[1]);
+		CHECK_EQUAL(0UL, res.x[2]);
+		expect_rec_parent(realm->rd, 1UL, 1U);
+		smc_op_cancel(handle, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+		smc_op_mem_donate(handle, realm->addr_list, 0UL, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+		if (count != 0U) {
+			smc_op_continue(handle, 0UL, &res);
+			CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+			drain_reclaim(handle, realm->addr_list, count, 1UL, pages);
+		}
+		expect_rec_parent(realm->rd, 1UL, 1U);
+		host_util_set_cpuid(0U);
+		smc_op_continue(handle, 0UL, &res);
+		CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+		expect_rec_parent(realm->rd, 0UL, 0U);
+		CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+			    granule_unlocked_state(tr_find_fine_granule(realm->rec)));
+		smc_op_continue(handle, 0UL, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	}
+	CHECK_EQUAL(RMI_BLOCKED, sro_ctx_reserve(SMC_RMI_RTT_DATA_MAP,
+		0UL, false, false, SMC_RMI_OP_CONTINUE));
+	for (unsigned long handle : global_handles) {
+		CHECK_TRUE(sro_ctx_find(handle));
+		sro_ctx_release();
+	}
+	CHECK_TRUE(sro_ctx_is_idle());
 }

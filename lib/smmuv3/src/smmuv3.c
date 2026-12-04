@@ -66,41 +66,21 @@ static unsigned int calc_streamid_bits(unsigned int sid_max)
 }
 
 /*
- * Memory layout of SMMU driver structure within a single granule:
+ * Memory layout of the page-aligned SMMU driver allocation:
  *
- * ┌─────────────────────────────────────────────────────┐ ← GRANULE start (aligned)
- * │                                                     │
- * │  struct smmuv3_driv                                 │
- * │  ┌────────────────────────────────────────────────┐ │
- * │  │ ....                                           │ │
- * │  │ struct smmuv3_dev *smmuv3_devs  ───────────────┼─┼─┐
- * │  └────────────────────────────────────────────────┘ │ │
- * │                                                     │ │
- * ├─────────────────────────────────────────────────────┤ │
- * │  struct smmuv3_dev[0]                               │◄┘
- * │  ┌────────────────────────────────────────────────┐ │
- * │  │ ...............                                │ │
- * │  └────────────────────────────────────────────────┘ │
- * │                                                     │
- * │  struct smmuv3_dev[1]                               │
- * │  ┌────────────────────────────────────────────────┐ │
- * │  │ ...                                            │ │
- * │  └────────────────────────────────────────────────┘ │
- * │                                                     │
- * │  ...                                                │
- * │                                                     │
- * │  struct smmuv3_dev[num_smmus-1]                     │
- * │  ┌────────────────────────────────────────────────┐ │
- * │  │ ...                                            │ │
- * │  └────────────────────────────────────────────────┘ │
- * │                                                     │
- * │  <unused space>                                     │
- * │                                                     │
- * └─────────────────────────────────────────────────────┘ ← GRANULE end
- *                                                           (GRANULE_SIZE bytes)
+ * +--------------------------------------------------+ <- Allocation start
+ * | struct smmuv3_driv                               |
+ * |   smmuv3_devs -----------------------------------+---+
+ * +--------------------------------------------------+   |
+ * | struct smmuv3_dev[0], including its SRO payload  | <-+
+ * | ...                                              |
+ * | struct smmuv3_dev[num_smmus - 1]                 |
+ * +--------------------------------------------------+
+ * | Padding to the next granule boundary             |
+ * +--------------------------------------------------+ <- Allocation end
  *
  * Note: sizeof(struct smmuv3_driv) + num_smmus * sizeof(struct smmuv3_dev)
- *	 must be <= GRANULE_SIZE (typically 4KB).
+ *	 is rounded up to a whole number of granules.
  */
 
 /* cppcheck-suppress misra-c2012-8.7 */
@@ -137,21 +117,10 @@ uintptr_t smmuv3_driver_setup(struct smmu_list *plat_smmu_list,
 	/* Size of SMMUv3 device records */
 	devs_size = plat_smmu_list->num_smmus * sizeof(struct smmuv3_dev);
 
-	/*
-	 * Ensure the driver structure and all SMMUv3 device records
-	 * fit in one granule.
-	 */
-	size = devs_size + sizeof(struct smmuv3_driv);
+	/* Include each device's Object-bound SRO and full address-list buffer. */
+	size = round_up(devs_size + sizeof(struct smmuv3_driv), GRANULE_SIZE);
 
-	if (size > GRANULE_SIZE) {
-		*out_pa = 0UL;
-		*out_sz = 0UL;
-		ERROR("Not enough space to allocate SMMUv3 data of 0x%lx bytes\n",
-			size);
-		return 0UL;
-	}
-
-	ret = rmm_el3_ifc_reserve_memory(GRANULE_SIZE, 0U, GRANULE_SIZE, out_pa);
+	ret = rmm_el3_ifc_reserve_memory(size, 0U, GRANULE_SIZE, out_pa);
 	if (ret != 0) {
 		ERROR("Failed to reserve memory for smmu_layout\n");
 		*out_pa = 0UL;
@@ -159,7 +128,7 @@ uintptr_t smmuv3_driver_setup(struct smmu_list *plat_smmu_list,
 		return 0UL;
 	}
 
-	va = smmuv3_arch_map(GRANULE_SIZE, MT_RW_DATA | MT_REALM, *out_pa, true);
+	va = smmuv3_arch_map(size, MT_RW_DATA | MT_REALM, *out_pa, true);
 	if (va == 0UL) {
 		ERROR("Failed to allocate VA for smmu_layout\n");
 		*out_pa = 0UL;
@@ -168,7 +137,7 @@ uintptr_t smmuv3_driver_setup(struct smmu_list *plat_smmu_list,
 	}
 
 	assert(*out_pa != 0UL);
-	*out_sz = GRANULE_SIZE;
+	*out_sz = size;
 
 	driver = (struct smmuv3_driv *)va;
 

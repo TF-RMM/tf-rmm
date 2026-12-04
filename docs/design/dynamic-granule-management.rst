@@ -309,6 +309,14 @@ now-unused fine metadata. The marker remains set until reclaim finishes.
 In this allocation mode, entering or leaving ``FINE`` always transfers at
 least one page; a completed transition leaves no unused fine backing behind.
 
+While requesting metadata donations, SET_TRACKING advertises
+``RMI_OP_CAN_CANCEL``. Cancellation stops donation and reclaims every accepted
+page, preserving the original tracking state. With no accepted pages, it
+requests a final continuation immediately. The pending marker remains set until
+``RMI_OP_CONTINUE`` returns ``RMI_SUCCESS`` and releases the handle. Cancellation
+is rejected during a nested EL3 continuation, after all metadata has arrived,
+and throughout reclaim.
+
 Where donated pages come from
 -----------------------------
 
@@ -382,8 +390,9 @@ The Host always uses ``H``; it never sees or submits ``C``.
 Both operations' progress is saved in the same RMM SRO context, in
 ``sro_tracking_ctx``. No second SRO handle is needed, and SET_TRACKING does
 not call the RMI range-delegation or range-undelegation handlers.
-It cannot be cancelled. Its pending marker excludes other region users until
-it finishes, but Granule locks are released before each return to the Host.
+A pending nested EL3 operation cannot be cancelled. Its pending marker excludes
+other region users until SET_TRACKING finishes, but Granule locks are released
+before each return to the Host.
 
 The shared helper ``rmm_el3_ifc_gtsi_step()`` manages the EL3 progress. It is
 also used by range delegation, undelegation and delegation rollback. A valid

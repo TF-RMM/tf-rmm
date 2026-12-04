@@ -11,6 +11,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <utils_def.h>
+
+/* Compatibility reservation bound, checked against the private layouts. */
+#define SMMUV3_DRIVER_MAX_SIZE(num_smmus) \
+	((1UL + 2UL * (num_smmus)) * GRANULE_SIZE)
 
 struct smmu_list;
 

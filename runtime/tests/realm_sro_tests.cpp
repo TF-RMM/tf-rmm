@@ -305,9 +305,77 @@ TEST(realm_sro_tests, realm_create_donate_requests_continue)
 	check_realm_destroyed(&realm);
 }
 
+/*
+ * TC2: Cancel Realm creation after an invalid donation.
+ *
+ * Public APIs tested:
+ *   smc_realm_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify that an invalid donor preserves an accepted AUX page and leaves
+ *   creation cancellable.
+ *
+ * Method:
+ *   Start Realm creation, donate one delegated AUX page and then submit an NS
+ *   page described as delegated. Cancel the pending operation, reclaim the
+ *   accepted page and continue.
+ *
+ * Expected results:
+ *   The invalid donation returns RMI_ERROR_INPUT with zero entries consumed.
+ *   Cancellation requests RECLAIM, reclamation requests NONE and terminal
+ *   continuation succeeds. The RD, root RTT and accepted AUX page are
+ *   DELEGATED.
+ */
+TEST(realm_sro_tests, realm_create_invalid_donation_allows_cancel)
+{
+	struct rmi_test_realm realm;
+	struct smc_result res = {};
+	return_code_t rc;
+	unsigned long *addr_list;
+	uintptr_t bad_aux;
+
+	rmi_test_realm_prepare(&realm);
+	start_realm_create(&realm);
+	allocate_realm_aux(&realm, false);
+
+	addr_list = (unsigned long *)realm.addr_list;
+	smc_op_mem_donate(realm.handle, realm.addr_list, 1UL, &res);
+	rc = unpack_return_code(res.x[0]);
+	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE,
+		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+
+	bad_aux = test_helpers_allocate_granules(1U);
+	addr_list[0] = encode_addr_desc(bad_aux, 1UL, RMI_OP_MEM_DELEGATED);
+	smc_op_mem_donate(realm.handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	expect_aux_context(&realm);
+	smc_op_cancel(realm.handle, &res);
+	rc = unpack_return_code(res.x[0]);
+	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM,
+		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+
+	smc_op_mem_reclaim(realm.handle, realm.addr_list, 1UL, &res);
+	rc = unpack_return_code(res.x[0]);
+	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE,
+		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+
+	smc_op_continue(realm.handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    (unsigned long)granule_unlocked_state(tr_find_fine_granule(realm.rd)));
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    (unsigned long)granule_unlocked_state(tr_find_fine_granule(realm.rtt)));
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    (unsigned long)granule_unlocked_state(tr_find_fine_granule(realm.aux[0])));
+}
 
 /*
- * TC2: Use the Realm parameters captured before AUX donation.
+ * TC3: Use the Realm parameters captured before AUX donation.
  *
  * Public APIs tested:
  *   smc_realm_create(), smc_op_mem_donate(), smc_op_continue().
@@ -362,7 +430,7 @@ TEST(realm_sro_tests, realm_create_uses_parameters_validated_before_donation)
 }
 
 /*
- * TC3: Reject invalid or inaccessible Realm parameters before donation.
+ * TC4: Reject invalid or inaccessible Realm parameters before donation.
  *
  * Public APIs tested:
  *   smc_realm_create().
@@ -410,7 +478,7 @@ TEST(realm_sro_tests, invalid_create_parameters_are_rejected_before_donation)
 }
 
 /*
- * TC4: Roll back root RTT reservation when the RD owner is invalid.
+ * TC5: Roll back root RTT reservation when the RD owner is invalid.
  *
  * Public APIs tested:
  *   smc_realm_create().
@@ -446,7 +514,7 @@ TEST(realm_sro_tests, rejected_owner_releases_root_rtts_and_reservations)
 }
 
 /*
- * TC5: Destroy a Realm and reclaim every RD AUX page.
+ * TC6: Destroy a Realm and reclaim every RD AUX page.
  *
  * Public APIs tested:
  *   smc_realm_terminate(), smc_realm_destroy(), smc_op_mem_reclaim(),
@@ -482,7 +550,7 @@ TEST(realm_sro_tests, realm_destroy_reclaims_aux_and_finishes)
 }
 
 /*
- * TC6: Reclaim Realm AUX pages one descriptor at a time.
+ * TC7: Reclaim Realm AUX pages one descriptor at a time.
  *
  * Public APIs tested:
  *   smc_realm_destroy(), smc_op_mem_reclaim(), smc_op_continue().
@@ -527,7 +595,7 @@ TEST(realm_sro_tests, realm_destroy_reclaims_multiple_batches)
 }
 
 /*
- * TC7: Publish embedded Realm creation state after CPU migration.
+ * TC8: Publish embedded Realm creation state after CPU migration.
  *
  * Public APIs tested:
  *   smc_realm_create(), smc_op_mem_donate(), smc_op_continue(),
@@ -607,7 +675,7 @@ TEST(realm_sro_tests, embedded_payload_survives_creation_across_cpus)
 }
 
 /*
- * TC8: Reject malformed donation lists before accepting a valid prefix.
+ * TC9: Reject malformed donation lists before accepting a valid prefix.
  *
  * Public APIs tested:
  *   smc_op_mem_donate(), smc_op_continue().
@@ -664,9 +732,54 @@ TEST(realm_sro_tests, donation_validates_all_descriptors_before_accepting_memory
 	rmi_test_realm_destroy(&realm);
 }
 
+/*
+ * TC10: Reject donating the RD that owns the pending operation.
+ *
+ * Public APIs tested:
+ *   smc_op_mem_donate(), smc_op_cancel(), smc_op_continue(),
+ *   sro_aux_resume().
+ *
+ * Aim:
+ *   Verify that a pending Realm cannot donate its owner as AUX memory and
+ *   remains cancellable and reusable.
+ *
+ * Method:
+ *   Start Realm creation and submit its PARTIAL_SRO RD as a delegated donor.
+ *   Cancel and finish the operation, then create and destroy another Realm
+ *   using the same RD.
+ *
+ * Expected results:
+ *   Donation returns RMI_ERROR_INPUT with zero entries consumed. Cancellation
+ *   requests NONE and terminal continuation succeeds, returning the RD to
+ *   DELEGATED and invalidating the handle. Reusing the RD succeeds.
+ */
+TEST(realm_sro_tests, donation_rejects_its_own_rd_and_allows_cancel)
+{
+	struct rmi_test_realm realm;
+	struct smc_result res = {};
+
+	rmi_test_realm_prepare(&realm);
+	start_realm_create(&realm);
+	*(unsigned long *)realm.addr_list = encode_addr_desc(realm.rd, 1UL,
+							   RMI_OP_MEM_DELEGATED);
+	smc_op_mem_donate(realm.handle, realm.addr_list, 1UL, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	expect_aux_context(&realm);
+	smc_op_cancel(realm.handle, &res);
+	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	smc_op_continue(realm.handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_FALSE(sro_aux_resume(realm.handle));
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+		    granule_unlocked_state(tr_find_fine_granule(realm.rd)));
+	/* Reusing the RD must start with a fresh embedded binding. */
+	rmi_test_realm_create(&realm);
+	rmi_test_realm_destroy(&realm);
+}
 
 /*
- * TC9: Retain reclaim descriptors after host reuse of an AUX page.
+ * TC11: Retain reclaim descriptors after host reuse of an AUX page.
  *
  * Public APIs tested:
  *   smc_realm_destroy(), smc_op_mem_reclaim(), smc_op_continue(),
@@ -731,7 +844,7 @@ TEST(realm_sro_tests, final_aux_reclaim_retry_survives_host_page_reuse)
 }
 
 /*
- * TC10: Keep concurrent Realm operations bound to distinct RDs.
+ * TC12: Keep concurrent Realm operations bound to distinct RDs.
  *
  * Public APIs tested:
  *   smc_realm_create(), smc_op_mem_donate(), smc_op_continue().
@@ -778,7 +891,7 @@ TEST(realm_sro_tests, independent_rds_keep_distinct_object_bound_sros)
 }
 
 /*
- * TC11: Leave the RD unbound after rejected destruction attempts.
+ * TC13: Leave the RD unbound after rejected destruction attempts.
  *
  * Public APIs tested:
  *   smc_realm_destroy(), smc_realm_terminate(), smc_rec_destroy().
@@ -831,7 +944,80 @@ TEST(realm_sro_tests, rejected_destroy_leaves_rd_unbound_and_reusable)
 }
 
 /*
- * TC12: Roll back Realm creation after a tracking error during AUX donation.
+ * TC14: Cancel Realm creation at several donation stages and reuse its VMID.
+ *
+ * Public APIs tested:
+ *   smc_realm_create(), smc_op_mem_donate(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify cancellation before donation and after partial donation, including
+ *   delayed owner release and VMID reuse.
+ *
+ * Method:
+ *   For 0, 1, 2 and 4 donated AUX pages, start Realm creation and save its
+ *   VMID. Cancel, reclaim accepted pages when present and finish on CPU 1.
+ *   Start another creation on the same RD, check its VMID and cancel it
+ *   without donation.
+ *
+ * Expected results:
+ *   Cancellation returns RMI_INCOMPLETE, disables further cancellation and
+ *   requests RECLAIM only when pages were accepted. The RD remains
+ *   PARTIAL_SRO until terminal continuation succeeds. Cleanup delegates owned
+ *   granules and invalidates the handle; the next creation obtains the same
+ *   VMID and can also be cancelled successfully.
+ */
+TEST(realm_sro_tests, cancel_creation_before_and_during_aux_donation)
+{
+	const unsigned int donations[] = { 0U, 1U, 2U, 4U };
+
+	for (unsigned int count : donations) {
+		struct rmi_test_realm realm;
+		struct smc_result res = {};
+
+		rmi_test_realm_prepare(&realm);
+		start_realm_create(&realm);
+		CHECK_TRUE(sro_aux_resume(realm.handle));
+		unsigned int vmid = ((struct rd *)my_sro_aux_object())->s2_ctx[0].vmid;
+
+		(void)sro_aux_yield();
+		allocate_realm_aux(&realm, true);
+		for (unsigned int i = 0U; i < count; i++) {
+			*(unsigned long *)realm.addr_list = encode_addr_desc(realm.aux[i],
+								1UL, RMI_OP_MEM_DELEGATED);
+			smc_op_mem_donate(realm.handle, realm.addr_list, 1UL, &res);
+			CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		}
+		smc_op_cancel(realm.handle, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(count == 0U ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_RECLAIM,
+			    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+		CHECK_EQUAL(RMI_OP_CANNOT_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		realm.num_aux = count;
+		if (count != 0U) {
+			reclaim_realm_aux(&realm);
+		}
+		CHECK_EQUAL(GRANULE_STATE_PARTIAL_SRO,
+			    granule_unlocked_state(tr_find_fine_granule(realm.rd)));
+		host_util_set_cpuid(1U);
+		smc_op_continue(realm.handle, 0UL, &res);
+		CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+		check_realm_destroyed(&realm);
+		CHECK_FALSE(sro_aux_resume(realm.handle));
+		host_util_set_cpuid(0U);
+		/* The same RD and its released VMID can immediately be reused. */
+		start_realm_create(&realm);
+		CHECK_TRUE(sro_aux_resume(realm.handle));
+		CHECK_EQUAL(vmid, ((struct rd *)my_sro_aux_object())->s2_ctx[0].vmid);
+		(void)sro_aux_yield();
+		smc_op_cancel(realm.handle, &res);
+		smc_op_continue(realm.handle, 0UL, &res);
+		CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	}
+}
+
+/*
+ * TC15: Roll back Realm creation after a tracking error during AUX donation.
  *
  * Public APIs tested:
  *   smc_realm_create(), smc_op_mem_donate(), smc_op_mem_reclaim(),

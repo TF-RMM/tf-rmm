@@ -12,6 +12,8 @@ Design
     memory-management
     dynamic-granule-management
     rtt-map-unmap
+    aux-sro
+    psmmu-sro
     file-org-and-config
     pdev_aux_granules
     fake-host-architecture

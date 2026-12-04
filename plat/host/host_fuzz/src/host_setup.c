@@ -60,6 +60,7 @@ static volatile unsigned long g_sro_consumed_entries;
  * the SRO protocol step-by-step after REALM/REC CREATE and DESTROY.
  */
 static unsigned long sro_ctx_handle;
+static unsigned long sro_ctx_status;
 static unsigned long sro_ctx_donate_req;
 static uintptr_t *fuzz_sro_addr_list;
 
@@ -379,17 +380,87 @@ void init(void)
 	host_rmm_activate(&activate_res);
 }
 
-/*
- * Cancel any in-progress SRO operation to prevent assert in
- * sro_ctx_reserve() when starting a new SRO-backed RMI command.
- */
-static void sro_cancel_if_active(struct smc_result *res)
+/* Save the next request on RMI_INCOMPLETE so a rejected call can be retried. */
+static void sro_record_request(const struct smc_result *res)
 {
-	if (sro_ctx_handle != 0UL) {
-		host_rmi_op_cancel(sro_ctx_handle, 0UL, res);
+	if (unpack_return_code(res->x[0]).status == RMI_INCOMPLETE) {
+		sro_ctx_status = res->x[0];
+		sro_ctx_donate_req = res->x[2];
+	}
+}
+
+/*
+ * The wrapper writes x1 back to its handle argument. Pass a copy so the
+ * original handle stays available until the expected continuation completes.
+ */
+static void sro_continue(unsigned long flags, struct smc_result *res)
+{
+	unsigned long wrapper_handle = sro_ctx_handle;
+	unsigned long donate_req;
+	bool expected = EXTRACT(RMI_OP_MEM_REQ, sro_ctx_status) == RMI_OP_MEM_REQ_NONE;
+
+	host_rmi_op_continue(&wrapper_handle, flags, &donate_req, res);
+	if (unpack_return_code(res->x[0]).status == RMI_INCOMPLETE) {
+		sro_record_request(res);
+	} else if (expected && (res->x[0] != RMI_BUSY)) {
+		/* A terminal continuation releases the binding, including on error. */
 		sro_ctx_handle = 0UL;
 		sro_ctx_donate_req = 0UL;
+		sro_ctx_status = 0UL;
 	}
+}
+
+/*
+ * Reclaim up to capacity descriptors and undelegate any returned delegated
+ * pages. The return value reports host-side processing status. The caller
+ * reads the RMI status from res.
+ */
+static bool sro_reclaim(unsigned long capacity, struct smc_result *res)
+{
+	unsigned long entries;
+
+	if (fuzz_sro_addr_list == NULL) {
+		fuzz_sro_addr_list = allocate_granule();
+		if (fuzz_sro_addr_list == NULL) {
+			return false;
+		}
+	}
+
+	g_sro_phase = "reclaim";
+	host_rmi_op_mem_reclaim(sro_ctx_handle, fuzz_sro_addr_list, capacity, &entries, res);
+	g_sro_consumed_entries = entries;
+	sro_record_request(res);
+	g_sro_phase = "reclaim_undelegate";
+	return (entries <= capacity) &&
+	       (host_sro_release_reclaimed(fuzz_sro_addr_list, entries) == 0);
+}
+
+/*
+ * Cancel the active SRO when allowed, then drive reclaim and continuation.
+ * Return true when a new command can safely replace the saved handle.
+ */
+static bool sro_finish_if_active(struct smc_result *res)
+{
+	while (sro_ctx_handle != 0UL) {
+		return_code_t request = unpack_return_code(sro_ctx_status);
+
+		if (request.data.incomplete.cancel == RMI_OP_CAN_CANCEL) {
+			host_rmi_op_cancel(sro_ctx_handle, res);
+			sro_record_request(res);
+		} else if (request.data.incomplete.mem == RMI_OP_MEM_REQ_RECLAIM) {
+			if (!sro_reclaim(SRO_ADDR_LIST_MAX_ENTRIES, res)) {
+				return false;
+			}
+		} else if (request.data.incomplete.mem == RMI_OP_MEM_REQ_NONE) {
+			sro_continue(0UL, res);
+		} else {
+			return false;
+		}
+		if (unpack_return_code(res->x[0]).status != RMI_INCOMPLETE) {
+			return sro_ctx_handle == 0UL;
+		}
+	}
+	return true;
 }
 
 static inline uintptr_t encode_rmi_addr_desc(uintptr_t base, unsigned long count,
@@ -466,10 +537,6 @@ static void fast_reset(void)
 	size_t alloc_size;
 	uintptr_t alloc;
 	size_t sro_sz;
-	struct smc_result cancel_res = { 0 };
-
-	/* Cancel any in-progress SRO from the previous iteration */
-	sro_cancel_if_active(&cancel_res);
 
 	/* Discard all SRO operations before resetting their owning objects. */
 	sro_ctx_reset();
@@ -492,6 +559,7 @@ static void fast_reset(void)
 	next_granule_index = 0;
 
 	sro_ctx_handle = 0UL;
+	sro_ctx_status = 0UL;
 	sro_ctx_donate_req = 0UL;
 	fuzz_sro_addr_list = NULL;
 
@@ -649,13 +717,14 @@ int execute(unsigned char *buffer, size_t read_res)
 			 * At this point realm_params will either cause RMI_INPUT_ERROR
 			 * or will succeed. We want to explore RMI_INPUT ERROR, so won't restrict
 			 */
-			sro_cancel_if_active(&res);
-			sro_ctx_handle = 0UL;
-			sro_ctx_donate_req = 0UL;
+			if (!sro_finish_if_active(&res)) {
+				break;
+			}
 
 			host_rmi_realm_create(_granules[packet.rd_index], realm_params,
 					      &sro_ctx_handle,
 					      &sro_ctx_donate_req, &res);
+			sro_record_request(&res);
 			break;
 		}
 
@@ -663,12 +732,13 @@ int execute(unsigned char *buffer, size_t read_res)
 			PACKET(packet_realm_destroy, b, packet);
 			validate_state(_granules[packet.rd_index], GRANULE_STATE_RD);
 
-			sro_cancel_if_active(&res);
-			sro_ctx_handle = 0UL;
-			sro_ctx_donate_req = 0UL;
+			if (!sro_finish_if_active(&res)) {
+				break;
+			}
 
 			host_rmi_realm_destroy(_granules[packet.rd_index],
 					       (void *)&sro_ctx_handle, &res);
+			sro_record_request(&res);
 			break;
 		}
 
@@ -702,9 +772,9 @@ int execute(unsigned char *buffer, size_t read_res)
 				printf("PC 0x%08lx\n", rec_params->pc);
 			}
 
-			sro_cancel_if_active(&res);
-			sro_ctx_handle = 0UL;
-			sro_ctx_donate_req = 0UL;
+			if (!sro_finish_if_active(&res)) {
+				break;
+			}
 
 			/*
 			 * At this point rec_params will either cause RMI_INPUT_ERROR
@@ -716,6 +786,7 @@ int execute(unsigned char *buffer, size_t read_res)
 					rec_params,
 					&sro_ctx_handle, &sro_ctx_donate_req,
 					&res);
+			sro_record_request(&res);
 			break;
 		}
 
@@ -723,12 +794,13 @@ int execute(unsigned char *buffer, size_t read_res)
 			PACKET(packet_rec_destroy, b, packet);
 			validate_state(_granules[packet.rec_index], GRANULE_STATE_REC);
 
-			sro_cancel_if_active(&res);
-			sro_ctx_handle = 0UL;
-			sro_ctx_donate_req = 0UL;
+			if (!sro_finish_if_active(&res)) {
+				break;
+			}
 
 			host_rmi_rec_destroy(_granules[packet.rec_index],
 					     (void *)&sro_ctx_handle, &res);
+			sro_record_request(&res);
 			break;
 		}
 
@@ -923,7 +995,8 @@ int execute(unsigned char *buffer, size_t read_res)
 					aux_addr, 1UL, RMI_OP_MEM_DELEGATED);
 			}
 
-			unsigned long consumed = 0UL;
+			unsigned long consumed;
+			unsigned long donate_req;
 
 			g_sro_phase = "donate";
 			host_rmi_op_mem_donate(sro_ctx_handle,
@@ -932,6 +1005,7 @@ int execute(unsigned char *buffer, size_t read_res)
 					       &sro_ctx_donate_req,
 					       &consumed, &res);
 			g_sro_consumed_entries = consumed;
+			sro_record_request(&res);
 			break;
 		}
 
@@ -944,47 +1018,7 @@ int execute(unsigned char *buffer, size_t read_res)
 				list_entries = 512UL;
 			}
 
-			if (fuzz_sro_addr_list == NULL) {
-				fuzz_sro_addr_list = allocate_granule();
-				if (fuzz_sro_addr_list == NULL) {
-					break;
-				}
-				memset(fuzz_sro_addr_list, 0, GRANULE_SIZE);
-			}
-
-			unsigned long consumed = 0UL;
-
-			g_sro_phase = "reclaim";
-			host_rmi_op_mem_reclaim(sro_ctx_handle,
-						fuzz_sro_addr_list,
-						list_entries,
-						&consumed, &res);
-			g_sro_consumed_entries = consumed;
-
-			if (consumed > SRO_ADDR_LIST_MAX_ENTRIES) {
-				ERROR("SRO_RECLAIM: consumed=%lu exceeds max %lu - clamping\n",
-				      consumed,
-				      (unsigned long)SRO_ADDR_LIST_MAX_ENTRIES);
-				consumed = SRO_ADDR_LIST_MAX_ENTRIES;
-			}
-
-			g_sro_phase = "reclaim_undelegate";
-			for (unsigned int i = 0U; i < consumed; i++) {
-				unsigned long entry = (unsigned long)fuzz_sro_addr_list[i];
-				uintptr_t gptr = EXTRACT(RMI_ADDR_RDESC_4K_ADDR,
-							 entry) << GRANULE_SHIFT;
-				unsigned long bcnt = EXTRACT(RMI_ADDR_RDESC_4K_CNT,
-							    entry);
-				bool delegated = (EXTRACT(RMI_ADDR_RDESC_4K_ST,
-							  entry) != 0UL);
-
-				if (delegated && bcnt > 0UL) {
-					host_rmi_granule_range_undelegate(
-						(void *)gptr,
-						(void *)(gptr + (bcnt * GRANULE_SIZE)),
-						&res);
-				}
-			}
+			(void)sro_reclaim(list_entries, &res);
 			break;
 		}
 
@@ -992,8 +1026,7 @@ int execute(unsigned char *buffer, size_t read_res)
 			PACKET(packet_sro_continue, b, packet);
 
 			g_sro_phase = "continue";
-			host_rmi_op_continue(&sro_ctx_handle, packet.flags,
-					     &sro_ctx_donate_req, &res);
+			sro_continue(packet.flags, &res);
 			break;
 		}
 

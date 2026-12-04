@@ -399,9 +399,10 @@ static void tracking_sro_request_donation(struct sro_context *sro,
 	/* A peer may advance or reuse the context as soon as it is sealed. */
 	/* NOLINTNEXTLINE(google-readability-casting) */
 	sro->tracking_ctx.callback = (int)TRACKING_SRO_DONATE;
+	sro->protocol.can_cancel = true;
 	res->x[0] = RMI_INCOMPLETE |
 		    INPLACE(RMI_OP_MEM_REQ, RMI_OP_MEM_REQ_DONATE) |
-		    INPLACE(RMI_OP_CAN_CANCEL_BIT, RMI_OP_CANNOT_CANCEL);
+		    INPLACE(RMI_OP_CAN_CANCEL_BIT, RMI_OP_CAN_CANCEL);
 	res->x[1] = seal ? sro_ctx_seal() : 0UL;
 	res->x[2] = rmi_op_donate_req_encode(pending * GRANULE_SIZE,
 					     RMI_OP_MEM_NON_CONTIG, state);
@@ -409,7 +410,8 @@ static void tracking_sro_request_donation(struct sro_context *sro,
 
 /*
  * Roll back all accepted metadata donors before reporting @status, which is
- * RMI_BLOCKED for an EL3 conflict or RMI_ERROR_INPUT for an invalid donation.
+ * RMI_BLOCKED for an EL3 conflict, RMI_ERROR_INPUT for an invalid donation,
+ * or RMI_SUCCESS for cancellation while donation is still pending.
  * An accepted donor whose EL3 continuation failed remains NS and unmapped;
  * failed_donor_pa records it for return alongside the mapped donors.
  * The caller owns @sro. Return the next memory request through @res.
@@ -420,6 +422,7 @@ static void tracking_sro_donation_abort(struct sro_context *sro,
 {
 	struct sro_tracking_ctx *ctx = &sro->tracking_ctx;
 
+	sro->protocol.can_cancel = false;
 	ctx->ret_status = status;
 	ctx->requested_pages = ctx->transferred_pages;
 	ctx->reclaim_page = 0UL;
@@ -1046,6 +1049,15 @@ void tracking_region_sro_handler(unsigned long fid, struct smc_result *res)
 	struct sro_context *sro = my_sro_ctx();
 
 	assert((sro != NULL) && (res != NULL));
+	if (fid == SMC_RMI_OP_CANCEL) {
+		assert(sro->protocol.can_cancel);
+		assert(sro->protocol.expected_fid == SMC_RMI_OP_MEM_DONATE);
+		assert(sro->tracking_ctx.callback == (int)TRACKING_SRO_DONATE);
+		assert(!sro->tracking_ctx.gpi.pending);
+		tracking_sro_donation_abort(sro, res, RMI_SUCCESS);
+		res->x[1] = 0UL;
+		return;
+	}
 	assert((sro->tracking_ctx.callback >= 0) &&
 	       (sro->tracking_ctx.callback < (int)ARRAY_SIZE(callbacks)));
 	callbacks[sro->tracking_ctx.callback](fid, res);

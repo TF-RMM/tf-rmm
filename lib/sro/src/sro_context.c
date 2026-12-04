@@ -28,6 +28,7 @@ struct sro_cpu_ctx_ref {
 	 */
 	struct sro_context *ctx;
 	struct sro_aux_object *aux_object;
+	struct sro_smmu_object *smmu_object;
 	/* Global pool index when ctx is non-NULL. */
 	unsigned int op_handler;
 };
@@ -196,7 +197,6 @@ struct sro_aux_object *my_sro_aux_object(void)
 	return cpu_sro_ctx[my_cpuid()].aux_object;
 }
 
-
 /* Begin an Object-bound operation without allocating a global pool entry. */
 static void sro_ctx_begin_object(struct sro_protocol *protocol, unsigned long command)
 {
@@ -205,7 +205,7 @@ static void sro_ctx_begin_object(struct sro_protocol *protocol, unsigned long co
 	assert(object_context_count != NULL);
 	assert(cpu_sro_ctx[cpuid].protocol == NULL);
 
-	/* Clear the per-CPU SRO context before initializing it. */
+	/* Clear the Object-bound SRO protocol record for the new command. */
 	(void)memset(protocol, 0, sizeof(*protocol));
 	protocol->state = SRO_STATE_RESERVED;
 	protocol->init_command = command;
@@ -228,6 +228,30 @@ void sro_ctx_begin_aux(struct granule *g_object, struct sro_aux_object *object,
 	object->phase = SRO_AUX_DONATE;
 	sro_ctx_begin_object(&object->protocol, command);
 	cpu_sro_ctx[my_cpuid()].aux_object = object;
+}
+
+/* Initialize an SMMU object's SRO context and attach it to the current CPU. */
+void sro_ctx_begin_smmu(struct sro_smmu_object *object, unsigned long command)
+{
+	sro_ctx_begin_object(&object->protocol, command);
+	cpu_sro_ctx[my_cpuid()].smmu_object = object;
+}
+
+/* Load an SMMU object's SRO context and attach it to the current CPU. */
+void sro_ctx_load_smmu(struct sro_smmu_object *object)
+{
+	unsigned int cpuid = my_cpuid();
+
+	assert(cpu_sro_ctx[cpuid].protocol == NULL);
+	assert(object->protocol.state == SRO_STATE_RESERVED);
+	cpu_sro_ctx[cpuid].protocol = &object->protocol;
+	cpu_sro_ctx[cpuid].smmu_object = object;
+}
+
+/* Return the SMMU object currently attached to the CPU's SRO context. */
+struct sro_smmu_object *sro_ctx_smmu_object(void)
+{
+	return cpu_sro_ctx[my_cpuid()].smmu_object;
 }
 
 /*
@@ -262,6 +286,7 @@ void sro_ctx_detach_object(void)
 
 	cpu_sro_ctx[cpuid].protocol = NULL;
 	cpu_sro_ctx[cpuid].aux_object = NULL;
+	cpu_sro_ctx[cpuid].smmu_object = NULL;
 }
 
 /*
@@ -301,6 +326,7 @@ bool sro_ctx_find(unsigned long op_handle)
 	struct sro_cpu_ctx_ref *current_cpu_ctx = &cpu_sro_ctx[cpuid];
 
 	assert((pool != NULL) && pool->init);
+	assert(current_cpu_ctx->protocol == NULL);
 
 	spinlock_acquire(&sro_spinlock);
 
@@ -345,11 +371,10 @@ struct sro_protocol *my_sro_protocol(void)
 	return protocol;
 }
 
-
-
 /* Return the address list associated with the current CPU's context. */
 struct addr_list *sro_ctx_addr_list(void)
 {
+	struct sro_smmu_object *object = sro_ctx_smmu_object();
 	struct sro_context *ctx;
 
 	if (sro_ctx_is_aux()) {
@@ -358,11 +383,23 @@ struct addr_list *sro_ctx_addr_list(void)
 		aux->addr_list.range_desc = aux->range_desc;
 		return &aux->addr_list;
 	}
+	if (object != NULL) {
+		object->addr_list.range_desc = object->range_desc;
+		return &object->addr_list;
+	}
 	ctx = my_sro_ctx();
 	ctx->addr_list.range_desc = ctx->range_desc;
 	return &ctx->addr_list;
 }
 
+/* Return the SMMU context associated with the current CPU's context. */
+struct sro_smmu_ctx *sro_ctx_smmu(void)
+{
+	struct sro_smmu_object *object = sro_ctx_smmu_object();
+
+	assert(object != NULL);
+	return &object->ctx;
+}
 
 /* Return the handle of the current CPU's SRO context. */
 unsigned int sro_ctx_my_handle(void)
@@ -389,9 +426,13 @@ void sro_ctx_release(void)
 	/* Determine if the current CPU's context is bound to an object. */
 	if (object_bound) {
 		assert(object_context_count != NULL);
-		/* The runtime has completed the Object-bound owner's lifetime. */
-		assert(sro_ctx_is_aux());
-		assert(my_sro_aux_object()->g_object == NULL);
+		if (sro_ctx_is_aux()) {
+			/* The runtime has completed the Object-bound owner's lifetime. */
+			assert(my_sro_aux_object()->g_object == NULL);
+		} else {
+			assert(current_cpu_ctx->smmu_object != NULL);
+			assert(current_cpu_ctx->smmu_object->binding.handle_plus_one == 0UL);
+		}
 	} else {
 		assert((pool != NULL) && pool->init);
 		spinlock_acquire(&sro_spinlock);
@@ -401,6 +442,7 @@ void sro_ctx_release(void)
 	/* Release the current CPU's context and update the protocol state. */
 	current_cpu_ctx->protocol->state = SRO_STATE_FREE;
 	current_cpu_ctx->aux_object = NULL;
+	current_cpu_ctx->smmu_object = NULL;
 	current_cpu_ctx->ctx = NULL;
 	current_cpu_ctx->protocol = NULL;
 
