@@ -517,8 +517,8 @@ TEST(realm_sro_tests, rejected_owner_releases_root_rtts_and_reservations)
  * TC6: Destroy a Realm and reclaim every RD AUX page.
  *
  * Public APIs tested:
- *   smc_realm_terminate(), smc_realm_destroy(), smc_op_mem_reclaim(),
- *   smc_op_continue().
+ *   smc_realm_terminate(), smc_realm_destroy(), smc_op_cancel(),
+ *   smc_op_mem_reclaim(), smc_op_continue().
  *
  * Aim:
  *   Verify the destruction protocol and the final states of every owned
@@ -526,14 +526,14 @@ TEST(realm_sro_tests, rejected_owner_releases_root_rtts_and_reservations)
  *
  * Method:
  *   Create a valid Realm through RMI, terminate it and start destruction.
- *   Reclaim its AUX pages, checking each returned address and descriptor
- *   state, then continue.
+ *   Attempt cancellation before and after reclaiming its AUX pages. Check
+ *   each returned address and descriptor state, then continue.
  *
  * Expected results:
  *   Destruction returns RMI_INCOMPLETE with a RECLAIM request and leaves the
  *   RD PARTIAL_SRO. Reclamation returns every AUX page exactly once and
- *   requests NONE. Continuation succeeds, leaving the RD, root RTT and all
- *   AUX pages DELEGATED.
+ *   requests NONE. Both cancellations return RMI_ERROR_INPUT. Continuation
+ *   succeeds, leaving the RD, root RTT and all AUX pages DELEGATED.
  */
 TEST(realm_sro_tests, realm_destroy_reclaims_aux_and_finishes)
 {
@@ -542,8 +542,12 @@ TEST(realm_sro_tests, realm_destroy_reclaims_aux_and_finishes)
 
 	init_destroy_realm(&realm, false);
 	realm.handle = start_realm_destroy(&realm);
+	smc_op_cancel(realm.handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	reclaim_realm_aux(&realm);
 
+	smc_op_cancel(realm.handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	smc_op_continue(realm.handle, 0UL, &res);
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 	check_realm_destroyed(&realm);

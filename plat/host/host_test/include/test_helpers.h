@@ -60,6 +60,8 @@ enum cb_ids {
 	CB_BUFFER_MAP = CB_ID0,
 	CB_BUFFER_UNMAP,
 	CB_BUFFER_VA_TO_SLOT,
+	CB_MONITOR_CALL,
+	CB_GET_MEM_BANKS,
 	CB_IDS
 };
 
@@ -97,10 +99,28 @@ typedef void (*cb_buffer_unmap)(void *buf);
  */
 typedef unsigned int (*cb_buffer_va_to_slot)(void *buf);
 
+struct plat_memory_bank;
+struct smc_args;
+struct smc_result;
+
+/*
+ * Return true after filling the results to handle a call. Return false with
+ * arguments and outputs untouched to use the standard host model. Register
+ * before boot to override discovery, serialize registration and removal with
+ * calls, and unregister during teardown.
+ */
+typedef bool (*cb_monitor_call)(unsigned long id, struct smc_args *args,
+				struct smc_result *res);
+/* A handled bank query supplies both the array and its count. */
+typedef bool (*cb_get_mem_banks)(unsigned long category, unsigned long *count,
+				 const struct plat_memory_bank **banks);
+
 union test_harness_cbs {
 	cb_buffer_map buffer_map;
 	cb_buffer_unmap buffer_unmap;
 	cb_buffer_va_to_slot buffer_va_to_slot;
+	cb_get_mem_banks get_mem_banks;
+	cb_monitor_call monitor_call;
 };
 
 /*

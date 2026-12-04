@@ -4,6 +4,7 @@
 #
 
 if(RMM_UNITTESTS)
+    target_sources(rmm-lib-granule PRIVATE "tests/tracking_region_test.c")
     target_include_directories(rmm-lib-granule
         PRIVATE "tests")
 endif()

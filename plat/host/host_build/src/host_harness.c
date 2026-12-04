@@ -5,7 +5,22 @@
 
 #include <buffer.h>
 #include <host_harness.h>
+#include <host_harness_default.h>
 #include <host_utils.h>
+#include <platform_api.h>
+
+/* Use the standard host model for EL3 calls and platform bank discovery. */
+void host_monitor_call(unsigned long id, struct smc_args *args,
+		       struct smc_result *res)
+{
+	host_monitor_call_default(id, args, res);
+}
+
+const struct plat_memory_bank *plat_get_mem_banks(unsigned long category,
+						  unsigned long *num_banks)
+{
+	return plat_get_mem_banks_default(category, num_banks);
+}
 
 void *host_buffer_arch_map(unsigned int slot, unsigned long addr)
 {

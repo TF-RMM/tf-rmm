@@ -5,6 +5,7 @@
 
 #include <debug.h>
 #include <host_console.h>
+#include <host_harness_default.h>
 #include <host_utils.h>
 #include <host_utils_pci.h>
 #include <plat_common.h>
@@ -87,7 +88,7 @@ void plat_setup(uint64_t x0, uint64_t x1,
 }
 
 /* Return the static host platform memory bank array for the RMI @category. */
-const struct plat_memory_bank *plat_get_mem_banks(
+const struct plat_memory_bank *plat_get_mem_banks_default(
 					unsigned long category,
 					unsigned long *num_banks)
 {
