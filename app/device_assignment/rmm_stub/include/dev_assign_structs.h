@@ -93,6 +93,7 @@ struct dev_assign_tdisp_params {
 	uint32_t tdi_id;
 	uint8_t start_interface_nonce_buffer[RDEV_START_INTERFACE_NONCE_SIZE];
 	bool nonce_ptr_is_valid;
+	/* Set on exit when LOCK has produced the nonce to return to the RMM. */
 	bool nonce_is_output;
 };
 

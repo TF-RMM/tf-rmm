@@ -48,12 +48,17 @@ static bool desc_is_empty(unsigned long desc)
 	return (get_cnt_from_desc(desc) == 0UL);
 }
 
+/*
+ * Extend the nonempty output range at cur_idx with an adjacent, aligned
+ * block of matching size and state. Return true if the block was merged.
+ */
 static bool add_block_to_current_idx(struct addr_list *list,
 				       unsigned long addr,
 				       unsigned long blk_size,
 				       unsigned long st)
 {
 	unsigned int cur_idx = list->cur_idx;
+	unsigned long base = get_addr_from_desc(list->range_desc[cur_idx]);
 
 	assert(desc_is_empty(list->range_desc[cur_idx]) == false);
 
@@ -70,11 +75,10 @@ static bool add_block_to_current_idx(struct addr_list *list,
 	}
 
 	/*
-	 * Try to place the block at the beginning of the current
-	 * address range.
-	 * This is a common case if an object is destroyed backwards.
+	 * A block can precede the range only if it fits below the base.
+	 * A range starting at zero can still grow at its upper end.
 	 */
-	if (addr == (get_addr_from_desc(list->range_desc[cur_idx]) - blk_size)) {
+	if ((base >= blk_size) && (addr == (base - blk_size))) {
 		list->range_desc[cur_idx] = set_addr_in_desc(list->range_desc[cur_idx], addr);
 		list->range_desc[cur_idx] = increment_block_count(list->range_desc[cur_idx]);
 	} else if (addr == desc_top_addr(list->range_desc[cur_idx])) {

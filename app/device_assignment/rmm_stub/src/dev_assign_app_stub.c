@@ -215,7 +215,7 @@ int dev_assign_set_public_key(struct app_data_cfg *app_data,
 		if ((shared_ret->pubkey_digest.len == 0U) ||
 		    (shared_ret->pubkey_digest.len >
 		     sizeof(shared_ret->pubkey_digest.value))) {
-			rc = DEV_ASSIGN_STATUS_ERROR;
+			rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
 		} else {
 			(void)memcpy(pubkey_digest->value,
 				     shared_ret->pubkey_digest.value,
