@@ -1120,6 +1120,50 @@ void dev_assign_unset_pubkey(struct dev_assign_info *info)
 }
 
 /*
+ * Compute the digest of the public key data followed by the public key
+ * metadata, using the PDEV hash algorithm.
+ */
+static int dev_assign_pubkey_digest(struct dev_assign_info *info,
+				    const struct public_key_params *params,
+				    struct dev_obj_digest *digest)
+{
+	psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+	int rc;
+
+	digest->len = 0U;
+
+	rc = dev_assign_hash_extend(info->psa_hash_algo, &op,
+				    HASH_OP_FLAG_SETUP | HASH_OP_FLAG_UPDATE,
+				    params->key, params->key_len, NULL, 0U,
+				    NULL);
+	if (rc != 0) {
+		return DEV_ASSIGN_STATUS_ERROR;
+	}
+
+	if (params->metadata_len != 0UL) {
+		rc = dev_assign_hash_extend(info->psa_hash_algo, &op,
+					    HASH_OP_FLAG_UPDATE,
+					    params->metadata,
+					    params->metadata_len, NULL, 0U,
+					    NULL);
+		if (rc != 0) {
+			return DEV_ASSIGN_STATUS_ERROR;
+		}
+	}
+
+	rc = dev_assign_hash_extend(info->psa_hash_algo, &op,
+				    HASH_OP_FLAG_FINISH, NULL, 0U,
+				    digest->value, sizeof(digest->value),
+				    &digest->len);
+	if (rc != 0) {
+		digest->len = 0U;
+		return DEV_ASSIGN_STATUS_ERROR;
+	}
+
+	return DEV_ASSIGN_STATUS_SUCCESS;
+}
+
+/*
  * Set public key context in libspdm connection
  */
 static int dev_assign_set_pubkey(uintptr_t heap,
@@ -1128,6 +1172,8 @@ static int dev_assign_set_pubkey(uintptr_t heap,
 	libspdm_data_parameter_t parameter;
 	libspdm_return_t status;
 	struct dev_assign_info *info;
+	struct dev_set_pubkey_exit_shared *shared_ret;
+	struct dev_obj_digest pubkey_digest;
 	void *data_ptr;
 	int rc;
 
@@ -1224,6 +1270,21 @@ end_ecdsa:
 		dev_assign_unset_pubkey(info);
 		return DEV_ASSIGN_STATUS_DEVICE_ERROR;
 	}
+
+	/*
+	 * Return the digest of the public key, so that the Realm can check that
+	 * the key used to authenticate the device is the key in the device
+	 * certificate. The shared page holds the input parameters, which are
+	 * not used after this point.
+	 */
+	rc = dev_assign_pubkey_digest(info, params, &pubkey_digest);
+	if (rc != DEV_ASSIGN_STATUS_SUCCESS) {
+		dev_assign_unset_pubkey(info);
+		return DEV_ASSIGN_STATUS_ERROR;
+	}
+	shared_ret = (struct dev_set_pubkey_exit_shared *)get_shared_mem_start();
+	(void)memcpy(&shared_ret->pubkey_digest, &pubkey_digest,
+		     sizeof(shared_ret->pubkey_digest));
 
 	return DEV_ASSIGN_STATUS_SUCCESS;
 }

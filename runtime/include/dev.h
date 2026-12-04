@@ -197,6 +197,13 @@ struct pdev {
 	 */
 	struct dev_obj_digest cert_digest;
 
+	/*
+	 * Digest of the public key set by PDEV_SET_PUBKEY (the key data
+	 * followed by the key metadata). This value is returned to Realm as
+	 * part of VDEV_GET_INFO call.
+	 */
+	struct dev_obj_digest pubkey_digest;
+
 	/* Device communication state. RmmDevCommState */
 	unsigned int dev_comm_state;
 

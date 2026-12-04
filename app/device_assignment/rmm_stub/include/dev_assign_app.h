@@ -81,11 +81,14 @@ int dev_assign_abort_app_operation(struct app_data_cfg *app_data);
  * Arguments:
  * app_data - Pointer to app_data_cfg. This is opaque to caller
  * pubkey_params - Public key parameters as received from the NS host
+ * pubkey_digest - Returns the digest of the public key (the key data followed
+ *                 by the key metadata), computed with the PDEV hash algorithm
  *
  * Returns DEV_ASSIGN_STATUS_SUCCESS if setting the public was successful
  *         DEV_ASSIGN_STATUS_DEVICE_ERROR otherwise.
  */
 int dev_assign_set_public_key(struct app_data_cfg *app_data,
-			      struct public_key_params *pubkey_params);
+			      struct public_key_params *pubkey_params,
+			      struct dev_obj_digest *pubkey_digest);
 
 #endif /* DEV_ASSIGN_APP_H */

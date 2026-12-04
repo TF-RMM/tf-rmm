@@ -198,8 +198,10 @@ int dev_assign_abort_app_operation(struct app_data_cfg *app_data)
 }
 
 int dev_assign_set_public_key(struct app_data_cfg *app_data,
-			      struct public_key_params *pubkey_params)
+			      struct public_key_params *pubkey_params,
+			      struct dev_obj_digest *pubkey_digest)
 {
+	struct dev_set_pubkey_exit_shared *shared_ret;
 	int rc;
 
 	app_map_shared_page(app_data);
@@ -208,6 +210,19 @@ int dev_assign_set_public_key(struct app_data_cfg *app_data,
 		     sizeof(*pubkey_params));
 	rc = (int)app_run(app_data, DEVICE_ASSIGN_APP_FUNC_SET_PUBLIC_KEY,
 				pubkey_params->algo, 0, 0, 0);
+	if (rc == DEV_ASSIGN_STATUS_SUCCESS) {
+		shared_ret = app_data->el2_shared_page;
+		if ((shared_ret->pubkey_digest.len == 0U) ||
+		    (shared_ret->pubkey_digest.len >
+		     sizeof(shared_ret->pubkey_digest.value))) {
+			rc = DEV_ASSIGN_STATUS_ERROR;
+		} else {
+			(void)memcpy(pubkey_digest->value,
+				     shared_ret->pubkey_digest.value,
+				     sizeof(pubkey_digest->value));
+			pubkey_digest->len = shared_ret->pubkey_digest.len;
+		}
+	}
 	app_unmap_shared_page(app_data);
 	return rc;
 }

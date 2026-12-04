@@ -295,7 +295,9 @@ static void vdev_get_info(struct pdev *pd, struct vdev *vd, struct rsi_vdev_info
 		     pd->vca_digest.len);
 	(void)memcpy(vdev_info->cert_digest, pd->cert_digest.value,
 		     pd->cert_digest.len);
-	/* TODO_ALP17: Set proper public_key */
+	assert(pd->pubkey_digest.len <= RSI_VDEV_PUBKEY_DIGEST_LEN);
+	(void)memcpy(vdev_info->pubkey_digest, pd->pubkey_digest.value,
+		     pd->pubkey_digest.len);
 	(void)memcpy(vdev_info->meas_digest, vd->meas_digest.value,
 		     vd->meas_digest.len);
 	(void)memcpy(vdev_info->report_digest, vd->ifc_report_digest.value,
