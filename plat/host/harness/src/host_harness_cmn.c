@@ -11,6 +11,7 @@
 #include <firme.h>
 #include <host_el3_rp_ide_km.h>
 #include <host_firme_ide_km.h>
+#include <host_harness_default.h>
 #include <host_utils.h>
 #ifndef CBMC
 #include <mbedtls/memory_buffer_alloc.h>
@@ -635,8 +636,8 @@ void host_firme_enable_mecid_fr1(bool enable)
  * the optional PAS model; reject unbacked addresses when that model is active.
  * LFA notifications succeed because this model does not activate firmware.
  */
-void host_monitor_call(unsigned long id, struct smc_args *args,
-		       struct smc_result *res)
+void host_monitor_call_default(unsigned long id, struct smc_args *args,
+			       struct smc_result *res)
 {
 #ifndef CBMC
 	unsigned long token_hunk_size = 0;

@@ -584,3 +584,53 @@ TEST(device_sro_tests, cancelled_pdev_creation_returns_the_owner_and_all_donatio
 		CHECK_FALSE(sro_aux_resume(handle));
 	}
 }
+
+/*
+ * TC8: Reject cancellation throughout PDEV destruction.
+ *
+ * Public APIs tested:
+ *   smc_pdev_destroy(), smc_op_cancel(), smc_op_mem_reclaim(), smc_op_continue().
+ *
+ * Aim:
+ *   Verify rejected cancellations preserve reclaim progress and the binding.
+ *
+ * Method:
+ *   Destroy a stopped PDEV with separated AUX pages. Try cancellation before
+ *   reclamation and after each one-page batch, then continue the same handle.
+ *
+ * Expected results:
+ *   Each cancellation returns RMI_ERROR_INPUT. All pages are reclaimed,
+ *   continuation succeeds and the owner becomes DELEGATED.
+ */
+TEST(device_sro_tests, pdev_destroy_rejects_cancel_throughout_reclaim)
+{
+	uintptr_t pages[MAX_PDEV_PARAM_AUX_GRANULES];
+	unsigned int count;
+	uintptr_t pd_pa = create_pdev_for_destroy(1U, pages, &count);
+	uintptr_t list = alloc_page();
+	struct smc_result res = {};
+
+	smc_pdev_destroy(pd_pa, &res);
+	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+	unsigned long handle = res.x[1];
+
+	CHECK_EQUAL(RMI_OP_MEM_REQ_RECLAIM, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	for (unsigned int i = 0U; i < count; i++) {
+		smc_op_cancel(handle, &res);
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+		smc_op_mem_reclaim(handle, list, 1UL, &res);
+		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
+		CHECK_EQUAL(1UL, res.x[1]);
+		CHECK_EQUAL(i + 1U == count ? RMI_OP_MEM_REQ_NONE : RMI_OP_MEM_REQ_RECLAIM,
+			    EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
+	}
+	smc_op_cancel(handle, &res);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	smc_op_continue(handle, 0UL, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(GRANULE_STATE_DELEGATED, granule_unlocked_state(tr_find_fine_granule(pd_pa)));
+	for (unsigned int i = 0U; i < count; i++) {
+		CHECK_EQUAL(GRANULE_STATE_DELEGATED,
+			    granule_unlocked_state(tr_find_fine_granule(pages[i])));
+	}
+}

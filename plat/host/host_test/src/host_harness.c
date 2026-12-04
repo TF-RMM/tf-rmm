@@ -6,13 +6,36 @@
 
 #include <buffer.h>
 #include <host_harness.h>
+#include <host_harness_default.h>
 #include <host_utils.h>
+#include <platform_api.h>
 #include <test_helpers.h>
 #include <test_private.h>
 
 static unsigned long test_fail_ns_addr;
 static unsigned int test_fail_ns_map_count;
 static bool test_fail_ns_map_triggered;
+
+const struct plat_memory_bank *plat_get_mem_banks(unsigned long category,
+						  unsigned long *num_banks)
+{
+	cb_get_mem_banks cb = (cb_get_mem_banks)get_cb(CB_GET_MEM_BANKS);
+	const struct plat_memory_bank *banks;
+
+	if ((num_banks != NULL) && (cb != NULL) && cb(category, num_banks, &banks)) {
+		return banks;
+	}
+	return plat_get_mem_banks_default(category, num_banks);
+}
+
+void host_monitor_call(unsigned long fid, struct smc_args *args, struct smc_result *res)
+{
+	cb_monitor_call cb = (cb_monitor_call)get_cb(CB_MONITOR_CALL);
+
+	if ((cb == NULL) || !cb(fid, args, res)) {
+		host_monitor_call_default(fid, args, res);
+	}
+}
 
 /* Fail the selected NS page's nth mapping attempt once. */
 void host_da_test_fail_ns_map(unsigned long addr, unsigned int occurrence)
