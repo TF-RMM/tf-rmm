@@ -95,7 +95,7 @@
 #define SMC64_RMM_EL3_FNUM_MAX	(U(0x1CF))
 
 #define SMC64_FIRME_FNUM_MIN	(U(0x400))
-#define SMC64_FIRME_FNUM_MAX	(U(0x412))
+#define SMC64_FIRME_FNUM_MAX	(U(0x413))
 
 /* Utility macros for FID range values */
 #define SMC32_ARCH_FID(_offset)						   \

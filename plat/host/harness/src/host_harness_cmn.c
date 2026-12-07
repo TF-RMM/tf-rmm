@@ -512,6 +512,11 @@ unsigned long host_firme_service_version(unsigned char service_id)
 	}
 }
 
+/*
+ * Emulate SERVICE_FEATURES for the host firmware. Write the feature bits to
+ * reg on success and return the FIRME status. The legacy GM service exposes
+ * only register 0, leaving GPT geometry to the platform.
+ */
 unsigned long host_firme_service_features(unsigned char service_id,
 					  unsigned char index,
 					  unsigned long *reg)
@@ -533,8 +538,9 @@ unsigned long host_firme_service_features(unsigned char service_id,
 	case FIRME_GM_SERVICE_ID:
 		if (index == 0U) {
 			*reg = FIRME_GM_FR0_GPI_SET_BIT;
+			return FIRME_SUCCESS;
 		}
-		return FIRME_SUCCESS;
+		return FIRME_NOT_SUPPORTED;
 	case FIRME_IDE_SERVICE_ID:
 		if (index == 0U) {
 			*reg = FIRME_IDE_FR0_DEFAULT;

@@ -703,6 +703,30 @@ unsigned long rmm_el3_ifc_mec_refresh(unsigned short mecid,
 					bool is_destroy);
 
 /*
+ * Each GPT wrapper requires EL3 to have advertised its ABI. It issues one
+ * SMC and returns the sign-extended FIRME status from W0.
+ * CREATE passes the backing argument unchanged: only the lifecycle caller
+ * knows whether zero is a valid resume after INCOMPLETE.
+ */
+unsigned long rmm_el3_ifc_gpt_l1_create(unsigned long par_base,
+					unsigned long l1_gpt_base);
+
+/* Non-NULL output is written from X2 only on FIRME_SUCCESS. */
+unsigned long rmm_el3_ifc_gpt_l1_destroy(unsigned long par_base,
+					 unsigned long *l1_gpt_base);
+
+/*
+ * Query the GPT state of the physical address range [base, top).
+ *
+ * Both output pointers must be non-NULL. The function writes both outputs
+ * only on FIRME_SUCCESS. The returned state covers [base, *out_top).
+ * The caller must check that *state is a defined GPT_INFO state and that
+ * *out_top is PAR-aligned and satisfies base < *out_top <= top.
+ */
+unsigned long rmm_el3_ifc_gpt_info(unsigned long base, unsigned long top,
+				   unsigned long *out_top, unsigned long *state);
+
+/*
  * Reserve RMM private memory from EL3.
  * available from the RMM-EL3 interface v0.7 onwards.
  *
