@@ -512,12 +512,26 @@ unsigned long app_resume(struct app_data_cfg *app_data)
 	return app_run_internal(app_data, app_process_data);
 }
 
+/* Reset the inactive instance's coroutine, preserving its handle and heap. */
 void app_abort(struct app_data_cfg *app_data)
 {
-	(void)app_data;
+	struct app_process_data *app_process_data;
+	const unsigned long command = ABORT_APP_INSTANCE;
+	int ret;
 
-	/* TODO: Add implementation */
-	assert(false);
+	app_process_data = get_app_process_data(app_data->app_id);
+	if (app_process_data == NULL) {
+		exit(1);
+	}
+
+	WRITE_OR_EXIT(app_process_data->fd_rmm_to_app_process, &command, sizeof(command));
+	WRITE_OR_EXIT(app_process_data->fd_rmm_to_app_process, &app_data->inst_id,
+		sizeof(app_data->inst_id));
+	READ_OR_EXIT(app_process_data->fd_app_process_to_rmm, &ret, sizeof(ret));
+	if (ret != 0) {
+		exit(1);
+	}
+	app_data->exit_flag = (uint32_t)APP_EXIT_SVC_EXIT_FLAG;
 }
 
 void *app_get_heap_ptr(struct app_data_cfg *app_data)

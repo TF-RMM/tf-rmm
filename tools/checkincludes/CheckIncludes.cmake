@@ -24,6 +24,7 @@ list(APPEND glob_excludes "^out")
 list(APPEND glob_excludes "^build")
 list(APPEND glob_excludes "^ext")
 list(APPEND glob_excludes "^tools")
+list(APPEND glob_excludes "\\.patch$")
 
 # checkincludes_get_stats: Parse and returns number of errors and warnings
 function(checkincludes_get_stats stats_arg errors_ret)

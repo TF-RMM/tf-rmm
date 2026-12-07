@@ -6,6 +6,7 @@
 [submodule "ext/qcbor"]
 	path = ext/qcbor
 	url = https://github.com/laurencelundblade/QCBOR.git
+	ignore = dirty
 [submodule "ext/t_cose"]
 	path = ext/t_cose
 	url = https://github.com/laurencelundblade/t_cose.git

@@ -10,6 +10,7 @@
 #define RUN_APP_INSTANCE		21
 #define EXIT_APP_INSTANCE		31
 #define RESET_APP_INSTANCES		41
+#define ABORT_APP_INSTANCE		51
 
 /* Flags for CREATE_NEW_APP_INSTANCE (sent as a word after the command) */
 #ifndef APP_INSTANCE_FLAG_PERSISTENT

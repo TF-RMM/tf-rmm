@@ -1,0 +1,54 @@
+From cef26facca6e1e8044e79cdd563552e5d9b23dbf Mon Sep 17 00:00:00 2001
+From: Mate Toth-Pal <mate.toth-pal@arm.com>
+Date: Thu, 3 Dec 2026 14:23:42 +0100
+Subject: [PATCH] move all IEEE754 functions behind USEFULBUF_DISABLE_ALL_FLOAT
+
+---
+ src/ieee754.c | 5 +++++
+ src/ieee754.h | 4 ++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/src/ieee754.c b/src/ieee754.c
+index 2d28bfd..3635850 100644
+--- a/src/ieee754.c
++++ b/src/ieee754.c
+@@ -16,6 +16,9 @@
+ #include "ieee754.h"
+ #include <string.h> /* For memcpy() */
+ 
++/* Some bitwise helpers still pass floating-point values through the ABI. */
++#ifndef USEFULBUF_DISABLE_ALL_FLOAT
++
+ 
+ /*
+  * This code has long lines and is easier to read because of
+@@ -1020,3 +1023,5 @@ IEEE754_SingleIsNonTrivialNaN(const uint32_t uSingle)
+    return 0;
+ }
+ 
++#endif /* ! USEFULBUF_DISABLE_ALL_FLOAT */
++
+diff --git a/src/ieee754.h b/src/ieee754.h
+index b7a3107..dd19e9f 100644
+--- a/src/ieee754.h
++++ b/src/ieee754.h
+@@ -16,6 +16,8 @@
+ 
+ #include <stdint.h>
+ 
++#ifndef USEFULBUF_DISABLE_ALL_FLOAT
++
+ 
+ /** @file ieee754.h
+  *
+@@ -243,5 +245,7 @@ int
+ IEEE754_SingleIsNonTrivialNaN(uint32_t uSingle);
+ 
+ 
++#endif /* ! USEFULBUF_DISABLE_ALL_FLOAT */
++
+ #endif /* ieee754_h */
+ 
+-- 
+2.34.1
+

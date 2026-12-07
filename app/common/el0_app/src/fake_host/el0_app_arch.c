@@ -166,6 +166,10 @@ void el0_app_yield(void)
 	READ_OR_EXIT(app_data->read_fd, app_data->heap_start, app_data->heap_size);
 }
 
+/*
+ * Dispatch calls using the process pipe fds supplied for each resume. Yield
+ * after each result.
+ */
 void app_instance_main(mco_coro *co)
 {
 	struct app_instance_data_t *app_data =
@@ -181,16 +185,6 @@ void app_instance_main(mco_coro *co)
 
 		READ_OR_EXIT(app_data->read_fd, &app_func_id, sizeof(app_func_id));
 
-		/* If exiting app instance, coroutine returns (state becomes MCO_DEAD) */
-		if (app_func_id == EXIT_APP_INSTANCE) {
-			return;
-		}
-
-		/*
-		 * write_fd is not set in the EXIT path (exit_app_instances
-		 * only provides a read pipe), so assert it after the EXIT
-		 * check where we actually need it.
-		 */
 		assert(app_data->write_fd >= 0);
 
 		READ_OR_EXIT(app_data->read_fd, &arg0, sizeof(arg0));
@@ -290,41 +284,32 @@ void run_app_instance(int process_read_fd, int process_write_fd, unsigned long i
 	slot->data.write_fd = -1;
 }
 
+/*
+ * Release an in-use slot while its coroutine is suspended or dead. The
+ * command loop runs on the same thread, so no cooperative exit is needed.
+ */
 static void free_slot(struct app_instance_slot *slot)
 {
-	mco_destroy(slot->coro);
+	mco_result res = mco_destroy(slot->coro);
+
+	if (res != MCO_SUCCESS) {
+		ERROR("Failed to destroy coroutine: %s\n", mco_result_description(res));
+		exit(1);
+	}
 	free(slot->data.heap_start);
 	slot->data.heap_start = NULL;
 	slot->coro = NULL;
 	slot->in_use = false;
 }
 
+/* Destroy the indexed instance; return 1 for an invalid handle, else 0. */
 int exit_app_instances(unsigned long index)
 {
 	struct app_instance_slot *slot = find_slot_by_index(index);
-	unsigned long command = EXIT_APP_INSTANCE;
 
 	if (slot == NULL) {
 		return 1;
 	}
-
-	/*
-	 * Use a local pipe to deliver the EXIT command to
-	 * the coroutine. The coroutine reads from read_fd,
-	 * so we write EXIT to the pipe's write end and
-	 * point read_fd at the pipe's read end.
-	 */
-	int exit_pipe[2];
-
-	if (pipe(exit_pipe) == -1) {
-		exit(1);
-	}
-
-	slot->data.read_fd = exit_pipe[0];
-	WRITE_OR_EXIT(exit_pipe[1], &command, sizeof(command));
-	mco_resume(slot->coro);
-	close(exit_pipe[0]);
-	close(exit_pipe[1]);
 
 	free_slot(slot);
 	return 0;
@@ -340,6 +325,35 @@ static void reset_transient_instances(void)
 			free_slot(&instances[i]);
 		}
 	}
+}
+
+/*
+ * Restart a suspended instance at its entry point without releasing its stack,
+ * heap or persistent flag. The command loop owns the inactive instance.
+ * Return 1 for an invalid handle, otherwise return 0 or exit on reset failure.
+ */
+static int abort_app_instance(unsigned long index)
+{
+	struct app_instance_slot *slot = find_slot_by_index(index);
+	mco_desc desc = mco_desc_init(app_instance_main, 0);
+	mco_result res;
+
+	if (slot == NULL) {
+		return 1;
+	}
+
+	res = mco_uninit(slot->coro);
+	if (res != MCO_SUCCESS) {
+		ERROR("Failed to reset coroutine: %s\n", mco_result_description(res));
+		exit(1);
+	}
+	desc.user_data = &slot->data;
+	res = mco_init(slot->coro, &desc);
+	if (res != MCO_SUCCESS) {
+		ERROR("Failed to initialize coroutine: %s\n", mco_result_description(res));
+		exit(1);
+	}
+	return 0;
 }
 
 int main(int argc, char **argv)
@@ -420,6 +434,15 @@ int main(int argc, char **argv)
 			/* Write back status of exiting app instances */
 			WRITE_OR_EXIT(process_write_fd, &ret, sizeof(ret));
 
+			break;
+		}
+		case ABORT_APP_INSTANCE:
+		{
+			unsigned long handle;
+
+			READ_OR_EXIT(process_read_fd, &handle, sizeof(handle));
+			ret = abort_app_instance(handle);
+			WRITE_OR_EXIT(process_write_fd, &ret, sizeof(ret));
 			break;
 		}
 		case RESET_APP_INSTANCES:
