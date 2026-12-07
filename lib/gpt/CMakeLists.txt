@@ -5,13 +5,19 @@
 
 add_library(rmm-lib-gpt)
 
-target_include_directories(rmm-lib-gpt PUBLIC "include")
+target_include_directories(rmm-lib-gpt PUBLIC "include" PRIVATE "src")
 
 target_link_libraries(rmm-lib-gpt
-    PRIVATE rmm-lib-arch
+    PUBLIC rmm-lib-common
+           rmm-lib-smc
+    PRIVATE rmm-lib-addr_list
+            rmm-lib-arch
             rmm-lib-debug
             rmm-lib-granule
             rmm-lib-rmm_el3_ifc
-            rmm-lib-smc)
+            rmm-lib-sro)
 
-target_sources(rmm-lib-gpt PRIVATE "src/gpt.c")
+target_sources(rmm-lib-gpt
+    PRIVATE "src/gpt.c"
+            "src/gpt_lifecycle.c"
+            "src/gpt_memory.c")

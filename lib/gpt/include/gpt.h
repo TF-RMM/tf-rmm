@@ -6,6 +6,22 @@
 #ifndef GPT_H
 #define GPT_H
 
+struct smc_result;
+
+/*
+ * Start CREATE or DESTROY for the PAR at addr. On RMI_INCOMPLETE, X1 holds
+ * the sealed SRO handle. CREATE also returns its donation request in X2.
+ * On error the call returns with no context attached.
+ */
+void gpt_l1_start(unsigned long command, unsigned long addr, struct smc_result *res);
+
+/*
+ * Advance the GPT SRO attached to this PE for the validated OP_* fid.
+ * DONATE returns the number of accepted granules in X1.
+ * The caller seals or releases the SRO after processing the operation result.
+ */
+void gpt_l1_continue(unsigned long fid, struct smc_result *res);
+
 /*
  * Query the uniform prefix of the PAR-aligned range [base, top).
  *

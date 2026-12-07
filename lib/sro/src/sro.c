@@ -14,6 +14,7 @@
 
 /*
  * Call the command callback and update the SRO protocol from its result.
+ * A busy or invalid DONATE leaves the same request pending for retry.
  *
  * The context must be assigned to the current PE. The caller must seal or
  * release it before return to the Host. Check can_cancel before cancellation.
@@ -32,8 +33,8 @@ void sro_dispatch(unsigned long fid, sro_handle_cb callback,
 
 	return_code = unpack_return_code(res->x[0]);
 
-	if ((fid == SMC_RMI_OP_MEM_DONATE) && (return_code.status == RMI_ERROR_INPUT)) {
-		/* Keep the donation contract so the Host can retry rejected input. */
+	if ((fid == SMC_RMI_OP_MEM_DONATE) && ((return_code.status == RMI_ERROR_INPUT) ||
+	    (return_code.status == RMI_BUSY))) {
 		return;
 	}
 
@@ -70,8 +71,7 @@ void sro_dispatch(unsigned long fid, sro_handle_cb callback,
 		}
 
 		if ((mem_op == RMI_OP_MEM_REQ_RECLAIM) ||
-			((fid == SMC_RMI_OP_MEM_RECLAIM) &&
-			(res->x[1] > 0UL))) {
+		    ((fid == SMC_RMI_OP_MEM_RECLAIM) && !addr_list_is_empty(sro_ctx_addr_list()))) {
 
 			assert((mem_op == RMI_OP_MEM_REQ_RECLAIM) ||
 			       (mem_op == RMI_OP_MEM_REQ_NONE));
@@ -91,7 +91,8 @@ void sro_dispatch(unsigned long fid, sro_handle_cb callback,
 }
 
 /*
- * Check a Host donation list and pass it to the command callback.
+ * Check a Host donation list and pass it to the command callback. A contiguous
+ * request requires exactly one entry in the Host's list (DEN0137 RTFSKF).
  *
  * The context must be assigned to the current PE and its storage mapped.
  * The caller must seal or release it before return to the Host.
@@ -109,6 +110,12 @@ void sro_mem_donate(unsigned long list_addr, unsigned long list_count,
 	return_code_t rc;
 
 	assert(sro != NULL);
+
+	/* Check the contiguous request's single entry before clipping to the page. */
+	if (sro->is_contig && (list_count != 1UL)) {
+		res->x[0] = RMI_ERROR_INPUT;
+		return;
+	}
 
 	if (sro->expected_fid != SMC_RMI_OP_MEM_DONATE) {
 		res->x[0] = RMI_ERROR_INPUT;
@@ -186,8 +193,9 @@ void sro_mem_donate(unsigned long list_addr, unsigned long list_count,
 }
 
 /*
- * Copy reclaim descriptors to the Host. Call the callback for new descriptors
- * only when none are pending and list_count is nonzero.
+ * Copy reclaim descriptors into the space available on the Host's output page.
+ * Call the callback for new descriptors only when none are pending and
+ * list_count is nonzero.
  *
  * The context must be assigned to the current PE and its storage mapped.
  * The caller must seal or release it before return to the Host.

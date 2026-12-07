@@ -377,6 +377,9 @@ void handle_ns_smc(unsigned int function_id,
 	case SMC_RMI_RMM_STATE_GET:
 	case SMC_RMI_GRANULE_TRACKING_GET:
 	case SMC_RMI_GPT_INFO:
+	case SMC_RMI_GPT_L1_CREATE:
+	case SMC_RMI_GPT_L1_DESTROY:
+		/* GPT management is available before tracking activation. */
 		break;
 	case SMC_RMI_OP_CANCEL:
 	case SMC_RMI_OP_CONTINUE:

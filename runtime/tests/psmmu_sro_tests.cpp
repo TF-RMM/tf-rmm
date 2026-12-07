@@ -881,10 +881,10 @@ TEST(psmmu_sro_tests, activate_donate_invalid_handle)
  *
  * Method:
  *   Start PSMMU activation and call smc_op_mem_donate() with count zero.
- *   Complete the donations using the returned request and continue.
+ *   Retry with the original donation request and continue.
  *
  * Expected results:
- *   The empty donation returns RMI_INCOMPLETE and still requests DONATE.
+ *   The empty donation returns RMI_ERROR_INPUT and consumes zero granules.
  *   Supplying the requested ranges allows terminal continuation to return
  *   RMI_SUCCESS.
  */
@@ -906,17 +906,15 @@ TEST(psmmu_sro_tests, activate_donate_empty_list)
 		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
 
 	unsigned long handle = res.x[1];
+	unsigned long request = res.x[2];
 
 	/* Donate with an empty list (count = 0) */
+	res = {};
 	smc_op_mem_donate(handle, ns_buf, 0UL, &res);
 	rc = unpack_return_code(res.x[0]);
-	CHECK_EQUAL(RMI_INCOMPLETE, rc.status);
-
-	/* Flow still expects donations */
-	CHECK_EQUAL(RMI_OP_MEM_REQ_DONATE,
-		    (unsigned long)EXTRACT(RMI_OP_MEM_REQ, res.x[0]));
-
-	finish_activate_donations(handle, ns_buf, res.x[2]);
+	CHECK_EQUAL(RMI_ERROR_INPUT, rc.status);
+	CHECK_EQUAL(0UL, res.x[1]);
+	finish_activate_donations(handle, ns_buf, request);
 
 	/* Finalize activation */
 	smc_op_continue(handle, 0UL, &res);
@@ -1516,7 +1514,7 @@ TEST(psmmu_sro_tests, terminal_state_is_published_with_binding_release)
  *   0 and retry the stale handle.
  *
  * Expected results:
- *   Empty donation preserves CAN_CANCEL. Cancellation disables further
+ *   Empty donation returns ERROR_INPUT. Cancellation disables further
  *   cancellation and requests RECLAIM only when memory was accepted; repeated
  *   cancellation fails. Reclaim descriptors cover each accepted PA once
  *   despite overwritten pages. The BUSY binding persists until terminal
@@ -1558,7 +1556,7 @@ TEST(psmmu_sro_tests, cancel_activation_between_ranges_and_retry_reclaim)
 		}
 		/* An empty list must preserve the advertised cancellation contract. */
 		smc_op_mem_donate(handle, list_pa, 0UL, &res);
-		CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+		CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 		host_util_set_cpuid(1U);
 		smc_op_cancel(handle, &res);
 		CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
@@ -1618,7 +1616,7 @@ TEST(psmmu_sro_tests, cancel_activation_between_ranges_and_retry_reclaim)
  *   terminal cleanup and attempt to destroy the cancelled table.
  *
  * Expected results:
- *   Empty donation preserves CAN_CANCEL. Cancellation returns RMI_INCOMPLETE,
+ *   Empty donation returns ERROR_INPUT. Cancellation returns RMI_INCOMPLETE,
  *   requests NONE and disables cancellation, while the system remains
  *   non-idle. Terminal continuation succeeds, clears the binding and restores
  *   idle state with the device ACTIVE. L2 destruction returns RMI_ERROR_INPUT
@@ -1637,7 +1635,7 @@ TEST(psmmu_sro_tests, cancel_l2_donation_preserves_active_device_and_releases_bi
 	CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
 	handle = res.x[1];
 	smc_op_mem_donate(handle, list_pa, 0UL, &res);
-	CHECK_EQUAL(RMI_OP_CAN_CANCEL, EXTRACT(RMI_OP_CAN_CANCEL_BIT, res.x[0]));
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
 	smc_op_cancel(handle, &res);
 	CHECK_EQUAL(RMI_INCOMPLETE, unpack_return_code(res.x[0]).status);
 	CHECK_EQUAL(RMI_OP_MEM_REQ_NONE, EXTRACT(RMI_OP_MEM_REQ, res.x[0]));

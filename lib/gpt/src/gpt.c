@@ -5,8 +5,8 @@
 
 #include <assert.h>
 #include <firme.h>
-#include <gpt.h>
-#include <gpt_geometry.h>
+#include <gpt_private.h>
+#include <status.h>
 #include <tracking_region.h>
 
 /* Query an aligned, nonempty range and translate the FIRME status to RMI. */
@@ -29,6 +29,14 @@ static unsigned long gpt_query_range(unsigned long base, unsigned long top,
 	assert(*state <= FIRME_GM_GPT_INFO_HOST_TABLE);
 
 	return RMI_SUCCESS;
+}
+
+/* For a single aligned PAR the only valid firmware prefix covers the whole PAR. */
+unsigned long gpt_query_par(unsigned long base, unsigned long par_size, unsigned long *state)
+{
+	unsigned long out_top;
+
+	return gpt_query_range(base, base + par_size, par_size, &out_top, state);
 }
 
 /*

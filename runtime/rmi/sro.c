@@ -4,6 +4,7 @@
  */
 
 #include <assert.h>
+#include <gpt.h>
 #include <granule_sro.h>
 #include <smc-handler.h>
 #include <smc-rmi.h>
@@ -41,6 +42,8 @@ static struct rmi_handles sro_handles[] = {
 	SRO_HANDLE(GRANULE_RANGE_UNDELEGATE,
 		   granule_undelegate_continue),
 	SRO_HANDLE(GRANULE_TRACKING_SET, tracking_region_sro_handler),
+	SRO_HANDLE(GPT_L1_CREATE, gpt_l1_continue),
+	SRO_HANDLE(GPT_L1_DESTROY, gpt_l1_continue),
 };
 COMPILER_ASSERT(ARRAY_SIZE(sro_handles) <= SMC64_NUM_FIDS_IN_RANGE(RMI));
 
