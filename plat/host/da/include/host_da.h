@@ -42,8 +42,11 @@ void *allocate_granule_aligned(unsigned int num_granules);
 int host_sro_drive(unsigned long handle, unsigned long ret_status,
 		   unsigned long donate_req);
 
-/* Set up a PDEV and PSMMU; return a PDEV ID or zero on success, respectively. */
+/* Probe a single-RID endpoint. Return its ID, zero if unavailable, or -1 on error. */
 int host_pdev_probe_and_setup(void);
+/* Probe an endpoint with num_rids consecutive RIDs using the same return convention. */
+int host_pdev_probe_and_setup_rids(uint16_t num_rids);
+/* Activate the PSMMU and create the L2 table for sid. Return zero on success. */
 int host_psmmu_setup(unsigned int smmu_idx, unsigned long sid);
 
 /*

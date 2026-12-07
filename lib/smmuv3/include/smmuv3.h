@@ -152,7 +152,8 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
  *
  * Return:
  *   0		- success.
- *   -EINVAL	- invalid smmu_idx or sid, or STE is already enabled.
+ *   -EINVAL	- invalid smmu_idx or sid, inactive SMMU, missing L2 table,
+ *		  or an unconfigured or already enabled STE.
  *		  No data structures are modified and no STE update occurs.
  *   -ETIMEDOUT	- command timeout while updating the STE.
  *   -EIO	- SMMU queue or command interface error.

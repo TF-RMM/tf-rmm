@@ -4,7 +4,7 @@
  */
 
 /*
- * Unit tests for SMMUv3 TLBI submission and CMD_SYNC completion.
+ * Unit tests for SMMUv3 TLBI submission, STE invalidation and CMD_SYNC completion.
  *
  * Inspect TLBI fields, MSI completion writes and command order in fake_host
  * queues. Active PSMMU tests also cover deferred completion, timeouts,
@@ -20,7 +20,9 @@ extern "C" {
 #include <assert.h>
 #include <debug.h>
 #include <errno.h>
+#include <host_da.h>
 #include <host_utils.h>
+#include <host_utils_pci.h>
 #include <mmio.h>
 #include <s2tt.h>
 #include <smc-rmi.h>
@@ -924,4 +926,114 @@ TEST(smmuv3_tlbi_active_psmmu, levels_zero_and_minus_one_preserve_leaf)
 		/* Together, the commands must cover every requested granule. */
 		UNSIGNED_LONGS_EQUAL(0UL, remaining);
 	}
+}
+
+/* Use a dedicated PSMMU with an L2 stream table for the host PCI segment. */
+TEST_GROUP(smmuv3_ste)
+{
+	const unsigned int bdf = 0x101U;
+	struct smmuv3_dev *dev = NULL;
+
+	/* Activate PSMMU 0 and donate the L2 table covering the test BDF. */
+	TEST_SETUP()
+	{
+		test_helpers_init();
+		test_helpers_rmm_start(0U);
+		host_util_set_cpuid(0U);
+		test_helpers_allocate_reset();
+		dev = smmuv3_psmmu_find(host_util_get_smmu_ns_base(0U));
+		CHECK_TRUE(dev != NULL);
+		LONGS_EQUAL(0, host_psmmu_setup(0U, bdf - L2STE_IDX(bdf)));
+	}
+
+	/* Reset also drains a paused queue and releases the table after a failed check. */
+	TEST_TEARDOWN()
+	{
+		if (dev != NULL) {
+			smmuv3_psmmu_reset(dev);
+		}
+	}
+};
+
+/*
+ * TC16: Retry an STE disable after command synchronization times out.
+ *
+ * Public APIs tested:
+ *   smmuv3_disable_ste().
+ *
+ * Aim:
+ *   Verify that disable retries configuration invalidation after clearing
+ *   STE.V on the first attempt.
+ *
+ * Method:
+ *   Configure and enable SID 0x101, pause CMD_SYNC, then disable the stream.
+ *   Resume the queue, snapshot its producer and retry the disable. Inspect
+ *   STE.V and the consumed commands.
+ *
+ * Expected results:
+ *   Disable returns -ETIMEDOUT with STE.V clear. The retry returns 0 with
+ *   STE.V still clear and consumes a fresh CFGI_STE for SID 0x101 followed by
+ *   CMD_SYNC.
+ */
+TEST(smmuv3_ste, disable_retries_after_sync_timeout)
+{
+	struct smmu_stg2_config cfg = {};
+	unsigned int sid, idx;
+	const struct l2tab *table = (const struct l2tab *)smmu_l2tab_va(dev, L1STD_IDX(bdf));
+	const struct ste_entry *ste = &table->l2tab_entry[L2STE_IDX(bdf)];
+	uint32_t start_prod;
+	uint64_t cmd;
+
+	cfg.s2ttb = test_helpers_allocate_granules(1U);
+	cfg.vtcr = VTCR_SL0_4K_L1 | INPLACE(VTCR_T0SZ, 25UL);
+	LONGS_EQUAL(0, smmuv3_configure_stream(host_utils_pci_get_ecam_base(), bdf,
+					       &cfg, &sid, &idx));
+	CHECK_EQUAL(0U, idx);
+	CHECK_EQUAL(bdf, sid);
+	LONGS_EQUAL(0, smmuv3_enable_ste(idx, sid));
+	CHECK_TRUE((ste->ste[0] & STE0_V_BIT) != 0UL);
+
+	LONGS_EQUAL(0, smmuv3_arch_pause_cmd_sync(dev, true));
+	LONGS_EQUAL(-ETIMEDOUT, smmuv3_disable_ste(idx, sid));
+	UNSIGNED_LONGS_EQUAL(0UL, ste->ste[0] & STE0_V_BIT);
+
+	/* Exclude the first attempt's commands from the retry's queue snapshot. */
+	LONGS_EQUAL(0, smmuv3_arch_pause_cmd_sync(dev, false));
+	start_prod = read32(dev->cmdq.prod_reg);
+	LONGS_EQUAL(0, smmuv3_disable_ste(idx, sid));
+	UNSIGNED_LONGS_EQUAL(0UL, ste->ste[0] & STE0_V_BIT);
+	UNSIGNED_LONGS_EQUAL(2UL, tlbi_test_smmu_command_count(dev, start_prod));
+	cmd = (uint64_t)tlbi_test_smmu_command(dev, start_prod, 0UL);
+	UNSIGNED_LONGS_EQUAL(CMD_CFGI_STE, EXTRACT(CMD, cmd));
+	UNSIGNED_LONGS_EQUAL(sid, EXTRACT(SID, cmd));
+	cmd = (uint64_t)tlbi_test_smmu_command(dev, start_prod, 1UL);
+	UNSIGNED_LONGS_EQUAL(CMD_SYNC, EXTRACT(CMD, cmd));
+}
+
+/*
+ * TC17: Reject an enable request for an unconfigured STE.
+ *
+ * Public APIs tested:
+ *   smmuv3_enable_ste().
+ *
+ * Aim:
+ *   Verify that allocating an L2 table alone does not make its STEs eligible
+ *   for enable.
+ *
+ * Method:
+ *   Enable SID 0x101 in the newly allocated L2 table on PSMMU 0. Inspect
+ *   the first STE word and the command queue producer after the call.
+ *
+ * Expected results:
+ *   Enable returns -EINVAL, the first STE word stays zero and the queue
+ *   producer stays at its original position.
+ */
+TEST(smmuv3_ste, enable_rejects_unconfigured_entry)
+{
+	const struct l2tab *table = (const struct l2tab *)smmu_l2tab_va(dev, L1STD_IDX(bdf));
+	uint32_t start_prod = read32(dev->cmdq.prod_reg);
+
+	LONGS_EQUAL(-EINVAL, smmuv3_enable_ste(0U, bdf));
+	UNSIGNED_LONGS_EQUAL(0UL, table->l2tab_entry[L2STE_IDX(bdf)].ste[0]);
+	UNSIGNED_LONGS_EQUAL(start_prod, read32(dev->cmdq.prod_reg));
 }

@@ -3,13 +3,25 @@
 # SPDX-FileCopyrightText: Copyright TF-RMM Contributors.
 #
 
-# Compile the Host DA helpers into each variant that uses them.
-add_library(rmm-host-da INTERFACE)
+# The DA helpers require Mbed TLS, which the CBMC host omits.
+if(HOST_VARIANT STREQUAL "host_cbmc")
+    return()
+endif()
+
+add_library(rmm-host-da)
 
 target_sources(rmm-host-da
-    INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/host_da.c"
-              "${CMAKE_CURRENT_SOURCE_DIR}/src/host_sro.c"
-              "${CMAKE_CURRENT_SOURCE_DIR}/src/host_da_crypto_utils.c")
+    PRIVATE "src/host_da.c"
+            "src/host_sro.c"
+            "src/host_da_crypto_utils.c")
 
 target_include_directories(rmm-host-da
-    INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    PUBLIC "include")
+
+target_link_libraries(rmm-host-da
+    PRIVATE rmm-host-harness
+            rmm-lib-debug
+            rmm-lib-rmm_el3_ifc
+            rmm-lib-xlat
+    PUBLIC  rmm-lib-common
+            rmm-lib-smc)

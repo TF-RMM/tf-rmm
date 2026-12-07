@@ -23,9 +23,9 @@ arm_config_option(
 target_link_libraries(rmm-plat-host_test
     PRIVATE rmm-lib
             rmm-el2-stub
-            rmm-host-da
             CppUTest
-    PUBLIC  rmm-host-harness # Needed to export host_utils.h
+    PUBLIC  rmm-host-da
+            rmm-host-harness # Needed to export host_utils.h
 )
 
 # Used to locate test_groups.h

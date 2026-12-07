@@ -310,13 +310,25 @@ TEST(host_da_e2e_tests, pdev_stop_copyout)
 }
 
 /*
- * Verify the explicit INIT operation from VDEV_CREATE to VDEV_UNLOCKED.
+ * TC1: Retry VDEV creation and complete the pending INIT operation.
  *
- * Setup: Create a DA-enabled Realm and PDEV. Fail VDEV creation before PSMMU
- * setup, then retry with the same VDEV ID without driving communication.
- * Action: Reject an unsolicited response, then communicate with status NONE.
- * Expected: CREATE leaves INIT pending in NEW; the rejected input preserves
- * that state; completion returns no device request and clears the operation.
+ * Public APIs tested:
+ *   smc_vdev_create(), smc_vdev_communicate(), smc_vdev_get_state().
+ *
+ * Aim:
+ *   Verify that stream configuration failure leaves the VDEV ID available
+ *   and that INIT completes only after valid Host communication.
+ *
+ * Method:
+ *   Create VDEV ID 0 before PSMMU setup. Activate the PSMMU, create its L2
+ *   stream table and retry ID 0. Send an unsolicited one-byte RESPONSE, then
+ *   send NONE with stale request flags and length in the exit structure.
+ *
+ * Expected results:
+ *   The first create helper returns -1 and the retry returns ID 0. RESPONSE
+ *   returns RMI_ERROR_DEVICE and leaves the VDEV NEW with INIT pending.
+ *   NONE succeeds, clears the exit flags and request length, and leaves the
+ *   VDEV UNLOCKED with no operation and idle communication.
  */
 TEST(host_da_e2e_tests, vdev_init_operation)
 {
@@ -343,7 +355,7 @@ TEST(host_da_e2e_tests, vdev_init_operation)
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 	host_realm.rd = (void *)realm.rd;
 
-	/* Establish SPDM/IDE and a PSMMU stream table for the Realm device. */
+	/* Establish SPDM/IDE while the PSMMU is still inactive. */
 	pdev_id = host_pdev_probe_and_setup();
 	CHECK_TRUE(pdev_id > 0);
 	/* A stream configuration failure must leave the VDEV ID free to retry. */
@@ -390,6 +402,86 @@ TEST(host_da_e2e_tests, vdev_init_operation)
 	/* INIT is now IDLE/UNLOCKED and the VDEV can be destroyed directly. */
 	CHECK_EQUAL(0, host_vdev_reclaim(&host_realm, vdev_id));
 	/* Reclaim root port ID 0 and the endpoint after dropping VDEV references. */
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	CHECK_EQUAL(0, host_pdev_reclaim(pdev_id));
+	rmi_test_realm_destroy(&realm);
+}
+
+/*
+ * TC2: Reject a duplicate VDEV ID within one Realm.
+ *
+ * Public APIs tested:
+ *   smc_vdev_create().
+ *
+ * Aim:
+ *   Verify that a duplicate VDEV ID is rejected even when the Realm has a
+ *   free VDEV slot and the requested RID is available.
+ *
+ * Method:
+ *   Reserve two VDEV slots in one Realm and two endpoint Requester IDs (RIDs).
+ *   Assign VDEV ID 0 on the first RID, then request VDEV ID 0 on the adjacent
+ *   RID. Retry on the same granule and RID with VDEV ID 1.
+ *
+ * Expected results:
+ *   The duplicate returns RMI_ERROR_INPUT. The retry returns RMI_SUCCESS,
+ *   and both VDEVs are reclaimable.
+ */
+TEST(host_da_e2e_tests, vdev_duplicate_id)
+{
+	struct rmi_test_realm realm;
+	struct host_realm host_realm = {};
+	struct smc_result result = {};
+	struct rmi_realm_params *params;
+	struct rmi_vdev_params *vdev_params;
+	struct rmi_dev_comm_data *comm;
+	void *endpoint;
+	void *second_vdev;
+	int pdev_id;
+
+	/* Leave a free VDEV slot so capacity cannot explain the rejection. */
+	rmi_test_realm_prepare(&realm);
+	params = (struct rmi_realm_params *)realm.params;
+	params->flags0 = INPLACE(RMI_REALM_FLAGS0_DA, RMI_FEATURE_TRUE);
+	params->max_num_vdevs = 2UL;
+	rmi_test_realm_create(&realm);
+	smc_realm_activate(realm.rd, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_realm.rd = (void *)realm.rd;
+
+	/* Both endpoint RIDs share an L2 stream table. Assign the first to VDEV ID 0. */
+	pdev_id = host_pdev_probe_and_setup_rids(2U);
+	CHECK_TRUE(pdev_id > 0);
+	CHECK_EQUAL(0, host_psmmu_setup(0U, (unsigned long)pdev_id));
+	CHECK_EQUAL(HOST_DA_VDEV_ID, host_vdev_assign(&host_realm, (unsigned long)pdev_id));
+	endpoint = host_pdev_ptr(host_pdev_current(), true);
+
+	/* Use a fresh granule and the unused RID so only the Realm's VDEV ID collides. */
+	second_vdev = allocate_granule(1U);
+	rmi_test_delegate((uintptr_t)second_vdev, 1U);
+	vdev_params = (struct rmi_vdev_params *)allocate_granule(1U);
+	(void)memset(vdev_params, 0, sizeof(*vdev_params));
+	vdev_params->vdev_id = HOST_DA_VDEV_ID;
+	vdev_params->tdi_id = (unsigned long)pdev_id + 1UL;
+
+	host_rmi_vdev_create(host_realm.rd, endpoint, second_vdev, vdev_params, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+
+	/* Change only the VDEV ID to confirm the same granule and RID can be used. */
+	vdev_params->vdev_id = HOST_DA_VDEV_ID + 1UL;
+	host_rmi_vdev_create(host_realm.rd, endpoint, second_vdev, vdev_params, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+
+	/* Complete the second VDEV's pending INIT before destroying it. */
+	comm = host_vdev_comm_data(host_vdev_current());
+	comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+	comm->enter.resp_len = 0U;
+	host_rmi_vdev_communicate(host_realm.rd, endpoint, second_vdev, comm, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_rmi_vdev_destroy(host_realm.rd, endpoint, second_vdev, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_rmi_granule_range_undelegate(second_vdev, (char *)second_vdev + GRANULE_SIZE, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, host_vdev_reclaim(&host_realm, HOST_DA_VDEV_ID));
 	CHECK_EQUAL(0, host_pdev_reclaim(0));
 	CHECK_EQUAL(0, host_pdev_reclaim(pdev_id));
 	rmi_test_realm_destroy(&realm);

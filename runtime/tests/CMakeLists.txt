@@ -39,8 +39,7 @@ rmm_build_unittest(NAME pdev_comm_tests
                    ITERATIONS 1)
 
 target_include_directories(rmm-runtime
-    PRIVATE "${CMAKE_SOURCE_DIR}/plat/host/da/include"
-            "${CMAKE_SOURCE_DIR}/ext/minicoro")
+    PRIVATE "${CMAKE_SOURCE_DIR}/ext/minicoro")
 
 rmm_build_unittest(NAME host_da_e2e_tests
                    LIBRARIES rmm-platform
@@ -51,6 +50,7 @@ rmm_build_unittest(NAME host_da_e2e_tests
                        pdev_failed_abort_stop
                        pdev_stop_copyout
                        vdev_init_operation
+                       vdev_duplicate_id
                        vdev_pending_input
                        vdev_destroy_pending_lock
                        vdev_destroy_yielded_owner
@@ -61,6 +61,7 @@ set_tests_properties(
     host_da_e2e_tests::pdev_failed_abort_stop
     host_da_e2e_tests::pdev_stop_copyout
     host_da_e2e_tests::vdev_init_operation
+    host_da_e2e_tests::vdev_duplicate_id
     host_da_e2e_tests::vdev_pending_input
     host_da_e2e_tests::vdev_destroy_pending_lock
     host_da_e2e_tests::vdev_destroy_yielded_owner
