@@ -19,6 +19,13 @@ rmm_build_unittest(NAME gpt_info_tests
                    SOURCES "tests/gpt_info_tests.cpp"
                    ITERATIONS 1)
 
+rmm_build_unittest(NAME gpt_lifecycle_tests
+                   LIBRARIES rmm-platform
+                   TARGET rmm-runtime
+                   SOURCES "tests/gpt_lifecycle_tests.cpp"
+                   ADDITIONAL_TEST_GROUPS gpt_donation_boot_tests
+                   ITERATIONS 1)
+
 rmm_build_unittest(NAME rmm_deactivate_tests
                    LIBRARIES rmm-platform
                    TARGET rmm-runtime
