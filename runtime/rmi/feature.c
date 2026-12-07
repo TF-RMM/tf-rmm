@@ -6,6 +6,7 @@
 #include <arch_features.h>
 #include <dev_assign_defs.h>
 #include <feature.h>
+#include <firme.h>
 #include <mec.h>
 #include <s2tt.h>
 #include <simd.h>
@@ -106,8 +107,10 @@ unsigned long get_feature_register_0(void)
 	return feat_reg0;
 }
 
+/* Report RMI granule, hash and REC capabilities and the boot GPT address geometry. */
 unsigned long get_feature_register_1(void)
 {
+	const struct firme_gpt_geometry *geometry = firme_get_gpt_geometry();
 	unsigned long feat_reg1;
 
 	/* We only support 4K */
@@ -130,9 +133,8 @@ unsigned long get_feature_register_1(void)
 	feat_reg1 |= INPLACE(RMI_FEATURE_REGISTER_1_MAX_RECS_ORDER,
 				GRN_REFCOUNT_WIDTH);
 
-	/* FIXME: These values may need to come from FIRME ABI */
-	feat_reg1 |= INPLACE(RMI_FEATURE_REGISTER_1_L0GPTSZ, RMI_L0GPTSZ_30BITS);
-	feat_reg1 |= INPLACE(RMI_FEATURE_REGISTER_1_PPS, RMI_PPS_48BITS);
+	feat_reg1 |= INPLACE(RMI_FEATURE_REGISTER_1_L0GPTSZ, geometry->l0gptsz) |
+		     INPLACE(RMI_FEATURE_REGISTER_1_PPS, geometry->pps);
 
 	return feat_reg1;
 }

@@ -102,6 +102,7 @@ target_sources(rmm-runtime
 target_sources(rmm-runtime
     PRIVATE "rmi/activate.c"
             "rmi/feature.c"
+            "rmi/gpt.c"
             "rmi/granule.c"
             "rmi/granule_sro.c"
             "rmi/pdev.c"
