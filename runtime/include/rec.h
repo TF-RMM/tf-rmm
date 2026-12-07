@@ -22,6 +22,7 @@
 #include <simd.h>
 #include <sizes.h>
 #include <smc-rmi.h>
+#include <spinlock.h>
 #include <sro_aux_object.h>
 #include <timers.h>
 #include <utils_def.h>
@@ -419,6 +420,9 @@ struct rec { /* NOLINT: Suppressing optin.performance.Padding as fields are in l
 
 	/* GIC Owner plane id */
 	unsigned int gic_owner;
+
+	/* Serializes this REC's attestation app calls with EL3 response delivery. */
+	spinlock_t attest_app_lock;
 };
 COMPILER_ASSERT(offsetof(struct rec, sro) == 0U);
 COMPILER_ASSERT(sizeof(struct rec) <= GRANULE_SIZE);

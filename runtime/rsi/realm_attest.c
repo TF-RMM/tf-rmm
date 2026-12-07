@@ -20,6 +20,25 @@
 #define MAX_MEASUREMENT_WORDS	(MAX_MEASUREMENT_SIZE / sizeof(unsigned long))
 
 /*
+ * EL3 signing allows a polling CPU to enter another REC's attestation app.
+ * Protect each call from shared-page mapping through unmapping. Release the
+ * app lock before polling EL3 or acquiring another REC's granule lock.
+ */
+static inline void lock_attest_app(struct rec *rec)
+{
+	if (ATTEST_EL3_TOKEN_SIGN != 0) {
+		spinlock_acquire(&rec->attest_app_lock);
+	}
+}
+
+static inline void unlock_attest_app(struct rec *rec)
+{
+	if (ATTEST_EL3_TOKEN_SIGN != 0) {
+		spinlock_release(&rec->attest_app_lock);
+	}
+}
+
+/*
  * Continue streaming a token while the caller holds the REC execution
  * reference and maps its AUX pages. Report app failures as RSI_ERROR_UNKNOWN
  * through @res.
@@ -50,11 +69,13 @@ static void attest_token_continue_write_state(struct rec *rec,
 		goto out_unmap;
 	}
 
+	lock_attest_app(rec);
 	ret = attest_get_cca_token(
 				&rec->attest_app_data,
 				realm_att_token + offset,
 				&size,
 				&bytes_remaining);
+	unlock_attest_app(rec);
 
 	if (ret != ATTEST_TOKEN_ERR_SUCCESS) {
 		res->smc_res.x[0] = RSI_ERROR_UNKNOWN;
@@ -110,8 +131,10 @@ static bool realm_attest_token_init(struct rec *rec,
 	 * Calling RSI_ATTESTATION_TOKEN_INIT any time aborts any ongoing
 	 * operation.
 	 */
+	lock_attest_app(rec);
 	ret = attest_token_sign_ctx_init(&rec->attest_app_data,
 						tr_granule_addr(rec->g_rec));
+	unlock_attest_app(rec);
 	if (ret != ATTEST_TOKEN_ERR_SUCCESS) {
 		ERROR("Failed to initialize attestation token context.\n");
 		return false;
@@ -125,12 +148,14 @@ static bool realm_attest_token_init(struct rec *rec,
 	rd = buffer_granule_map(rec->realm_info.g_rd, SLOT_RD);
 	assert(rd != NULL);
 
+	lock_attest_app(rec);
 	ret = attest_realm_token_create(&rec->attest_app_data,
 			     rd->algorithm, rd->measurement,
 			     mec_is_realm_mecid_s2_pvt(),
 			     &(rd->realm_instance_id[0]),
 			     &(rd->rpv[0]),
 			     (const void *)attest_data->rmm_cca_token_challenge);
+	unlock_attest_app(rec);
 
 	buffer_unmap(rd);
 	granule_unlock(rec->realm_info.g_rd);
@@ -229,9 +254,11 @@ static __unused int write_response_to_rec(struct rec *curr_rec,
 	}
 	attest_app_data = &(rec->attest_app_data);
 
+	lock_attest_app(rec);
 	if (attest_el3_token_write_response_to_ctx(attest_app_data, resp_granule) != 0) {
 		ret = -EPERM;
 	}
+	unlock_attest_app(rec);
 
 	if (unmap_unlock_needed) {
 		buffer_unmap(rec);
@@ -306,8 +333,10 @@ void handle_rsi_attest_token_continue(struct rec *rec,
 	while (attest_data->rmm_realm_token_len == 0U) {
 		enum attest_token_err_t ret;
 
+		lock_attest_app(rec);
 		ret = attest_realm_token_sign(&rec->attest_app_data,
 					&(attest_data->rmm_realm_token_len));
+		unlock_attest_app(rec);
 
 		if ((ret != ATTEST_TOKEN_ERR_COSE_SIGN_IN_PROGRESS) &&
 		    (ret != ATTEST_TOKEN_ERR_SUCCESS)) {

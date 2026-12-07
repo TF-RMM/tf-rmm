@@ -94,7 +94,8 @@ void attest_el3_token_sign_init(void);
  * Responses during yielded token streaming are also discarded, because
  * signing has finished and entering the app would disturb the stream.
  * The app checks that other current-image responses match its active request.
- * The caller must pin the REC with a reference or its granule lock.
+ * The caller must pin the REC with a reference or its granule lock and hold
+ * its attest_app_lock across the yield check and response delivery.
  * Return zero on delivery or discard, -EINVAL for a cookie mismatch, or the
  * app's error. The caller must treat nonzero returns as fatal errors.
  */

@@ -372,7 +372,11 @@ Token initialization aborts a yielded app call before initializing the signing
 context. Measurement extension uses the per-CPU attestation instance, leaving
 the REC's stream and shared page untouched.
 Late EL3 signing responses are discarded while the target is streaming because
-its signing operation has already finished.
+its signing operation has already finished. The polling CPU uses the response
+cookie to locate the target REC and takes its EL2 attestation app lock before
+checking for a yield. It holds the lock through response delivery. The owner
+takes the same lock for each attestation app call and releases it before
+polling EL3, so a REC can receive a response even while it is descheduled.
 
 When ``ATTEST_EL3_TOKEN_SIGN`` is enabled,
 ``glob_data::el3_token_sign_ticket`` provides a separate request counter. It

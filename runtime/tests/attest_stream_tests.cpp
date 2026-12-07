@@ -298,3 +298,70 @@ TEST(attest_stream_tests, destroy_yielded_stream)
 	UNSIGNED_LONGS_EQUAL(RSI_INCOMPLETE, res.smc_res.x[0]);
 	UNSIGNED_LONGS_EQUAL(1UL, res.smc_res.x[1]);
 }
+
+#if ATTEST_EL3_TOKEN_SIGN
+/*
+ * TC10: Route a real EL3 reply to an interrupted REC.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *
+ * Aim:
+ *   Let a second REC poll and route the first REC's outstanding signature.
+ *
+ * Method:
+ *   Interrupt the owner after submission, then let another REC sign its
+ *   own token. Resume the owner after the other REC has returned.
+ *
+ * Expected results:
+ *   Both RECs make progress. After remote delivery, the owner's next
+ *   CONTINUE completes signing and starts streaming.
+ */
+TEST(attest_stream_tests, another_rec_delivers_response_to_owner)
+{
+	struct rec_attest_data owner_attest = {};
+	struct rsi_result res = {};
+	struct rmi_rec_exit rec_exit = {};
+	uintptr_t pa = reserve_delegated_granules(1U);
+	struct granule *g = tr_find_fine_granule(pa);
+	struct rec *owner = (struct rec *)pa;
+
+	CHECK_TRUE(g != NULL);
+	granule_lock(g, GRANULE_STATE_DELEGATED);
+	(void)memset(owner, 0, sizeof(*owner));
+	owner->g_rec = g;
+	owner->realm_info = rec.realm_info;
+	owner->aux_data.sysregs = sysregs;
+	owner->aux_data.attest_data = &owner_attest;
+	granule_unlock_transition(g, GRANULE_STATE_REC);
+	LONGS_EQUAL(0, app_new_instance(&owner->attest_app_data, ATTESTATION_APP_ID,
+					true, NULL, 0U, NULL, 0UL));
+
+	handle_rsi_attest_token_init(owner, &res);
+	UNSIGNED_LONGS_EQUAL(RSI_SUCCESS, res.smc_res.x[0]);
+	owner->plane[0].regs[1] = TEST_DATA_IPA_BASE;
+	owner->plane[0].regs[2] = 0UL;
+	owner->plane[0].regs[3] = 1UL;
+	prime_isr_pending_irq();
+	handle_rsi_attest_token_continue(owner, &rec_exit, &res);
+	prime_isr_no_pending_irq();
+	CHECK_EQUAL(UPDATE_REC_EXIT_TO_HOST, res.action);
+
+	/*
+	 * Switch to the fixture REC (rec). While signing its own token,
+	 * continue_token() polls EL3 and routes the owner's response to
+	 * the owner's attestation app using the response cookie.
+	 */
+	init_token(0x5aU);
+	res = continue_token(1U);
+	UNSIGNED_LONGS_EQUAL(RSI_INCOMPLETE, res.smc_res.x[0]);
+	UNSIGNED_LONGS_EQUAL(0UL, owner_attest.rmm_realm_token_len);
+
+	handle_rsi_attest_token_continue(owner, &rec_exit, &res);
+	UNSIGNED_LONGS_EQUAL(RSI_INCOMPLETE, res.smc_res.x[0]);
+	UNSIGNED_LONGS_EQUAL(1UL, res.smc_res.x[1]);
+	LONGS_EQUAL(0, attest_app_delete(&owner->attest_app_data));
+	granule_lock(g, GRANULE_STATE_REC);
+	granule_unlock_transition_to_delegated(g);
+}
+#endif
