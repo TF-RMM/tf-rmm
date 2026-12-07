@@ -7,6 +7,7 @@
 
 extern "C" {
 #include <app.h>
+#include <attest_defs.h>
 #include <glob_data.h>
 #include <rec.h>
 #include <rsi-handler.h>
@@ -155,7 +156,22 @@ size_t TEST_GROUP_CppUTestGroupattest_stream_tests::finish_token(
 	return 0U;
 }
 
-/* The advertised bound must cover both payloads and their CBOR framing. */
+/*
+ * TC1: Check the advertised CCA token size bound.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init().
+ *
+ * Aim:
+ *   Allow room for CBOR framing around the platform and Realm tokens.
+ *
+ * Method:
+ *   Call INIT and compare the size in x1 with the sum of
+ *   ATTEST_PLAT_TOKEN_SIZE and RMM_REALM_TOKEN_BUF_SIZE.
+ *
+ * Expected results:
+ *   INIT returns RSI_SUCCESS and x1 is strictly greater than the sum.
+ */
 TEST(attest_stream_tests, init_bounds_both_token_payloads)
 {
 	struct rsi_result res = {};
@@ -180,14 +196,49 @@ static bool contains_challenge(const unsigned char *token, size_t length,
 	return false;
 }
 
-/* LFA requires a fresh INIT even before signing or delivering any bytes. */
+/*
+ * TC2: Reject a stale token before its first CONTINUE.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *
+ * Aim:
+ *   Check that live firmware activation (LFA) invalidates a token operation
+ *   even before signing starts.
+ *
+ * Method:
+ *   Call INIT, decrement the saved firmware image sequence, and fill the
+ *   output with a sentinel. Request zero bytes, then 64 bytes.
+ *
+ * Expected results:
+ *   Both calls return RSI_ERROR_UNKNOWN. The sentinel, saved sequence,
+ *   Realm token length and challenge-set flag retain their prior values.
+ */
 TEST(attest_stream_tests, lfa_before_delivery_requires_fresh_init)
 {
 	init_token(0x3cU);
 	expect_lfa_failure();
 }
 
-/* Completing signing without returning bytes does not permit an LFA restart. */
+/*
+ * TC3: Reject a stale token after a zero-byte CONTINUE.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *
+ * Aim:
+ *   Check the LFA boundary after signing completes but before delivery.
+ *
+ * Method:
+ *   Request zero bytes after INIT and inspect the signed Realm token
+ *   length. Mark the saved image sequence stale and retry with zero-byte
+ *   and 64-byte requests.
+ *
+ * Expected results:
+ *   The first CONTINUE returns RSI_INCOMPLETE with a nonzero Realm token
+ *   length. Both stale calls return RSI_ERROR_UNKNOWN and preserve the
+ *   output sentinel, token length, saved sequence and challenge-set flag.
+ */
 TEST(attest_stream_tests, lfa_after_zero_size_requires_fresh_init)
 {
 	struct rsi_result res;
@@ -199,7 +250,27 @@ TEST(attest_stream_tests, lfa_after_zero_size_requires_fresh_init)
 	expect_lfa_failure();
 }
 
-/* Reject every stale continuation after delivery, leaving Realm memory intact. */
+/*
+ * TC4: Restart with a fresh challenge after LFA interrupts delivery.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *
+ * Aim:
+ *   Check that an interrupted token can be replaced after its first byte
+ *   has reached the Realm.
+ *
+ * Method:
+ *   Start with challenge 0x3c and request one byte. Mark the saved image
+ *   sequence stale and try zero-byte and 64-byte requests. Call INIT with
+ *   challenge 0xc3 and collect the replacement token.
+ *
+ * Expected results:
+ *   The first call to CONTINUE returns one byte and RSI_INCOMPLETE. Both
+ *   stale calls return RSI_ERROR_UNKNOWN and preserve the output sentinel.
+ *   The completed token contains the full 0xc3 challenge and excludes the
+ *   original 0x3c challenge.
+ */
 TEST(attest_stream_tests, lfa_after_delivery_requires_fresh_init)
 {
 	unsigned char token[2U * GRANULE_SIZE];
@@ -218,7 +289,64 @@ TEST(attest_stream_tests, lfa_after_delivery_requires_fresh_init)
 	CHECK_FALSE(contains_challenge(token, length, 0x3cU));
 }
 
-/* INIT can discard a current-image yielded stream before context initialization. */
+/*
+ * TC5: Restart a yielded attestation app on the same instance.
+ *
+ * Public APIs tested:
+ *   app_abort(), app_run().
+ *
+ * Aim:
+ *   Verify that aborting a suspended token stream leaves the instance ready
+ *   to start a fresh call at the app entry point.
+ *
+ * Method:
+ *   Save the instance handle, start a token stream, and request one byte.
+ *   Check that the app yielded, abort it, then use app_run() to initialize
+ *   a new signing context on the same instance.
+ *
+ * Expected results:
+ *   The one-byte request returns RSI_INCOMPLETE with APP_EXIT_SVC_YIELD_FLAG.
+ *   Abort preserves the handle and sets APP_EXIT_SVC_EXIT_FLAG. The fresh
+ *   call returns ATTEST_TOKEN_ERR_SUCCESS with APP_EXIT_SVC_EXIT_FLAG.
+ */
+TEST(attest_stream_tests, app_abort_restarts_yielded_instance)
+{
+	struct app_data_cfg *app = &rec.attest_app_data;
+	uintptr_t inst_id = app->inst_id;
+
+	init_token(0x3cU);
+	struct rsi_result res = continue_token(1U);
+	UNSIGNED_LONGS_EQUAL(RSI_INCOMPLETE, res.smc_res.x[0]);
+	UNSIGNED_LONGS_EQUAL(APP_EXIT_SVC_YIELD_FLAG, app->exit_flag);
+
+	app_abort(app);
+	UNSIGNED_LONGS_EQUAL(APP_EXIT_SVC_EXIT_FLAG, app->exit_flag);
+	UNSIGNED_LONGS_EQUAL(inst_id, app->inst_id);
+	UNSIGNED_LONGS_EQUAL(ATTEST_TOKEN_ERR_SUCCESS,
+		app_run(app, ATTESTATION_APP_FUNC_ID_TOKEN_CTX_INIT,
+			tr_granule_addr(rec.g_rec), 0UL, 0UL, 0UL));
+	UNSIGNED_LONGS_EQUAL(APP_EXIT_SVC_EXIT_FLAG, app->exit_flag);
+}
+
+/*
+ * TC6: Replace a yielded stream with a new INIT.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *
+ * Aim:
+ *   Check that INIT can start a new token while the encoder is suspended
+ *   in the current firmware image.
+ *
+ * Method:
+ *   Start with challenge 0x3c and request one byte. Call INIT with
+ *   challenge 0xc3 and collect the new token through successive CONTINUEs.
+ *
+ * Expected results:
+ *   The first CONTINUE returns RSI_INCOMPLETE. The second INIT succeeds,
+ *   and the completed token contains the 0xc3 challenge and excludes the
+ *   0x3c challenge.
+ */
 TEST(attest_stream_tests, init_aborts_yielded_stream)
 {
 	unsigned char token[2U * GRANULE_SIZE];
@@ -234,7 +362,24 @@ TEST(attest_stream_tests, init_aborts_yielded_stream)
 	CHECK_FALSE(contains_challenge(token, length, 0x3cU));
 }
 
-/* A zero-sized request must retain the yielded continuation. */
+/*
+ * TC7: Preserve stream progress across a zero-byte request.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *
+ * Aim:
+ *   Check that a zero-byte CONTINUE leaves a yielded stream resumable.
+ *
+ * Method:
+ *   Save the first byte, request zero bytes, then append the remaining
+ *   chunks to the saved byte.
+ *
+ * Expected results:
+ *   The zero-byte request returns RSI_INCOMPLETE with a byte count of zero
+ *   and preserves the first output byte. The stream completes with the
+ *   original challenge.
+ */
 TEST(attest_stream_tests, zero_size_between_chunks_preserves_progress)
 {
 	unsigned char token[2U * GRANULE_SIZE];
@@ -254,7 +399,26 @@ TEST(attest_stream_tests, zero_size_between_chunks_preserves_progress)
 	CHECK_TRUE(contains_challenge(token, length, 0x3cU));
 }
 
-/* Measurement extension uses another app instance and preserves stream progress. */
+/*
+ * TC8: Extend a Realm measurement between token chunks.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *   handle_rsi_measurement_extend().
+ *
+ * Aim:
+ *   Check that measurement extension can run while the REC has a suspended
+ *   token stream.
+ *
+ * Method:
+ *   Save the first token byte and the value of measurement slot 1. Extend
+ *   that slot with the byte 0x42, compare its value, then collect the
+ *   remaining token chunks.
+ *
+ * Expected results:
+ *   The extension returns RSI_SUCCESS and changes slot 1. The stream
+ *   completes with the original challenge.
+ */
 TEST(attest_stream_tests, measurement_extend_between_chunks)
 {
 	unsigned char token[2U * GRANULE_SIZE];
@@ -288,7 +452,25 @@ TEST(attest_stream_tests, measurement_extend_between_chunks)
 	CHECK_TRUE(contains_challenge(token, length, 0x3cU));
 }
 
-/* Teardown must also destroy an instance suspended inside the encoder callback. */
+/*
+ * TC9: Destroy an attestation app with a yielded stream.
+ *
+ * Public APIs tested:
+ *   handle_rsi_attest_token_init(), handle_rsi_attest_token_continue().
+ *   attest_app_delete().
+ *
+ * Aim:
+ *   Check that teardown can delete the instance while the encoder is
+ *   suspended.
+ *
+ * Method:
+ *   Request one byte after INIT and leave the rest of the stream pending.
+ *   The fixture calls attest_app_delete() during teardown.
+ *
+ * Expected results:
+ *   CONTINUE returns RSI_INCOMPLETE and a byte count of one. Deleting the
+ *   instance returns zero.
+ */
 TEST(attest_stream_tests, destroy_yielded_stream)
 {
 	struct rsi_result res;
