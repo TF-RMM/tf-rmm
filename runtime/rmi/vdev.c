@@ -454,7 +454,9 @@ bool vdev_test_addr_ranges_in_pdev_streams(
 }
 
 /*
- * smc_vdev_create
+ * Create a VDEV and return its RMI status in res->x[0].
+ * The RD lock protects the map until stream configuration commits creation;
+ * remove the temporary map entry if configuration fails.
  *
  * rd_addr		- PA of RD
  * pdev_addr		- PA of the PDEV
@@ -568,21 +570,6 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	vd = buffer_granule_map_zeroed(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	plane_0_s2_context = plane_to_s2_context(rd, PLANE_0_ID);
-
-	s2_cfg.s2ttb = tr_granule_addr(plane_0_s2_context->g_rtt) & MASK(TTBRx_EL2_BADDR);
-	s2_cfg.vtcr = realm_vtcr(rd);
-	s2_cfg.vmid = plane_0_s2_context->vmid;
-	s2_cfg.mecid = plane_0_s2_context->mecid;
-
-	/* If the TDI is already in use, this call would fail */
-	if (smmuv3_configure_stream(pd->dev.ecam_addr,
-				   (unsigned int)vdev_params.tdi_id,
-				   &s2_cfg, &sid, &smmu_idx) != 0) {
-		rc = RMI_ERROR_DEVICE;
-		goto out_unmap_vd;
-	}
-
 	/* Initialize immutable VDEV fields before inserting into the vdev map */
 	vd->g_rd = g_rd;
 	vd->g_pdev = g_pdev;
@@ -594,11 +581,26 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	assert(rd_aux != NULL);
 	vdev_map.vdev = vdev_addr;
 	ret = sarray_insert_vdev_map(&rd_aux->vdev_map_hnd, vd->id, &vdev_map);
-	buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
 	if (ret != 0) { /* error if vdev_id exists or no-space */
 		rc = RMI_ERROR_INPUT;
-		(void)smmuv3_release_ste(smmu_idx, sid);
-		goto out_unmap_vd;
+		goto out_unmap_rd_aux;
+	}
+
+	plane_0_s2_context = plane_to_s2_context(rd, PLANE_0_ID);
+
+	s2_cfg.s2ttb = tr_granule_addr(plane_0_s2_context->g_rtt) & MASK(TTBRx_EL2_BADDR);
+	s2_cfg.vtcr = realm_vtcr(rd);
+	s2_cfg.vmid = plane_0_s2_context->vmid;
+	s2_cfg.mecid = plane_0_s2_context->mecid;
+
+	/* If the TDI is already in use, this call would fail */
+	if (smmuv3_configure_stream(pd->dev.ecam_addr,
+				   (unsigned int)vdev_params.tdi_id,
+				   &s2_cfg, &sid, &smmu_idx) != 0) {
+		ret = sarray_delete_vdev_map(&rd_aux->vdev_map_hnd, vd->id, NULL);
+		assert(ret == 0);
+		rc = RMI_ERROR_DEVICE;
+		goto out_unmap_rd_aux;
 	}
 
 	/* increment the epoch to accommodate the new change to the map */
@@ -627,7 +629,8 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 			     vdev_params.num_addr_range);
 	pd->num_vdevs++;
 
-out_unmap_vd:
+out_unmap_rd_aux:
+	buffer_rd_aux_granules_unmap(rd_aux, rd->num_rd_aux);
 	buffer_unmap(vd);
 out_unmap_stream:
 	pdev_streams_granules_unmap_unlock(pd->g_stream_aux, streams);

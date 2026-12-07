@@ -152,7 +152,8 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
  *
  * Return:
  *   0		- success.
- *   -EINVAL	- invalid smmu_idx or sid, or STE is already enabled.
+ *   -EINVAL	- invalid smmu_idx or sid, inactive SMMU, missing L2 table,
+ *		  or an unconfigured or already enabled STE.
  *		  No data structures are modified and no STE update occurs.
  *   -ETIMEDOUT	- command timeout while updating the STE.
  *   -EIO	- SMMU queue or command interface error.
@@ -163,7 +164,9 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
 int smmuv3_enable_ste(unsigned int smmu_idx, unsigned int sid);
 
 /*
- * Disable an active Stream Table Entry for the given StreamID.
+ * Disable a configured Stream Table Entry for the given StreamID.
+ * Repeat invalidation and synchronization if the entry is already disabled,
+ * so callers can retry after a failed attempt cleared STE.V.
  *
  * Parameters:
  *   smmu_idx	- Index of the SMMU instance.
@@ -171,7 +174,8 @@ int smmuv3_enable_ste(unsigned int smmu_idx, unsigned int sid);
  *
  * Return:
  *   0		- success.
- *   -EINVAL	- invalid smmu_idx or sid, or STE is already disabled.
+ *   -EINVAL	- invalid smmu_idx or sid, inactive SMMU, missing L2 table, or
+ *                unconfigured STE.
  *                No shared driver structures or STEs are updated.
  *   -ETIMEDOUT	- command timeout.
  *   -EIO	- SMMU command or queue interface error.

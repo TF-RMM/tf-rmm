@@ -356,8 +356,8 @@ static int host_vdev_get_state(struct host_vdev *h_vdev, unsigned char *state)
 
 /*
  * Create a prepared endpoint or root-port PDEV through RMI. The PDEV granule
- * must already be delegated. Drive endpoint donation and return zero on
- * success or -1 on an RMI/SRO failure.
+ * must already be delegated. Use the prepared RID range and drive endpoint
+ * donation. Return zero on success or -1 on an RMI/SRO failure.
  */
 int host_pdev_create(struct host_pdev *h_pdev, bool ep_pdev)
 {
@@ -392,8 +392,6 @@ int host_pdev_create(struct host_pdev *h_pdev, bool ep_pdev)
 	pdev_params->rid_base = h_pdev->rid_base;
 	pdev_params->rid_top = h_pdev->rid_top;
 	pdev_params->hash_algo = h_pdev->hash_algo;
-	pdev_params->rid_base = h_pdev->ep_pdev_id;
-	pdev_params->rid_top = pdev_params->rid_base + 1;
 
 	host_rmi_pdev_create(pdev, pdev_params, &result);
 
@@ -1218,15 +1216,15 @@ int host_psmmu_setup(unsigned int smmu_idx, unsigned long sid)
 }
 
 /*
- * Find devices (spdm_responder) and if any device exist create a PDEV instance
- * of the device with RMM and establish a secure session with the device.
+ * Create an endpoint with num_rids consecutive requester IDs starting at its
+ * BDF, then establish its secure session. RMI validates the endpoint RID range.
  *
  * Returns:
  *	0	- No device found or DA is disabled in RMI features
  *	-1	- Error during device setup
  *	int	- Value other than 0 or -1 corresponds to the device id
  */
-int host_pdev_probe_and_setup(void)
+int host_pdev_probe_and_setup_rids(uint16_t num_rids)
 {
 	unsigned long feat_reg2;
 	struct smc_result result;
@@ -1255,6 +1253,7 @@ int host_pdev_probe_and_setup(void)
 		INFO("host_pdev_setup failed. skipping DA ABIs...\n");
 		return 0;
 	}
+	pdev->rid_top = pdev->rid_base + num_rids;
 
 	/* Setup RP_PDEV */
 
@@ -1348,6 +1347,12 @@ int host_pdev_probe_and_setup(void)
 	}
 
 	return (int)pdev->ep_pdev_id;
+}
+
+/* Probe a single-RID endpoint, returning its ID or the probe status. */
+int host_pdev_probe_and_setup(void)
+{
+	return host_pdev_probe_and_setup_rids(1U);
 }
 
 /*
