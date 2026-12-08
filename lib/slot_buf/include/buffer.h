@@ -6,7 +6,7 @@
 #ifndef BUFFER_H
 #define BUFFER_H
 
-#include <dev_assign_layout.h>
+#include <dev_assign_defs.h>
 #include <granule.h>
 #include <smc-rmi.h>
 #include <stddef.h>

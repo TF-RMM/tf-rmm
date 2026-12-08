@@ -48,6 +48,7 @@ add_el0_app(
         rmm-lib-arch
         rmm-lib-common
         rmm-lib-debug
+        rmm-lib-dev_assign-headers
         rmm-lib-pcpu_data
         rmm-lib-smc
         rmm-pci-ide-km-requester-lib

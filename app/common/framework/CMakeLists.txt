@@ -24,6 +24,7 @@ target_link_libraries(rmm-app-cmn-fw
 
 target_link_libraries(rmm-app-cmn-fw
     PUBLIC
+        rmm-lib-app_fw
         rmm-lib-pcpu_data
         rmm-lib-xlat)
 

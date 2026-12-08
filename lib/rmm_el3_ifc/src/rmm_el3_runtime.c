@@ -600,10 +600,10 @@ static void rmm_el3_ifc_gtsi_assert_undelegate_status(
  *
  * Return:
  *	- E_RMM_OK: EL3 processed a non-empty prefix, possibly smaller than @size.
- *	- E_RMM_IN_PROGRESS: FIRME retained a stateful operation and returned a
- *			     cookie. The prefix may be empty.
- *	- E_RMM_AGAIN: FIRME reported a stateless conflict, possibly with progress.
- *		       Any retry of the suffix must use GPI_SET.
+ *	- E_RMM_IN_PROGRESS: FIRME retained a stateful operation and returned a cookie.
+ *		       The prefix may be empty.
+ *	- E_RMM_OP_CONFLICT: FIRME reported a stateless conflict, possibly with
+ *			     progress. Any retry of the suffix must use GPI_SET.
  *	- E_RMM_BUSY: EL3 made no progress and retained no stateful operation.
  *	- E_RMM_UNK, E_RMM_BAD_ADDR, E_RMM_BAD_PAS, E_RMM_NOMEM, E_RMM_INVAL,
  *	  E_RMM_FAULT, E_RMM_NOTSUP or E_RMM_DENIED:
@@ -646,8 +646,7 @@ static int rmm_el3_ifc_gtsi_delegate(unsigned long addr,
  *
  * Return:
  *	- E_RMM_OK: EL3 processed a non-empty prefix.
- *	- E_RMM_IN_PROGRESS: FIRME retained a stateful operation and returned a
- *			     cookie.
+ *	- E_RMM_IN_PROGRESS: FIRME retained a stateful operation and returned a cookie.
  *	- E_RMM_BUSY: FIRME made no progress; the caller can retry the request.
  *
  * RMM owns every input Granule and validates the range before this call.
@@ -690,13 +689,12 @@ static int rmm_el3_ifc_gtsi_undelegate(unsigned long addr,
  *	- E_RMM_OK: FIRME ended the operation after processing a non-empty
  *		    prefix. The prefix may be smaller than @remaining_size; no
  *		    continuation cookie is retained in this case.
- *	- E_RMM_IN_PROGRESS: FIRME retained the operation and returned a new
- *			     cookie.
+ *	- E_RMM_IN_PROGRESS: FIRME retained the operation and returned a new cookie.
  *	- E_RMM_BUSY: FIRME made no progress and returned a cookie for the retained
  *		      operation. Use it for another GPI_OP_CONTINUE.
- *	- E_RMM_AGAIN: FIRME reported a conflict and invalidated the cookie.
- *		       Retain @processed_size; any retry of the suffix uses
- *		       GPI_SET after yielding.
+ *	- E_RMM_OP_CONFLICT: FIRME reported a conflict and invalidated the cookie.
+ *			     Retain @processed_size; any retry of the suffix uses
+ *			     GPI_SET after yielding.
  *	- E_RMM_UNK, E_RMM_INVAL, E_RMM_NOTSUP or E_RMM_DENIED:
  *	  Standardized reason that FIRME stopped processing. @processed_size may
  *	  still describe a non-empty prefix.
@@ -718,6 +716,7 @@ static int rmm_el3_ifc_gtsi_continue(unsigned long cookie,
  * Advance one PAS transition and retain its progress and continuation state.
  * Enforce the owned-range result contract for every undelegation step,
  * including EL3 continuations and rollback of an unsuccessful delegation.
+ * E_RMM_IN_PROGRESS retains the cookie; E_RMM_OP_CONFLICT invalidates it.
  */
 /* cppcheck-suppress misra-c2012-8.7 */
 int rmm_el3_ifc_gtsi_step(unsigned long addr, unsigned long size, bool delegate,

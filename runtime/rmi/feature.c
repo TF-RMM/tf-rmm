@@ -4,7 +4,7 @@
  */
 
 #include <arch_features.h>
-#include <dev_assign_layout.h>
+#include <dev_assign_defs.h>
 #include <feature.h>
 #include <mec.h>
 #include <s2tt.h>

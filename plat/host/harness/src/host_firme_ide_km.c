@@ -68,4 +68,26 @@ unsigned long host_firme_ide_keyset_stop(unsigned long ecam_addr,
 
 	return FIRME_SUCCESS;
 }
+
+unsigned long host_firme_ide_keyset_poll(unsigned long ecam_addr,
+					 unsigned long flags,
+					 unsigned long keyset_id,
+					 unsigned long *handle_ret)
+{
+	(void)ecam_addr;
+	(void)flags;
+	(void)keyset_id;
+	(void)handle_ret;
+
+	INFO("Host EL3: firme_ide_poll: ecam/keyset: 0x%lx/0x%lx\n", ecam_addr,
+	     keyset_id);
+
+	/*
+	 * Fake-host IDE key management operations complete synchronously.
+	 * FIRME R0226: return DENIED if no matching asynchronous
+	 * operation is pending.
+	 */
+	return FIRME_DENIED;
+}
+
 #endif /* CBMC */

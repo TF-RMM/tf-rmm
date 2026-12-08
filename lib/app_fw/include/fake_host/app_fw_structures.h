@@ -6,12 +6,9 @@
 #ifndef APP_FW_STRUCTURES_H
 #define APP_FW_STRUCTURES_H
 
-#include <debug.h>
-#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <utils_def.h>
+#include <sys/types.h>
 
 struct app_process_data {
 	unsigned long app_id;

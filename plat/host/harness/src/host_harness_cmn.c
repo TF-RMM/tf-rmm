@@ -496,7 +496,7 @@ static int rmm_el3_get_features(uint64_t feat_reg_idx, uint64_t *feat_reg)
 }
 #endif
 
-unsigned long host_firme_base_version(unsigned char service_id)
+unsigned long host_firme_service_version(unsigned char service_id)
 {
 	switch (service_id) {
 	case FIRME_BASE_SERVICE_ID:
@@ -512,9 +512,9 @@ unsigned long host_firme_base_version(unsigned char service_id)
 	}
 }
 
-unsigned long host_firme_base_features(unsigned char service_id,
-				       unsigned char index,
-				       unsigned long *reg)
+unsigned long host_firme_service_features(unsigned char service_id,
+					  unsigned char index,
+					  unsigned long *reg)
 {
 	*reg = 0UL;
 
@@ -663,11 +663,11 @@ void host_monitor_call_default(unsigned long id, struct smc_args *args,
 		}
 #endif
 		break;
-	case SMC_FIRME_BASE_VERSION:
-		res->x[0] = host_firme_base_version((unsigned char)args->v[0]);
+	case SMC_FIRME_SERVICE_VERSION:
+		res->x[0] = host_firme_service_version((unsigned char)args->v[0]);
 		break;
-	case SMC_FIRME_BASE_FEATURES:
-		res->x[0] = host_firme_base_features(
+	case SMC_FIRME_SERVICE_FEATURES:
+		res->x[0] = host_firme_service_features(
 				(unsigned char)args->v[0],
 				(unsigned char)args->v[1], &res->x[1]);
 		break;
@@ -757,6 +757,11 @@ void host_monitor_call_default(unsigned long id, struct smc_args *args,
 	case SMC_FIRME_IDE_KEYSET_STOP:
 		res->x[0] = host_firme_ide_keyset_stop(args->v[0], args->v[1],
 						       args->v[2], args->v[3]);
+		break;
+	case SMC_FIRME_IDE_KEYSET_POLL:
+		res->x[0] = host_firme_ide_keyset_poll(args->v[0], args->v[1],
+						       args->v[2], &args->v[3]);
+		res->x[1] = args->v[3];
 		break;
 	case SMCCC_ARCH_FEATURE_AVAILABILITY:
 	{

@@ -7,10 +7,12 @@ add_library(rmm-lib INTERFACE)
 
 target_link_libraries(rmm-lib
     INTERFACE rmm-lib-addr_list
+              rmm-lib-app_fw
               rmm-lib-arch
               rmm-lib-common
               rmm-lib-console
               rmm-lib-debug
+              rmm-lib-dev_assign
               rmm-lib-gic
               rmm-lib-glob_data
               rmm-lib-granule
@@ -29,10 +31,12 @@ target_link_libraries(rmm-lib
               rmm-lib-sarray)
 
 add_subdirectory("addr_list")
+add_subdirectory("app_fw")
 add_subdirectory("arch")
 add_subdirectory("common")
 add_subdirectory("console")
 add_subdirectory("debug")
+add_subdirectory("dev_assign")
 add_subdirectory("gic")
 add_subdirectory("granule")
 add_subdirectory("glob_data")

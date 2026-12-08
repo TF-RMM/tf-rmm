@@ -276,7 +276,7 @@ static int tracking_sro_gpi_step(struct sro_tracking_ctx *ctx, uintptr_t pa,
  * Return RMI_SUCCESS for a completed or stateful delegation. A stateful operation
  * consumes the donor but leaves it unmapped until continuation completes.
  * Return RMI_BUSY for stateless contention so the Host can resubmit the page,
- * RMI_BLOCKED for an EL3 conflict, or RMI_ERROR_INPUT for other failures.
+ * RMI_BLOCKED for E_RMM_OP_CONFLICT, or RMI_ERROR_INPUT for other failures.
  */
 static unsigned long tracking_sro_delegate_page(struct sro_tracking_ctx *ctx,
 						uintptr_t pa)
@@ -293,7 +293,7 @@ static unsigned long tracking_sro_delegate_page(struct sro_tracking_ctx *ctx,
 	if (ret == E_RMM_BUSY) {
 		return RMI_BUSY;
 	}
-	return (ret == E_RMM_AGAIN) ? RMI_BLOCKED : RMI_ERROR_INPUT;
+	return (ret == E_RMM_OP_CONFLICT) ? RMI_BLOCKED : RMI_ERROR_INPUT;
 }
 
 /*
@@ -466,7 +466,7 @@ static void tracking_sro_donation_next(struct sro_context *sro,
 /*
  * Complete delegation of the last accepted, still-unmapped donor. The SRO
  * retains its PA and EL3 state across RMI_OP_CONTINUE. Map only a fully
- * delegated page. An EL3 conflict reclaims all accepted donors before returning
+ * delegated page. E_RMM_OP_CONFLICT reclaims all accepted donors before returning
  * RMI_BLOCKED; other failures reclaim them before returning RMI_ERROR_INPUT.
  * A donor still in NS PAS is returned untouched. Return the next SRO request
  * in @res, retaining the transition marker until final completion.
@@ -492,7 +492,7 @@ static void tracking_sro_delegate_continue(unsigned long fid __unused,
 
 		assert(map_ret == 0);
 		ctx->gpi.pending = false;
-		if (ret == E_RMM_AGAIN) {
+		if (ret == E_RMM_OP_CONFLICT) {
 			/* Include any completed delegation in the conflict rollback. */
 			tracking_sro_donation_abort(sro, res, RMI_BLOCKED);
 			return;
@@ -503,7 +503,7 @@ static void tracking_sro_delegate_continue(unsigned long fid __unused,
 		ctx->failed_donor = true;
 		ctx->gpi.pending = false;
 		tracking_sro_donation_abort(sro, res,
-				(ret == E_RMM_AGAIN) ? RMI_BLOCKED : RMI_ERROR_INPUT);
+				(ret == E_RMM_OP_CONFLICT) ? RMI_BLOCKED : RMI_ERROR_INPUT);
 		return;
 	}
 	tracking_sro_donation_next(sro, res, 0UL);

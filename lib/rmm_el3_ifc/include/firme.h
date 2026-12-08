@@ -29,12 +29,13 @@
 #define GPT_GPI_REALM			U(0xB)
 
 /* Supported FIRME function IDs*/
-#define SMC_FIRME_BASE_VERSION		SMC64_STD_FID(FIRME, U(0)) /* FID 0xC400 0400 */
-#define SMC_FIRME_BASE_FEATURES		SMC64_STD_FID(FIRME, U(1)) /* FID 0xC400 0401 */
+#define SMC_FIRME_SERVICE_VERSION	SMC64_STD_FID(FIRME, U(0)) /* FID 0xC400 0400 */
+#define SMC_FIRME_SERVICE_FEATURES	SMC64_STD_FID(FIRME, U(1)) /* FID 0xC400 0401 */
 #define SMC_FIRME_GM_GPI_SET		SMC64_STD_FID(FIRME, U(2)) /* FID 0xC400 0402 */
 #define SMC_FIRME_IDE_KEYSET_PROG	SMC64_STD_FID(FIRME, U(3)) /* FID 0xC400 0403 */
 #define SMC_FIRME_IDE_KEYSET_GO		SMC64_STD_FID(FIRME, U(4)) /* FID 0xC400 0404 */
 #define SMC_FIRME_IDE_KEYSET_STOP	SMC64_STD_FID(FIRME, U(5)) /* FID 0xC400 0405 */
+#define SMC_FIRME_IDE_KEYSET_POLL	SMC64_STD_FID(FIRME, U(6)) /* FID 0xC400 0406 */
 #define SMC_FIRME_MECID_REFRESH		SMC64_STD_FID(FIRME, U(7)) /* FID 0xC400 0407 */
 #define SMC_FIRME_GM_GPI_OP_CONTINUE	SMC64_STD_FID(FIRME, U(0x12))
 
@@ -74,16 +75,24 @@
 #define SUPPORTED_FIRME_IDE_VERSION	0x10000U /* 1.0 */
 #define SUPPORTED_FIRME_MECID_VERSION	0x10000U /* 1.0 */
 
-/* IDE KM service feature register definitions. */
-#define FIRME_IDE_FR0_MASK		UL(0x7)
+/* IDE KM service feature register definitions */
 #define FIRME_IDE_FR0_KEYSET_PROG_BIT	BIT(0)
 #define FIRME_IDE_FR0_KEYSET_GO_BIT	BIT(1)
 #define FIRME_IDE_FR0_KEYSET_STOP_BIT	BIT(2)
+#define FIRME_IDE_FR0_KEYSET_POLL_BIT	BIT(3)
 
-/* IDE KM only has feature register 0. */
-#define FIRME_IDE_FR0_DEFAULT		(FIRME_IDE_FR0_KEYSET_PROG_BIT	| \
+/* IDE feature register 1: zero means no concurrency limit is advertised. */
+#define FIRME_IDE_FR1_MAX_CONCURRENT_OP_CNT_SHIFT	U(0)
+#define FIRME_IDE_FR1_MAX_CONCURRENT_OP_CNT_WIDTH	U(16)
+
+/* IDE KM ABI presence is described by feature register 0 */
+#define FIRME_IDE_FR0_MASK		(FIRME_IDE_FR0_KEYSET_PROG_BIT	| \
 					 FIRME_IDE_FR0_KEYSET_GO_BIT	| \
-					 FIRME_IDE_FR0_KEYSET_STOP_BIT)
+					 FIRME_IDE_FR0_KEYSET_STOP_BIT	| \
+					 FIRME_IDE_FR0_KEYSET_POLL_BIT)
+
+/* All ABIs are mandatory for Realm FIRME instance */
+#define FIRME_IDE_FR0_DEFAULT		FIRME_IDE_FR0_MASK
 
 /* KeySet ID */
 #define FIRME_KEYSET_ID_KEYSET_SHIFT			U(0)
@@ -129,44 +138,39 @@ static inline bool firme_supports_ ## abi(void) 			\
 #define FIRME_MECID_FR1_COMMON_MECID_WIDTH_BITS_WIDTH	UL(4)
 
 /*
- * Convert FIRME status to RMM EL3 interface status. E_RMM_AGAIN preserves an
- * operation conflict separately from BUSY: a GPI conflict invalidates the
- * continuation cookie and requires a fresh GPI_SET for the remaining range.
- * FIRME_INCOMPLETE maps to E_RMM_IN_PROGRESS for a retained operation.
- * Status is a signed W0 value; ignore any upper X0 bits supplied by a caller.
+ * Convert FIRME status codes to RMM EL3 interface error codes.
+ *
+ * FIRME_INCOMPLETE retains the caller's operation and maps to E_RMM_IN_PROGRESS.
+ * FIRME_OP_CONFLICT maps to E_RMM_OP_CONFLICT because another operation conflicts
+ * with this request. Keep both distinct from E_RMM_AGAIN, which permits retrying
+ * an invocation without establishing that its operation was accepted.
  */
 static inline int firme_errno_to_rmm_errno(uint64_t firme_errno)
 {
-	int rc;
-
+	/*
+	 * FIRME returns 32-bit signed error codes. Normalize them to handle
+	 * both zero-extended and sign-extended 64-bit SMC return values.
+	 */
 	switch ((uint64_t)(int32_t)firme_errno) {
 	case FIRME_SUCCESS:
-		rc = E_RMM_OK;
-		break;
+		return E_RMM_OK;
 	case FIRME_NOT_SUPPORTED:
-		rc = E_RMM_NOTSUP;
-		break;
+		return E_RMM_NOTSUP;
 	case FIRME_INVALID_PARAMETERS:
-		rc = E_RMM_INVAL;
-		break;
+		return E_RMM_INVAL;
+	case FIRME_ABORTED:
+		return E_RMM_ABORTED;
 	case FIRME_INCOMPLETE:
-		rc = E_RMM_IN_PROGRESS;
-		break;
-	case FIRME_BUSY:
-		rc = E_RMM_BUSY;
-		break;
-	case FIRME_OP_CONFLICT:
-		rc = E_RMM_AGAIN;
-		break;
+		return E_RMM_IN_PROGRESS;
 	case FIRME_DENIED:
-		rc = E_RMM_DENIED;
-		break;
+		return E_RMM_DENIED;
+	case FIRME_BUSY:
+		return E_RMM_BUSY;
+	case FIRME_OP_CONFLICT:
+		return E_RMM_OP_CONFLICT;
 	default:
-		rc = E_RMM_UNK;
-		break;
+		return E_RMM_UNK;
 	}
-
-	return rc;
 }
 
 /* Public APIs */
@@ -176,6 +180,7 @@ uint32_t firme_get_version(unsigned char service_id);
 unsigned long get_present_abis(unsigned int service_id);
 unsigned long firme_get_feature_register(unsigned int service_id,
 					 unsigned int feature_reg_idx);
+bool firme_supports_ide_service(void);
 
 /* Helper functions to query service ABIs */
 DEFINE_FIRME_ABI_QUERY(GM, gpi_set, GPI_SET)
@@ -183,13 +188,8 @@ DEFINE_FIRME_ABI_QUERY(GM, gpi_set, GPI_SET)
 DEFINE_FIRME_ABI_QUERY(IDE, keyset_prog, KEYSET_PROG)
 DEFINE_FIRME_ABI_QUERY(IDE, keyset_go, KEYSET_GO)
 DEFINE_FIRME_ABI_QUERY(IDE, keyset_stop, KEYSET_STOP)
+DEFINE_FIRME_ABI_QUERY(IDE, keyset_poll, KEYSET_POLL)
 
 DEFINE_FIRME_ABI_QUERY(MECID, mec_refresh, MEC_REFRESH)
 
-static inline bool firme_supports_ide_service(void)
-{
-	return (firme_supports_keyset_prog() &&
-		firme_supports_keyset_go() &&
-		firme_supports_keyset_stop());
-}
 #endif /* FIRME_H */
