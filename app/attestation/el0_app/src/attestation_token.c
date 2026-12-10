@@ -274,16 +274,17 @@ attest_app_cca_token_create(struct token_sign_cntxt *me,
  * realm_token_buf, except the signature.
  *
  * As per section A7.2.3.1 of RMM specification, Realm Attestation token is
- * composed of:
+ * composed of (in encoding order):
  *	- Realm Challenge
  *	- Realm Instance Id
+ *	- Realm Profile
  *	- Realm Personalization Value
  *	- Realm Hash Algorithm Id
- *	- Realm MEC policy
  *	- Realm Public Key
- *	- Realm Public Key Hash Algorithm Id
  *	- Realm Initial Measurement
  *	- Realm Extensible Measurements
+ *	- Realm Public Key Hash Algorithm Id
+ *	- Realm MEC policy
  */
 int attest_app_realm_token_create(enum hash_algo algorithm,
 			     unsigned char measurements[][MAX_MEASUREMENT_SIZE],
@@ -330,6 +331,8 @@ int attest_app_realm_token_create(enum hash_algo algorithm,
 	QCBOREncode_BstrWrap(&(ctx->ctx.cbor_enc_ctx));
 	QCBOREncode_OpenMap(&(ctx->ctx.cbor_enc_ctx));
 
+	/* Claims are added in ascending key order for canonical CBOR */
+
 	/* Add challenge value, which is the only input from the caller. */
 	buf.ptr = challenge_buf;
 	buf.len = challenge_len;
@@ -341,9 +344,18 @@ int attest_app_realm_token_create(enum hash_algo algorithm,
 				   CCA_REALM_INSTANCE_ID,
 				   realm_instance_id_ub);
 
+	QCBOREncode_AddTextToMapN(&(ctx->ctx.cbor_enc_ctx),
+				CCA_REALM_PROFILE,
+				UsefulBuf_FromSZ(CCA_REALM_PROFILE_STR));
+
 	QCBOREncode_AddBytesToMapN(&(ctx->ctx.cbor_enc_ctx),
 				   CCA_REALM_PERSONALIZATION_VALUE,
 				   rpv_ub);
+
+	attest_get_hash_algo_text(algorithm, &buf);
+	QCBOREncode_AddTextToMapN(&(ctx->ctx.cbor_enc_ctx),
+				  CCA_REALM_HASH_ALGM_ID,
+				  buf);
 
 	ret = attest_get_realm_public_key(&buf);
 	if (ret != 0) {
@@ -353,25 +365,6 @@ int attest_app_realm_token_create(enum hash_algo algorithm,
 	QCBOREncode_AddBytesToMapN(&(ctx->ctx.cbor_enc_ctx),
 				   CCA_REALM_PUB_KEY,
 				   buf);
-
-	attest_get_hash_algo_text(algorithm, &buf);
-	QCBOREncode_AddTextToMapN(&(ctx->ctx.cbor_enc_ctx),
-				  CCA_REALM_HASH_ALGM_ID,
-				  buf);
-
-	attest_get_hash_algo_text(attest_get_realm_public_key_hash_algo_id(),
-				  &buf);
-	QCBOREncode_AddTextToMapN(&(ctx->ctx.cbor_enc_ctx),
-				  CCA_REALM_PUB_KEY_HASH_ALGO_ID,
-				  buf);
-
-	QCBOREncode_AddInt64ToMapN(&(ctx->ctx.cbor_enc_ctx),
-				  CCA_REALM_MEC_POLICY,
-				  is_pvt_mecid?1:0);
-
-	QCBOREncode_AddTextToMapN(&(ctx->ctx.cbor_enc_ctx),
-				  CCA_REALM_PROFILE,
-				  UsefulBuf_FromSZ(CCA_REALM_PROFILE_STR));
 
 	measurement_size = measurement_get_size(algorithm);
 	assert(measurement_size <= MAX_MEASUREMENT_SIZE);
@@ -393,6 +386,17 @@ int attest_app_realm_token_create(enum hash_algo algorithm,
 	}
 
 	QCBOREncode_CloseArray(&(ctx->ctx.cbor_enc_ctx));
+
+	attest_get_hash_algo_text(attest_get_realm_public_key_hash_algo_id(),
+				&buf);
+	QCBOREncode_AddTextToMapN(&(ctx->ctx.cbor_enc_ctx),
+				  CCA_REALM_PUB_KEY_HASH_ALGO_ID,
+				  buf);
+
+	QCBOREncode_AddInt64ToMapN(&(ctx->ctx.cbor_enc_ctx),
+				  CCA_REALM_MEC_POLICY,
+				  is_pvt_mecid?1:0);
+
 	QCBOREncode_CloseMap(&(ctx->ctx.cbor_enc_ctx));
 	QCBOREncode_CloseBstrWrap2(&(ctx->ctx.cbor_enc_ctx), false,
 				   &(ctx->ctx.signed_payload));
