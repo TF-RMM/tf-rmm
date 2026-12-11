@@ -334,25 +334,27 @@
 
 /*
  * Value of Level 0 GPT entry size as encoded in GPCCR_EL3.L0GPTSZ
- * and used by RMI_FEATURE_REGISTER_0_L0GPTSZ.
+ * and used by RMI_FEATURE_REGISTER_1_L0GPTSZ.
  */
 #define RMI_L0GPTSZ_30BITS		UL(0x0)
 #define RMI_L0GPTSZ_34BITS		UL(0x4)
 #define RMI_L0GPTSZ_36BITS		UL(0x6)
 #define RMI_L0GPTSZ_39BITS		UL(0x9)
 
-/*
- * Value of Physical Granule size as encoded in GPCCR_EL3.PGS and used by
- * RMI_FEATURE_REGISTER_0_PGS.
- */
+/* Physical granule size encodings from GPCCR_EL3.PGS. */
 #define RMI_PGS_4KB			UL(0)
 #define RMI_PGS_64KB			UL(1)
 #define RMI_PGS_16KB			UL(2)
 
 /*
  * Value of Protected Physical Address Size as encoded in GPCCR_EL3.PPS
- * and used by RMI_FEATURE_REGISTER_0_PPS
+ * and used by RMI_FEATURE_REGISTER_1_PPS.
  */
+#define RMI_PPS_32BITS			UL(0x0)
+#define RMI_PPS_36BITS			UL(0x1)
+#define RMI_PPS_40BITS			UL(0x2)
+#define RMI_PPS_42BITS			UL(0x3)
+#define RMI_PPS_44BITS			UL(0x4)
 #define RMI_PPS_48BITS			UL(0x5)
 #define RMI_PPS_52BITS			UL(0x6)
 

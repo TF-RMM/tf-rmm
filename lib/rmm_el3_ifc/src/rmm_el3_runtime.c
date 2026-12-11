@@ -756,6 +756,59 @@ int rmm_el3_ifc_gtsi_step(unsigned long addr, unsigned long size, bool delegate,
 	return ret;
 }
 
+unsigned long rmm_el3_ifc_gpt_l1_create(unsigned long par_base,
+					unsigned long l1_gpt_base)
+{
+	struct smc_args args = SMC_ARGS_2(par_base, l1_gpt_base);
+	struct smc_result res;
+
+	assert(firme_supports_l1_gpt_create());
+
+	/*
+	 * Convert the signed 32-bit FIRME status in W0 to unsigned long,
+	 * preserving negative error codes through sign extension.
+	 */
+	monitor_call_with_arg_res(SMC_FIRME_GM_L1_GPT_CREATE, &args, &res);
+	return (unsigned long)(int32_t)res.x[0];
+}
+
+unsigned long rmm_el3_ifc_gpt_l1_destroy(unsigned long par_base,
+					 unsigned long *l1_gpt_base)
+{
+	struct smc_args args = SMC_ARGS_1(par_base);
+	struct smc_result res;
+	unsigned long status;
+
+	assert(l1_gpt_base != NULL);
+	assert(firme_supports_l1_gpt_destroy());
+
+	monitor_call_with_arg_res(SMC_FIRME_GM_L1_GPT_DESTROY, &args, &res);
+	status = (unsigned long)(int32_t)res.x[0];
+	if (status == FIRME_SUCCESS) {
+		*l1_gpt_base = res.x[2];
+	}
+	return status;
+}
+
+unsigned long rmm_el3_ifc_gpt_info(unsigned long base, unsigned long top,
+				   unsigned long *out_top, unsigned long *state)
+{
+	struct smc_args args = SMC_ARGS_2(base, top);
+	struct smc_result res;
+	unsigned long status;
+
+	assert((out_top != NULL) && (state != NULL));
+	assert(firme_supports_gpt_info());
+
+	monitor_call_with_arg_res(SMC_FIRME_GM_GPT_INFO, &args, &res);
+	status = (unsigned long)(int32_t)res.x[0];
+	if (status == FIRME_SUCCESS) {
+		*out_top = res.x[1];
+		*state = res.x[2];
+	}
+	return status;
+}
+
 /*
  * Notify EL3 of the current LFA permission and return its status unchanged.
  * Warn when EL3 does not support the notification.

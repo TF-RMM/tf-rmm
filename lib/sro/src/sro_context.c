@@ -15,9 +15,6 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Sentinel until a reclaim operation has saved a result to report. */
-#define SRO_INVALID_RESULT	(~0UL)
-
 /* Per-CPU references to the context claimed for the current RMI call. */
 struct sro_cpu_ctx_ref {
 	/* NULL if no SRO context is assigned to the CPU. */
@@ -91,6 +88,27 @@ static inline void sro_ctx_zero(unsigned int cpuid)
 	(void)memset((void *)ctx, 0, sizeof(struct sro_context));
 }
 
+/* The caller holds sro_spinlock and has selected a FREE context. */
+static void sro_ctx_assign(unsigned int cpuid, unsigned long index,
+			   unsigned long command, unsigned long xfer, bool can_cancel,
+			   bool is_contig, unsigned long expected_fid)
+{
+	struct sro_context *ctx = &pool->ctxs[index];
+
+	cpu_sro_ctx[cpuid].ctx = ctx;
+	cpu_sro_ctx[cpuid].protocol = &ctx->protocol;
+	cpu_sro_ctx[cpuid].op_handler = (unsigned int)index;
+	sro_ctx_zero(cpuid);
+	ctx->protocol.state = SRO_STATE_RESERVED;
+	ctx->protocol.init_command = command;
+	ctx->protocol.can_cancel = can_cancel;
+	ctx->protocol.is_contig = is_contig;
+	ctx->protocol.transfer_req = xfer;
+	ctx->protocol.expected_fid = expected_fid;
+	ctx->protocol.reclaim_res = SRO_INVALID_RESULT;
+}
+
+/* Bind the persistent SRO pool. Initialize its slots only on first boot. */
 void sro_ctx_init(uintptr_t va, size_t sz, unsigned long *object_count)
 {
 	assert(pool == NULL);
@@ -105,7 +123,6 @@ void sro_ctx_init(uintptr_t va, size_t sz, unsigned long *object_count)
 	/* Rebind the persistent count without resetting unfinished operations. */
 	object_context_count = object_count;
 
-	/* Check is already initialized. This happens for LFA init */
 	if (pool->init) {
 		return;
 	}
@@ -136,17 +153,14 @@ void sro_ctx_reset(void)
 }
 
 /*
- * Assigns a command context to the current CPU
- * It returns:
- * - RMI_BLOCKED: All SRO contexts are sealed.
- * - RMI_BUSY:    Some SRO contexts are reserved, the rest is sealed.
- * - RMI_SUCCESS: SRO context is assigned to the current CPU.
+ * Assign a free slot to the current CPU under the pool lock. If the pool
+ * is full, return BLOCKED when all slots are sealed and BUSY otherwise.
  */
 unsigned long sro_ctx_reserve(unsigned long command, unsigned long xfer,
 			      bool can_cancel, bool is_contig,
 			      unsigned long expected_fid)
 {
-	unsigned int sealed = 0U;
+	unsigned long sealed = 0UL;
 	unsigned int cpuid = my_cpuid();
 	unsigned long ret = RMI_BUSY;
 
@@ -154,34 +168,22 @@ unsigned long sro_ctx_reserve(unsigned long command, unsigned long xfer,
 	assert(cpu_sro_ctx[cpuid].protocol == NULL);
 
 	spinlock_acquire(&sro_spinlock);
-
 	for (unsigned long i = 0UL; i < pool->ctx_count; i++) {
 		if (pool->ctxs[i].protocol.state == SRO_STATE_FREE) {
-			cpu_sro_ctx[cpuid].ctx = &pool->ctxs[i];
-			cpu_sro_ctx[cpuid].protocol = &pool->ctxs[i].protocol;
-			cpu_sro_ctx[cpuid].op_handler = (unsigned int)i;
-			sro_ctx_zero(cpuid);
-			pool->ctxs[i].protocol.state = SRO_STATE_RESERVED;
-			pool->ctxs[i].protocol.init_command = command;
-			pool->ctxs[i].protocol.can_cancel = can_cancel;
-			pool->ctxs[i].protocol.is_contig = is_contig;
-			pool->ctxs[i].protocol.transfer_req = xfer;
-			pool->ctxs[i].protocol.expected_fid = expected_fid;
-			pool->ctxs[i].protocol.reclaim_res = SRO_INVALID_RESULT;
-
+			sro_ctx_assign(cpuid, i, command, xfer, can_cancel, is_contig,
+				       expected_fid);
 			ret = RMI_SUCCESS;
 			break;
-		} else if (pool->ctxs[i].protocol.state == SRO_STATE_SEALED) {
+		}
+		if (pool->ctxs[i].protocol.state == SRO_STATE_SEALED) {
 			sealed++;
 		}
 	}
 
-	if ((unsigned long)sealed == pool->ctx_count) {
+	if (sealed == pool->ctx_count) {
 		ret = RMI_BLOCKED;
 	}
-
 	spinlock_release(&sro_spinlock);
-
 	return ret;
 }
 
@@ -290,22 +292,22 @@ void sro_ctx_detach_object(void)
 }
 
 /*
- * Seals the CPU's Context and returns its identifier.
+ * Seal the current CPU's pool context and return its handle.
  */
 unsigned int sro_ctx_seal(void)
 {
-	unsigned int index, cpuid = my_cpuid();
+	unsigned int cpuid = my_cpuid();
 	struct sro_cpu_ctx_ref *current_cpu_ctx = &cpu_sro_ctx[cpuid];
+	struct sro_context *ctx = current_cpu_ctx->ctx;
 
 	assert((pool != NULL) && pool->init);
-	assert(current_cpu_ctx->ctx != NULL);
+	assert(ctx != NULL);
 	assert(!sro_ctx_is_aux());
-	index = current_cpu_ctx->op_handler;
 
 	spinlock_acquire(&sro_spinlock);
-	assert(pool->ctxs[index].protocol.state != SRO_STATE_FREE);
+	assert(ctx->protocol.state == SRO_STATE_RESERVED);
 
-	pool->ctxs[index].protocol.state = SRO_STATE_SEALED;
+	ctx->protocol.state = SRO_STATE_SEALED;
 	spinlock_release(&sro_spinlock);
 
 	current_cpu_ctx->ctx = NULL;
@@ -413,7 +415,8 @@ unsigned int sro_ctx_my_handle(void)
 }
 
 /*
- * Releases the CPU's command context.
+ * Release the current CPU's command context. For a pool context, publish
+ * the free slot under the pool lock.
  */
 void sro_ctx_release(void)
 {

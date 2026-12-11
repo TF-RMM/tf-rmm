@@ -13,7 +13,9 @@
 #include <smc.h>
 #include <smmuv3.h>
 #include <smmuv3_sro.h>
+#include <sro_gpt.h>
 #include <sro_object.h>
+#include <stddef.h>
 #include <xlat_defs.h>
 
 /*
@@ -257,8 +259,11 @@ struct sro_context {
 		struct sro_tracking_ctx tracking_ctx;
 		struct sro_granule_delegate_ctx granule_delegate_ctx;
 		struct sro_granule_undelegate_ctx granule_undelegate_ctx;
+		struct sro_gpt_ctx gpt_ctx;
 	};
 };
+
+#define SRO_INVALID_RESULT	(~0UL)
 
 /* Return the continuation stored in the Object-bound PSMMU record. */
 struct sro_smmu_ctx *sro_ctx_smmu(void);

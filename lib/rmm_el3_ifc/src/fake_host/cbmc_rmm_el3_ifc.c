@@ -7,13 +7,16 @@
 
 #ifdef CBMC
 
+#include <firme.h>
 #include <rmm_el3_gpi.h>
 #include <stdbool.h>
 #include <tb_common.h>
 
+/* Flag an unexpected EL3 failure report and stop even in the GCC testbench. */
 void rmm_el3_ifc_report_fail_to_el3(int ec)
 {
 	ASSERT(false, "rmm_el3_ifc_report_fail_to_el3");
+	__builtin_trap();
 }
 
 unsigned int rmm_el3_ifc_get_version(void)
@@ -101,6 +104,50 @@ unsigned long firme_get_feature_register(unsigned int service_id,
 
 	ASSERT(false, "firme_get_feature_register");
 	return 0UL;
+}
+
+/* Model legacy firmware with no optional FIRME services. */
+unsigned long get_present_abis(unsigned int service_id)
+{
+	(void)service_id;
+	return 0UL;
+}
+
+/* Model the fixed geometry of the legacy platform used by the CBMC harness. */
+const struct firme_gpt_geometry *firme_get_gpt_geometry(void)
+{
+	static const struct firme_gpt_geometry geometry = FIRME_GPT_COMPAT_GEOMETRY;
+
+	return &geometry;
+}
+
+unsigned long rmm_el3_ifc_gpt_l1_create(unsigned long par_base,
+					unsigned long l1_gpt_base)
+{
+	(void)par_base;
+	(void)l1_gpt_base;
+	ASSERT(false, "rmm_el3_ifc_gpt_l1_create");
+	return FIRME_NOT_SUPPORTED;
+}
+
+unsigned long rmm_el3_ifc_gpt_l1_destroy(unsigned long par_base,
+					 unsigned long *l1_gpt_base)
+{
+	(void)par_base;
+	(void)l1_gpt_base;
+	ASSERT(false, "rmm_el3_ifc_gpt_l1_destroy");
+	return FIRME_NOT_SUPPORTED;
+}
+
+unsigned long rmm_el3_ifc_gpt_info(unsigned long base, unsigned long top,
+				   unsigned long *out_top, unsigned long *state)
+{
+	(void)base;
+	(void)top;
+	(void)out_top;
+	(void)state;
+	ASSERT(false, "rmm_el3_ifc_gpt_info");
+	return FIRME_NOT_SUPPORTED;
 }
 
 #endif /* CBMC */

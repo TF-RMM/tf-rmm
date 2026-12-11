@@ -373,6 +373,8 @@ bool addr_list_validate(struct addr_list *list, bool is_contig,
 
 	unsigned int valid_count = 0U;
 	unsigned long total_mem = 0UL;
+	const unsigned long fields = get_addr_mask() | get_cnt_mask() | get_sz_mask() |
+				     ADDR_RDESC_GET_ST_MASK(4K);
 
 	for (unsigned int i = 0U; i < list->count; i++) {
 		if (get_cnt_from_desc(list->range_desc[i]) == 0UL) {
@@ -381,6 +383,11 @@ bool addr_list_validate(struct addr_list *list, bool is_contig,
 		}
 
 		valid_count++;
+
+		/* Bits outside the descriptor fields are SBZ (DEN0137 B4.6.5). */
+		if ((list->range_desc[i] & ~fields) != 0UL) {
+			return false;
+		}
 
 		if (is_contig && (valid_count > 1U)) {
 			/* A contiguous list cannot have more than 1 valid descriptor */

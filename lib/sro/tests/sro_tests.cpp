@@ -357,6 +357,43 @@ static void flow_l2_phase_cb(unsigned long fid, struct smc_result *res)
  * ================================================================
  */
 
+/* Leave the offer unconsumed so the Host can retry the same donation. */
+static void busy_donate_cb(unsigned long fid, struct smc_result *res)
+{
+	CHECK_EQUAL(SMC_RMI_OP_MEM_DONATE, fid);
+	res->x[0] = RMI_BUSY;
+	res->x[1] = 0UL;
+}
+
+/*
+ * TC1: Retry a busy non-contiguous donation.
+ *
+ * Public APIs tested:
+ *   sro_mem_donate().
+ * Aim:
+ *   Preserve the outstanding donation request when its callback returns BUSY.
+ * Method:
+ *   Offer one delegated page twice on the same context, first to a busy
+ *   callback and then to one that accepts the page.
+ * Expected results:
+ *   The first call returns BUSY and consumes zero pages. The retry succeeds
+ *   and consumes one page.
+ */
+TEST(lib_sro_tests, retry_busy_donation)
+{
+	create_donate_ctx(GRANULE_SIZE, false);
+	uintptr_t list = reserve_granules(1U);
+	struct smc_result res = {};
+
+	*(unsigned long *)list = encode_addr_desc(reserve_granules(1U), 1UL, RMI_OP_MEM_DELEGATED);
+	sro_mem_donate(list, 1UL, busy_donate_cb, &res);
+	CHECK_EQUAL(RMI_BUSY, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
+	sro_mem_donate(list, 1UL, noop_donate_cb, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(1UL, res.x[1]);
+}
+
 /* ----------------------------------------------------------------
  * TC_DONATE_02: Unaligned list_addr → ERROR_INPUT.
  * ----------------------------------------------------------------
@@ -589,13 +626,17 @@ TEST(lib_sro_tests, donate_happy_path_contig_single)
 	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
 }
 
-/* ----------------------------------------------------------------
- * TC_DONATE_11b: Contiguous donation with one valid entry and
- *                zero-count padding entries → SUCCESS.
+/*
+ * TC11: Reject padding in a contiguous donation list.
  *
- *  Zero-count entries are skipped during validation and do not
- *  count toward the single-entry limit for contiguous mode.
- * ----------------------------------------------------------------
+ * Public APIs tested:
+ *   sro_mem_donate().
+ * Aim:
+ *   Check the Host's list length before empty descriptors are skipped.
+ * Method:
+ *   Offer one delegated page between two zero-count descriptors.
+ * Expected results:
+ *   DONATE returns RMI_ERROR_INPUT and consumes zero granules.
  */
 TEST(lib_sro_tests, donate_contig_valid_plus_zero_cnt)
 {
@@ -617,7 +658,8 @@ TEST(lib_sro_tests, donate_contig_valid_plus_zero_cnt)
 	struct smc_result res = {};
 
 	sro_mem_donate(ns_buf, 3UL, noop_donate_cb, &res);
-	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(0UL, res.x[1]);
 }
 
 /* ----------------------------------------------------------------

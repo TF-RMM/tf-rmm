@@ -7,7 +7,8 @@
 
 extern "C" {
 #include <arch_features.h>
-#include <sizes.h>
+#include <firme.h>
+#include <gpt_geometry.h>
 #include <smc-handler.h>
 #include <smc-rmi.h>
 #include <test_helpers.h>
@@ -15,22 +16,25 @@ extern "C" {
 #include <utils_def.h>
 }
 
-/* Exact memory layout reported by Kohei Enju on Linux mailing list on 21 October 2026. */
-#define TEST_PAR_BASE		UL(0x800c0000000)
+/* At the default PAR size this is Kohei Enju's reported layout (21 October 2026). */
+#define TEST_L0GPTSZ		(1UL << (30UL + RMM_EL3_COMPAT_L0GPTSZ))
+#define TEST_PAR_BASE		round_down(TEST_RAM_BASE, TEST_L0GPTSZ)
 #define TEST_RAM_BASE		UL(0x800dc400000)
-#define TEST_RAM_TOP		UL(0x83000000000)
-#define TEST_L0GPTSZ		SZ_1G
+/* Keep a full RAM-backed PAR after the leading hole for every configured size. */
+#define TEST_RAM_TOP		MAX(round_up(UL(0x83000000000), TEST_L0GPTSZ),	\
+				    TEST_PAR_BASE + 2UL * TEST_L0GPTSZ)
 #define TEST_PAR_TOP		(TEST_PAR_BASE + TEST_L0GPTSZ)
-#define TEST_DEV_PAR_BASE	SZ_1G
+#define TEST_DEV_PAR_BASE	TEST_L0GPTSZ
 #define TEST_DEV_BASE		(TEST_DEV_PAR_BASE + TEST_L0GPTSZ - GRANULE_SIZE)
+#define TEST_SMALL_RAM_BASE	(TEST_RAM_TOP + TEST_L0GPTSZ)
 
 /*
  * DEN0137 2.0-bet3 A2.3.9.1 defines a PAR as the range covered by one
  * L0GPT entry. Platform-reserved means that memory in the PAR is not
  * delegable; B4.5.7 queries the PAR's GPT allocation state.
- * B4.6.29 allows platform or Host allocation
- * for a PAR containing delegable memory. These tests accept either policy
- * while rejecting RESERVED and invalid allocation states for such a PAR.
+ * This fixture uses the boot-manifest fallback. INFO reports one PAR
+ * per call. A PAR containing any RAM or device memory is platform-managed.
+ * A PAR containing only holes is reserved.
  *
  * Install the reported memory bank through the real tracking-index code.
  * Neither the GPT handler nor the memory-category lookup is mocked. Only
@@ -51,7 +55,8 @@ TEST_GROUP(gpt_info_tests) {
 		static unsigned char tracking_data[TRACKING_REGION_DATA_SIZE]
 			__aligned(GRANULE_SIZE);
 		static const struct plat_memory_bank ram[] = {
-			{TEST_RAM_BASE, TEST_RAM_TOP - TEST_RAM_BASE}
+			{TEST_RAM_BASE, TEST_RAM_TOP - TEST_RAM_BASE},
+			{TEST_SMALL_RAM_BASE, GRANULE_SIZE}
 		};
 		static const struct plat_memory_bank dev[] = {
 			{TEST_DEV_BASE, GRANULE_SIZE}
@@ -74,37 +79,27 @@ TEST_GROUP(gpt_info_tests) {
 	}
 };
 
-/* Allocation responsibility and L1GPT creation state may vary by platform. */
-static void check_delegable_par_state(unsigned long state)
-{
-	CHECK_TRUE_TEXT((state == RMI_GPT_PAR_PLAT) ||
-		       (state == RMI_GPT_PAR_HOST_NOT_CREATED) ||
-		       (state == RMI_GPT_PAR_HOST_CREATED),
-		       "PAR containing delegable memory is RESERVED or has an invalid state");
-}
-
 /*
- * TC1: Report a non-reserved GPT state for a PAR with a hole before RAM.
+ * TC1: Report PLAT for a PAR with a hole before RAM.
  *
  * Public APIs tested:
  *   smc_granule_tracking_get(), smc_gpt_info().
  *
  * Aim:
- *   Verify that RAM later in a PAR makes the PAR non-reserved even when its
+ *   Verify that RAM later in a PAR makes the PAR platform-managed even when its
  *   first granule is a memory hole, as in the reported Linux memory layout.
  *
  * Method:
- *   Check that rounding TEST_RAM_BASE down to a 1GB boundary gives
- *   TEST_PAR_BASE (0x800c0000000). Query tracking from TEST_PAR_BASE and
- *   TEST_RAM_BASE to TEST_PAR_TOP (0x80100000000), then query GPT state for
+ *   Check that rounding TEST_RAM_BASE down to a PAR boundary gives
+ *   TEST_PAR_BASE. Query tracking from TEST_PAR_BASE and
+ *   TEST_RAM_BASE to TEST_PAR_TOP, then query GPT state for
  *   the complete PAR. Use the group's synthetic RAM bank without activating
  *   tracking.
  *
  * Expected results:
  *   All calls report RMI_SUCCESS. Tracking reports RMI_MEM_CATEGORY_NONE
  *   through TEST_RAM_BASE, then RMI_MEM_CATEGORY_CONVENTIONAL through
- *   TEST_PAR_TOP. GPT progress ends at TEST_PAR_TOP, with allocation state
- *   accepted by check_delegable_par_state().
+ *   TEST_PAR_TOP. GPT INFO returns TEST_PAR_TOP and RMI_GPT_PAR_PLAT.
  */
 TEST(gpt_info_tests, hole_before_ram_in_same_par)
 {
@@ -127,7 +122,7 @@ TEST(gpt_info_tests, hole_before_ram_in_same_par)
 	smc_gpt_info(TEST_PAR_BASE, TEST_PAR_TOP, &res);
 	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
 	UNSIGNED_LONGS_EQUAL(TEST_PAR_TOP, res.x[1]);
-	check_delegable_par_state(res.x[2]);
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_PLAT, res.x[2]);
 }
 
 /*
@@ -137,17 +132,14 @@ TEST(gpt_info_tests, hole_before_ram_in_same_par)
  *   smc_gpt_info().
  *
  * Aim:
- *   Verify that a query spanning the aligned RAM range reports a
- *   non-reserved state and advances by complete PARs despite a leading hole.
+ *   Verify that a query extending past the mixed PAR stops at its boundary.
  *
  * Method:
  *   Query GPT state from TEST_PAR_BASE to TEST_RAM_TOP using the group's
  *   synthetic RAM bank, which starts at TEST_RAM_BASE inside the first PAR.
  *
  * Expected results:
- *   The call reports RMI_SUCCESS. Progress is aligned to TEST_L0GPTSZ (1GB)
- *   and lies between TEST_PAR_TOP and TEST_RAM_TOP, inclusive. Allocation
- *   state is accepted by check_delegable_par_state().
+ *   The call returns RMI_SUCCESS, TEST_PAR_TOP and RMI_GPT_PAR_PLAT.
  */
 TEST(gpt_info_tests, multi_par_query_with_leading_hole)
 {
@@ -155,20 +147,19 @@ TEST(gpt_info_tests, multi_par_query_with_leading_hole)
 
 	smc_gpt_info(TEST_PAR_BASE, TEST_RAM_TOP, &res);
 	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
-	CHECK_TRUE((res.x[1] >= TEST_PAR_TOP) && (res.x[1] <= TEST_RAM_TOP));
-	CHECK_TRUE(ALIGNED(res.x[1], TEST_L0GPTSZ));
-	check_delegable_par_state(res.x[2]);
+	UNSIGNED_LONGS_EQUAL(TEST_PAR_TOP, res.x[1]);
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_PLAT, res.x[2]);
 }
 
 /*
- * TC3: Report a non-reserved GPT state for a PAR ending in device memory.
+ * TC3: Report PLAT for a PAR ending in device memory.
  *
  * Public APIs tested:
  *   smc_granule_tracking_get(), smc_gpt_info().
  *
  * Aim:
  *   Verify that a device bank occupying only the final granule makes its
- *   PAR non-reserved despite the preceding memory hole.
+ *   PAR platform-managed despite the preceding memory hole.
  *
  * Method:
  *   Use the group's one-granule device bank at TEST_DEV_BASE. Query tracking
@@ -178,8 +169,7 @@ TEST(gpt_info_tests, multi_par_query_with_leading_hole)
  * Expected results:
  *   All calls report RMI_SUCCESS. Tracking reports RMI_MEM_CATEGORY_NONE
  *   through TEST_DEV_BASE, then RMI_MEM_CATEGORY_DEV_NCOH through the PAR
- *   top. GPT progress ends at the PAR top, with allocation state
- *   accepted by check_delegable_par_state().
+ *   top. GPT INFO returns that same top and RMI_GPT_PAR_PLAT.
  */
 TEST(gpt_info_tests, hole_before_device_at_par_end)
 {
@@ -201,18 +191,17 @@ TEST(gpt_info_tests, hole_before_device_at_par_end)
 	smc_gpt_info(TEST_DEV_PAR_BASE, top, &res);
 	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
 	UNSIGNED_LONGS_EQUAL(top, res.x[1]);
-	check_delegable_par_state(res.x[2]);
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_PLAT, res.x[2]);
 }
 
 /*
- * TC4: Report a non-reserved GPT state for a PAR starting in RAM.
+ * TC4: Report PLAT for a PAR wholly within RAM.
  *
  * Public APIs tested:
  *   smc_gpt_info().
  *
  * Aim:
- *   Verify that a PAR wholly within the synthetic RAM bank reports a
- *   non-reserved allocation state.
+ *   Verify that INFO reports a platform-managed table for a full PAR of RAM.
  *
  * Method:
  *   Query GPT state from TEST_PAR_TOP to TEST_PAR_TOP + TEST_L0GPTSZ,
@@ -220,7 +209,7 @@ TEST(gpt_info_tests, hole_before_device_at_par_end)
  *
  * Expected results:
  *   The call reports RMI_SUCCESS and progress ends at TEST_PAR_TOP +
- *   TEST_L0GPTSZ. Allocation state is accepted by check_delegable_par_state().
+ *   TEST_L0GPTSZ. The allocation state is RMI_GPT_PAR_PLAT.
  */
 TEST(gpt_info_tests, ram_at_par_base)
 {
@@ -229,39 +218,39 @@ TEST(gpt_info_tests, ram_at_par_base)
 	smc_gpt_info(TEST_PAR_TOP, TEST_PAR_TOP + TEST_L0GPTSZ, &res);
 	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
 	UNSIGNED_LONGS_EQUAL(TEST_PAR_TOP + TEST_L0GPTSZ, res.x[1]);
-	check_delegable_par_state(res.x[2]);
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_PLAT, res.x[2]);
 }
 
 /*
- * TC5: Report a valid GPT state for a PAR containing only a memory hole.
+ * TC5: Resume a two-PAR query at the boundary between a hole and a mixed PAR.
  *
  * Public APIs tested:
  *   smc_gpt_info().
  *
  * Aim:
- *   Verify that an empty PAR reports a valid allocation state and progress
- *   ends at the query top.
+ *   Verify that memory in the second PAR cannot change the first PAR's state.
  *
  * Method:
- *   Query GPT state from TEST_PAR_BASE - TEST_L0GPTSZ to TEST_PAR_BASE,
- *   covering the empty PAR immediately before the one containing RAM.
+ *   Query both the empty PAR before TEST_PAR_BASE and the following PAR
+ *   containing RAM. Use the returned out_top as the base of the second call.
  *
  * Expected results:
- *   The call reports RMI_SUCCESS and progress ends at TEST_PAR_BASE.
- *   Allocation state is RMI_GPT_PAR_RESERVED or a state accepted by
- *   check_delegable_par_state().
+ *   Both calls succeed. The first returns RESERVED and TEST_PAR_BASE.
+ *   The second returns PLAT and TEST_PAR_TOP.
  */
 TEST(gpt_info_tests, hole_only_par_before_ram)
 {
 	struct smc_result res = {};
 
-	smc_gpt_info(TEST_PAR_BASE - TEST_L0GPTSZ, TEST_PAR_BASE, &res);
+	smc_gpt_info(TEST_PAR_BASE - TEST_L0GPTSZ, TEST_PAR_TOP, &res);
 	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
 	UNSIGNED_LONGS_EQUAL(TEST_PAR_BASE, res.x[1]);
-	CHECK_TRUE((res.x[2] == RMI_GPT_PAR_RESERVED) ||
-		   (res.x[2] == RMI_GPT_PAR_PLAT) ||
-		   (res.x[2] == RMI_GPT_PAR_HOST_NOT_CREATED) ||
-		   (res.x[2] == RMI_GPT_PAR_HOST_CREATED));
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_RESERVED, res.x[2]);
+
+	smc_gpt_info(res.x[1], TEST_PAR_TOP, &res);
+	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
+	UNSIGNED_LONGS_EQUAL(TEST_PAR_TOP, res.x[1]);
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_PLAT, res.x[2]);
 }
 
 /*
@@ -329,4 +318,82 @@ TEST(gpt_info_tests, tracking_get_stops_at_ram_end)
 	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
 	UNSIGNED_LONGS_EQUAL(RMI_MEM_CATEGORY_NONE, res.x[1]);
 	UNSIGNED_LONGS_EQUAL(top, res.x[3]);
+}
+
+/*
+ * TC8: Bound manifest-based INFO by the compatibility PPS and CPU PA width.
+ *
+ * Public APIs tested:
+ *   firme_init(), smc_gpt_info().
+ *
+ * Aim:
+ *   Check both upper bounds when EL3 supplies no geometry.
+ *
+ * Method:
+ *   On 32-bit and 52-bit PA systems, query the last complete PAR that fits
+ *   within both the CPU and compatibility PPS, then query beyond that limit.
+ *
+ * Expected results:
+ *   The last complete PAR returns SUCCESS and its exclusive end. A PAR
+ *   beyond the limit returns ERROR_INPUT with zero outputs.
+ */
+TEST(gpt_info_tests, compat_info_checks_pps_and_cpu_pa_width)
+{
+	const struct firme_gpt_geometry compat = FIRME_GPT_COMPAT_GEOMETRY;
+	const unsigned long paranges[] = {0UL, 6UL};
+
+	CHECK_TRUE(firme_init());
+	for (unsigned long parange : paranges) {
+		struct smc_result res = {};
+
+		cached_idreg.id_aa64mmfr0_el1 = INPLACE(ID_AA64MMFR0_EL1_PARANGE, parange) |
+			INPLACE(ID_AA64MMFR0_EL1_TGRAN4, ID_AA64MMFR0_EL1_TGRAN4_LPA2);
+		const unsigned long end = firme_gpt_pa_limit(&compat);
+		const unsigned long above = MAX(end, TEST_L0GPTSZ);
+
+		if (end >= TEST_L0GPTSZ) {
+			smc_gpt_info(end - TEST_L0GPTSZ, end, &res);
+			UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
+			UNSIGNED_LONGS_EQUAL(end, res.x[1]);
+		}
+		smc_gpt_info(above, above + TEST_L0GPTSZ, &res);
+		UNSIGNED_LONGS_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+		UNSIGNED_LONGS_EQUAL(0UL, res.x[1]);
+		UNSIGNED_LONGS_EQUAL(0UL, res.x[2]);
+	}
+}
+
+/*
+ * TC9: Resume from a PAR with one RAM granule into an empty PAR.
+ *
+ * Public APIs tested:
+ *   smc_gpt_info().
+ *
+ * Aim:
+ *   Check that a trailing hole leaves the first PAR platform-managed and
+ *   that its RAM does not affect the next PAR.
+ *
+ * Method:
+ *   Query two PARs starting at TEST_SMALL_RAM_BASE, where only the first
+ *   granule is RAM. Resume from the returned out_top with the original top.
+ *
+ * Expected results:
+ *   Both calls succeed. The first returns PLAT and the boundary after one
+ *   PAR. The second returns RESERVED and the original top.
+ */
+TEST(gpt_info_tests, ram_then_hole_followed_by_empty_par)
+{
+	const unsigned long boundary = TEST_SMALL_RAM_BASE + TEST_L0GPTSZ;
+	const unsigned long top = boundary + TEST_L0GPTSZ;
+	struct smc_result res = {};
+
+	smc_gpt_info(TEST_SMALL_RAM_BASE, top, &res);
+	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
+	UNSIGNED_LONGS_EQUAL(boundary, res.x[1]);
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_PLAT, res.x[2]);
+
+	smc_gpt_info(res.x[1], top, &res);
+	UNSIGNED_LONGS_EQUAL(RMI_SUCCESS, res.x[0]);
+	UNSIGNED_LONGS_EQUAL(top, res.x[1]);
+	UNSIGNED_LONGS_EQUAL(RMI_GPT_PAR_RESERVED, res.x[2]);
 }

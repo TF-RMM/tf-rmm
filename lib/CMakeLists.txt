@@ -15,6 +15,7 @@ target_link_libraries(rmm-lib
               rmm-lib-dev_assign
               rmm-lib-gic
               rmm-lib-glob_data
+              rmm-lib-gpt
               rmm-lib-granule
               rmm-lib-mec
               rmm-lib-pcpu_data
@@ -38,6 +39,7 @@ add_subdirectory("console")
 add_subdirectory("debug")
 add_subdirectory("dev_assign")
 add_subdirectory("gic")
+add_subdirectory("gpt")
 add_subdirectory("granule")
 add_subdirectory("glob_data")
 add_subdirectory("mbedtls")

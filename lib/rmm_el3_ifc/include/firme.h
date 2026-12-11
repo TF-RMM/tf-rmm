@@ -7,6 +7,7 @@
 #define FIRME_H
 
 #include <rmm_el3_ifc.h>
+#include <smc-rmi.h>
 #include <smc.h>
 #include <stdbool.h>
 
@@ -19,7 +20,7 @@
 #define FIRME_DENIED			UL(-5)
 #define FIRME_BUSY			UL(-6)
 #define FIRME_OP_CONFLICT		UL(-7)
-#define FIRME_EXISTS			UL(-8)
+#define FIRME_ALREADY_EXISTS		UL(-8)
 #define FIRME_NOT_FOUND			UL(-9)
 #define FIRME_NO_MEMORY			UL(-10)
 #define FIRME_BAD_DATA			UL(-11)
@@ -38,6 +39,9 @@
 #define SMC_FIRME_IDE_KEYSET_POLL	SMC64_STD_FID(FIRME, U(6)) /* FID 0xC400 0406 */
 #define SMC_FIRME_MECID_REFRESH		SMC64_STD_FID(FIRME, U(7)) /* FID 0xC400 0407 */
 #define SMC_FIRME_GM_GPI_OP_CONTINUE	SMC64_STD_FID(FIRME, U(0x12))
+#define SMC_FIRME_GM_L1_GPT_CREATE	SMC64_STD_FID(FIRME, U(14)) /* FID 0xC400 040E */
+#define SMC_FIRME_GM_L1_GPT_DESTROY	SMC64_STD_FID(FIRME, U(15)) /* FID 0xC400 040F */
+#define SMC_FIRME_GM_GPT_INFO		SMC64_STD_FID(FIRME, U(19)) /* FID 0xC400 0413 */
 
 /* FIRME_VERSION definitions */
 
@@ -63,8 +67,41 @@
 #define FIRME_BASE_FR1_SVC_BIT(svc_id)		UL(0x1UL << UL(16U + ((svc_id) - 1U)))
 
 /* GM service feature register definitions */
-#define FIRME_GM_FR0_MASK			UL(0x3)
-#define FIRME_GM_FR0_GPI_SET_BIT		UL(0x1)
+#define FIRME_GM_FR0_MASK			UL(0x1F)
+#define FIRME_GM_FR0_GPI_SET_BIT		BIT(0)
+#define FIRME_GM_FR0_L1_GPT_CREATE_BIT		BIT(2)
+#define FIRME_GM_FR0_L1_GPT_DESTROY_BIT		BIT(3)
+#define FIRME_GM_FR0_GPT_INFO_BIT		BIT(4)
+
+/* GPT_INFO X2 encodings; remaining bits are reserved. */
+#define FIRME_GM_GPT_INFO_EL3_BLOCK		UL(0)
+#define FIRME_GM_GPT_INFO_EL3_TABLE		UL(1)
+#define FIRME_GM_GPT_INFO_HOST_BLOCK		UL(2)
+#define FIRME_GM_GPT_INFO_HOST_TABLE		UL(3)
+
+#define FIRME_GM_FR1_PGS_SHIFT			U(0)
+#define FIRME_GM_FR1_PGS_WIDTH			U(2)
+#define FIRME_GM_FR1_L0GPTSZ_SHIFT		U(2)
+#define FIRME_GM_FR1_L0GPTSZ_WIDTH		U(4)
+#define FIRME_GM_FR1_PPS_SHIFT			U(6)
+#define FIRME_GM_FR1_PPS_WIDTH			U(3)
+
+/* L0GPTSZ and PPS encodings from EL3 or the platform compatibility settings. */
+struct firme_gpt_geometry {
+	unsigned long l0gptsz;
+	unsigned long pps;
+	bool from_el3;
+};
+
+/*
+ * Platform-configured geometry for compatibility with older EL3 firmware
+ * that does not report GPT geometry through FIRME.
+ */
+#define FIRME_GPT_COMPAT_GEOMETRY {			\
+	.l0gptsz = RMM_EL3_COMPAT_L0GPTSZ,		\
+	.pps = RMM_EL3_COMPAT_PPS,			\
+	.from_el3 = false				\
+}
 
 /* GPI_SET definitions */
 #define FIRME_GPI_SET_ATTR_TARGET_GPI_MASK	U(0xF)
@@ -182,8 +219,14 @@ unsigned long firme_get_feature_register(unsigned int service_id,
 					 unsigned int feature_reg_idx);
 bool firme_supports_ide_service(void);
 
+/* Return the immutable GPT geometry established during cold-boot discovery. */
+const struct firme_gpt_geometry *firme_get_gpt_geometry(void);
+
 /* Helper functions to query service ABIs */
 DEFINE_FIRME_ABI_QUERY(GM, gpi_set, GPI_SET)
+DEFINE_FIRME_ABI_QUERY(GM, l1_gpt_create, L1_GPT_CREATE)
+DEFINE_FIRME_ABI_QUERY(GM, l1_gpt_destroy, L1_GPT_DESTROY)
+DEFINE_FIRME_ABI_QUERY(GM, gpt_info, GPT_INFO)
 
 DEFINE_FIRME_ABI_QUERY(IDE, keyset_prog, KEYSET_PROG)
 DEFINE_FIRME_ABI_QUERY(IDE, keyset_go, KEYSET_GO)

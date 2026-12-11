@@ -11,6 +11,7 @@ Design
     locking
     memory-management
     dynamic-granule-management
+    firme-gpt
     rtt-map-unmap
     aux-sro
     psmmu-sro
