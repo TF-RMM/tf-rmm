@@ -531,6 +531,8 @@ enum s2_walk_status realm_ipa_to_pa(struct rec *rec,
 enum s2_walk_status realm_ipa_get_ripas(struct rec *rec, unsigned long start,
 					unsigned long end, unsigned long *top,
 					enum ripas *ripas_ptr);
+unsigned long realm_ipa_skip_ripas(struct rec *rec, unsigned long start,
+				   unsigned long end, enum ripas ripas);
 bool realm_mem_lock_map(struct rec *rec, unsigned long ipa,
 			void **va, struct granule **llt,
 			struct rsi_result *res);

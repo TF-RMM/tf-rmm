@@ -24,6 +24,7 @@ void handle_rsi_ipa_state_set(struct rec *rec,
 	struct rec_plane *plane = rec_plane_0(rec);
 	unsigned long base = plane->regs[1];
 	unsigned long top = plane->regs[2];
+	unsigned long next;
 	enum ripas ripas_val = (enum ripas)EXTRACT(RSI_IPA_STATE_SET_RIPAS,
 							   plane->regs[3]);
 	enum ripas_change_destroyed change_destroyed =
@@ -39,6 +40,16 @@ void handle_rsi_ipa_state_set(struct rec *rec,
 	    !region_in_rec_par(rec, base, top)) {
 		res->action = UPDATE_REC_RETURN_TO_REALM;
 		res->smc_res.x[0] = RSI_ERROR_INPUT;
+		return;
+	}
+
+	/* Complete an already matching prefix without involving the Host. */
+	next = realm_ipa_skip_ripas(rec, base, top, ripas_val);
+	if (next > base) {
+		res->action = UPDATE_REC_RETURN_TO_REALM;
+		res->smc_res.x[0] = RSI_SUCCESS;
+		res->smc_res.x[1] = next;
+		res->smc_res.x[2] = RSI_ACCEPT;
 		return;
 	}
 

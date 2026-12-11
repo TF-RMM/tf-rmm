@@ -282,7 +282,8 @@ Unmap flow
              |
              v
    Sweep one leaf RTT:
-       skip non-live entries, including drain-pending markers
+       stop at a drain-pending entry
+       skip other non-live entries
        for live entries owned by the selected flavor:
            append the old OA to the output list
            write the matching unassigned_* entry with a drain-pending marker
@@ -342,9 +343,16 @@ its lock and stops. The SRO keeps the owned object through all deferred work;
 tracking changes cannot replace it across a yield. A failure before queueing
 releases the validation lock without claiming the unit.
 
-Non-live entries are skipped. If no live entry was unmapped, the result still
-advances ``x[1]`` over the contiguous run of non-live entries in the leaf so
-the host can skip unused IPA ranges efficiently.
+A drain-pending entry still belongs to an in-flight SRO. If it is the first
+entry, the unmap returns ``RMI_BUSY``. After prior progress, the unmap completes
+the prefix and returns the pending entry's IPA in ``x[1]``.
+
+Other non-live entries are skipped, including when ``base`` or ``top`` lies inside
+the entry's block. The skip advances to the next entry boundary or ``top``,
+whichever comes first. Block alignment and full-block coverage are required
+only for live entries. If no live entry was unmapped, the result still advances
+``x[1]`` over the contiguous run of non-live entries in the leaf so the host can
+skip unused IPA ranges efficiently.
 
 Some stop conditions are treated differently depending on whether they happen
 on the first entry of the sweep. A table descriptor at a non-leaf level, a live

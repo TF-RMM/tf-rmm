@@ -6,6 +6,7 @@
 #include <buffer.h>
 #include <granule.h>
 #include <realm.h>
+#include <utils_def.h>
 
 /**
  * Translate a realm granule IPA to PA.
@@ -82,22 +83,27 @@ enum s2_walk_status realm_ipa_to_pa(struct rec *rec,
 }
 
 /*
- * Get RIPAS of IPA
+ * Walk a uniform RIPAS range within one RTT.
  *
  * Parameters:
  *	[in]  @rec:		Pointer to the rec
  *	[in]  @start:		IPA range start for which RIPAS is queried.
  *	[in]  @end:		IPA range end (excluding) for which RIPAS is queried.
  *	[out] @top:		IPA of the top address of the range completed.
- *	[out] @ripas_ptr:	RIPAS value returned for the range (start, top).
- *				Set in case of WALK_SUCCESS is returned.
+ *	[in,out] @ripas_ptr:	RIPAS value returned for the range [start, top).
+ *				If @match is true, the requested RIPAS on entry.
+ *	[in] @match:		Only walk entries with the requested RIPAS and no
+ *				pending deferred work. Otherwise discover the RIPAS
+ *				of the first entry, as required by IPA_STATE_GET.
  * Returns:
  *	WALK_SUCCESS:		RIPAS of IPA [start, top) range found
  *	WALK_FAIL:		RIPAS of IPA start not found
  */
-enum s2_walk_status realm_ipa_get_ripas(struct rec *rec, unsigned long start,
-					unsigned long end, unsigned long *top,
-					enum ripas *ripas_ptr)
+static enum s2_walk_status realm_ipa_walk_ripas(struct rec *rec,
+						unsigned long start,
+						unsigned long end,
+						unsigned long *top,
+						enum ripas *ripas_ptr, bool match)
 {
 	unsigned long *ll_table;
 	unsigned long addr, map_size, index;
@@ -109,6 +115,11 @@ enum s2_walk_status realm_ipa_get_ripas(struct rec *rec, unsigned long start,
 	assert(GRANULE_ALIGNED(start) && GRANULE_ALIGNED(end));
 	assert(addr_in_rec_par(rec, start) && addr_in_rec_par(rec, end - 1UL));
 	assert((top != NULL) && (ripas_ptr != NULL));
+	assert(start < end);
+
+	if (match) {
+		res = *ripas_ptr;
+	}
 
 	s2_ctx = &(rec->realm_info.primary_s2_ctx);
 	granule_lock(s2_ctx->g_rtt, GRANULE_STATE_RTT);
@@ -126,15 +137,16 @@ enum s2_walk_status realm_ipa_get_ripas(struct rec *rec, unsigned long start,
 		enum ripas tmp;
 		unsigned long s2tte = s2tte_read(&ll_table[index]);
 
-		if (!s2tte_has_ripas(s2_ctx, s2tte, wi.last_level)) {
+		if (!s2tte_has_ripas(s2_ctx, s2tte, wi.last_level) ||
+		    (match && s2tte_drain_pending(s2tte))) {
 			break;
 		}
 		tmp = s2tte_get_ripas(s2_ctx, s2tte);
 		/*
-		 * Cache the result of the first entry and compare the rest
-		 * with the first and break if there is a mismatch.
+		 * GET discovers the RIPAS from the first entry. SET compares
+		 * against the requested RIPAS, including on the first entry.
 		 */
-		if (addr == start) {
+		if ((addr == start) && !match) {
 			res = tmp;
 		} else if (tmp != res) {
 			break;
@@ -156,6 +168,32 @@ enum s2_walk_status realm_ipa_get_ripas(struct rec *rec, unsigned long start,
 	buffer_unmap(ll_table);
 	granule_unlock(wi.g_llt);
 	return ws;
+}
+
+enum s2_walk_status realm_ipa_get_ripas(struct rec *rec, unsigned long start,
+					unsigned long end, unsigned long *top,
+					enum ripas *ripas_ptr)
+{
+	return realm_ipa_walk_ripas(rec, start, end, top, ripas_ptr, false);
+}
+
+/*
+ * Return the end of the prefix of [start, end) already at @ripas, stopping at
+ * the first pending entry, mismatch or RTT boundary. No progress returns start.
+ * Check deferred-work markers while holding the same RTT lock as the RIPAS
+ * check, so an in-flight map or unmap cannot be mistaken for a completed SET.
+ */
+unsigned long realm_ipa_skip_ripas(struct rec *rec, unsigned long start,
+				   unsigned long end, enum ripas ripas)
+{
+	unsigned long top = start;
+
+	if (realm_ipa_walk_ripas(rec, start, end, &top, &ripas, true) ==
+	    WALK_SUCCESS) {
+		return MIN(top, end);
+	}
+
+	return start;
 }
 
 /*
