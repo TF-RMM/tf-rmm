@@ -527,7 +527,7 @@ TEST(dev_assign_response_tests, algorithms_lengths)
  *
  * Aim:
  *   Prevent encrypted transport overhead from satisfying certificate length
- *   checks, and reject a first portion with no certificate bytes to cache.
+ *   checks, and reject a complete chain with no certificate bytes to cache.
  *
  * Method:
  *   Build a first portion containing spdm_cert_chain_t, a 48-byte root hash
@@ -1194,6 +1194,70 @@ TEST(dev_assign_response_tests, public_key_retries_after_digest_failure)
 	UNSIGNED_LONGS_EQUAL(rsa, info->pk_ctx.sig_algo);
 	UNSIGNED_LONGS_EQUAL(48U, result->pubkey_digest.len);
 	dev_assign_unset_pubkey(info);
+}
+
+/*
+ * TC19: Retrieve certificates with a split SPDM chain prefix.
+ *
+ * Public APIs tested:
+ *   The transport_decode_message callback registered by el0_app_entry_func().
+ *
+ * Aim:
+ *   Include the chain header and root hash in the SPDM digest while excluding
+ *   them from the host's cached identity and its digest.
+ *
+ * Method:
+ *   Split a SHA-384 chain with three certificate bytes after each of the first
+ *   1 through 52 prefix bytes. Decode both portions as unsecured responses and
+ *   compare both digests against one-shot hashes.
+ *
+ * Expected results:
+ *   Both portions succeed. The first requests no caching. The final cache
+ *   range contains exactly the three certificate bytes and both digests match.
+ */
+TEST(dev_assign_response_tests, certificate_split_prefix)
+{
+	const size_t prefix_len = sizeof(spdm_cert_chain_t) + 48U;
+	unsigned char chain[prefix_len + 3U];
+	unsigned char chain_digest[48], cert_digest[48];
+	size_t chain_digest_len, cert_digest_len;
+	spdm_certificate_response_t *rsp = (spdm_certificate_response_t *)response;
+
+	for (size_t i = 0U; i < sizeof(chain); i++) {
+		chain[i] = (unsigned char)i;
+	}
+	LONGS_EQUAL(PSA_SUCCESS, psa_hash_compute(PSA_ALG_SHA_384, chain, sizeof(chain),
+			chain_digest, sizeof(chain_digest), &chain_digest_len));
+	LONGS_EQUAL(PSA_SUCCESS, psa_hash_compute(PSA_ALG_SHA_384, chain + prefix_len, 3U,
+			cert_digest, sizeof(cert_digest), &cert_digest_len));
+
+	for (size_t split = 1U; split <= prefix_len; split++) {
+		const size_t remaining = sizeof(chain) - split;
+
+		reset_cache();
+		rsp->header.request_response_code = SPDM_CERTIFICATE;
+		rsp->portion_length = (uint16_t)split;
+		rsp->remainder_length = (uint16_t)remaining;
+		(void)memcpy(rsp + 1, chain, split);
+		UNSIGNED_LONGS_EQUAL(LIBSPDM_STATUS_SUCCESS, decode(sizeof(*rsp) + split, false));
+		UNSIGNED_LONGS_EQUAL(0U, info->exit_args.flags);
+		UNSIGNED_LONGS_EQUAL(CACHE_TYPE_NONE, info->cached_digest_type);
+
+		rsp->portion_length = (uint16_t)remaining;
+		rsp->remainder_length = 0U;
+		(void)memcpy(rsp + 1, chain + split, remaining);
+		UNSIGNED_LONGS_EQUAL(LIBSPDM_STATUS_SUCCESS,
+				     decode(sizeof(*rsp) + remaining, false));
+		UNSIGNED_LONGS_EQUAL(RMI_DEV_COMM_EXIT_FLAGS_RSP_CACHE_BIT, info->exit_args.flags);
+		UNSIGNED_LONGS_EQUAL(3U, info->exit_args.cache_rsp_len);
+		UNSIGNED_LONGS_EQUAL(sizeof(*rsp) + prefix_len - split,
+				     info->exit_args.cache_rsp_offset);
+		MEMCMP_EQUAL(chain + prefix_len, response + info->exit_args.cache_rsp_offset, 3U);
+		UNSIGNED_LONGS_EQUAL(chain_digest_len, info->spdm_cert_chain_digest_length);
+		MEMCMP_EQUAL(chain_digest, info->spdm_cert_chain_digest, chain_digest_len);
+		UNSIGNED_LONGS_EQUAL(cert_digest_len, info->cached_digest.len);
+		MEMCMP_EQUAL(cert_digest, info->cached_digest.value, cert_digest_len);
+	}
 }
 
 /* Run independently of the RMM executable and its app service implementation. */

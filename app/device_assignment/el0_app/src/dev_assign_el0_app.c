@@ -534,11 +534,15 @@ static psa_algorithm_t spdm_to_psa_hash_algo(uint32_t spdm_hash_algo)
 	return PSA_ALG_NONE;
 }
 
-/* Cache spdm certificate response */
+/*
+ * Hash a bounds-checked certificate portion in chain order and cache its
+ * certificate bytes for the host. Return zero on success, -1 on failure.
+ */
 static int cma_spdm_cache_certificate(struct dev_assign_info *info,
 				      spdm_certificate_response_t *cert_rsp)
 {
-	size_t cache_offset, cache_len;
+	size_t cache_offset, cache_len, prefix_len;
+	size_t skip = 0U;
 	uint8_t hash_op_flags = 0;
 	uint8_t *hash_src;
 	int rc;
@@ -547,7 +551,6 @@ static int cma_spdm_cache_certificate(struct dev_assign_info *info,
 	if (info->spdm_cert_chain_len == 0U) {
 		libspdm_return_t status;
 		libspdm_data_parameter_t param;
-		size_t cert_chain_offset;
 		uint32_t spdm_hash_algo = 0U;
 		size_t data_sz;
 		psa_algorithm_t spdm_cert_chain_algo;
@@ -573,29 +576,22 @@ static int cma_spdm_cache_certificate(struct dev_assign_info *info,
 		hash_op_flags = HASH_OP_FLAG_SETUP;
 		info->spdm_cert_chain_hash_op = psa_hash_operation_init();
 		info->psa_hash_op = psa_hash_operation_init();
-
-		/*
-		 * For the start of the certificate chain ignore the hash of
-		 * root certificate included in the response buffer.
-		 */
-		cert_chain_offset = sizeof(spdm_cert_chain_t) +
-			libspdm_get_hash_size(spdm_hash_algo);
-		cache_offset = sizeof(spdm_certificate_response_t) +
-			cert_chain_offset;
-		if (cert_chain_offset > cert_rsp->portion_length) {
-			return -1;
-		}
-		cache_len = cert_rsp->portion_length - cert_chain_offset;
-	} else {
-		cache_offset = sizeof(spdm_certificate_response_t);
-		cache_len = cert_rsp->portion_length;
 	}
+
+	/* Exclude the chain header and root hash even when they span portions. */
+	prefix_len = sizeof(spdm_cert_chain_t) + PSA_HASH_LENGTH(info->spdm_cert_chain_algo);
+	if (info->spdm_cert_chain_len < prefix_len) {
+		skip = MIN((size_t)cert_rsp->portion_length, prefix_len - info->spdm_cert_chain_len);
+	}
+	cache_offset = sizeof(*cert_rsp) + skip;
+	cache_len = cert_rsp->portion_length - skip;
 
 	hash_op_flags |= HASH_OP_FLAG_UPDATE;
 	if (cert_rsp->remainder_length == 0U) {
 		hash_op_flags |= HASH_OP_FLAG_FINISH;
 	}
-	if (cache_len == 0U) {
+	if ((cert_rsp->portion_length == 0U) ||
+	    ((cache_len == 0U) && (cert_rsp->remainder_length == 0U))) {
 		return -1;
 	}
 
@@ -617,12 +613,14 @@ static int cma_spdm_cache_certificate(struct dev_assign_info *info,
 		return -1;
 	}
 
-	/*
-	 * As certificate is received (in parts or whole) invoke cache callback
-	 * to let NS Host to cache device certificate.
-	 */
-	rc = dev_assign_dev_comm_set_cache(info, cert_rsp, cache_offset,
-				  cache_len, CACHE_TYPE_CERT, CACHE_COMM_DIR_RESP, hash_op_flags);
+	if (cache_len != 0U) {
+		/* Start the host hash with the first certificate byte. */
+		if (info->spdm_cert_chain_len <= prefix_len) {
+			hash_op_flags |= HASH_OP_FLAG_SETUP;
+		}
+		rc = dev_assign_dev_comm_set_cache(info, cert_rsp, cache_offset, cache_len,
+					CACHE_TYPE_CERT, CACHE_COMM_DIR_RESP, hash_op_flags);
+	}
 
 	info->spdm_cert_chain_len += cert_rsp->portion_length;
 
