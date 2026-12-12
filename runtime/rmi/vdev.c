@@ -180,7 +180,7 @@ static bool pdev_vdev_ranges_on_a_page_overlap(const struct pdev *pd,
 	for (size_t i = 0U; i < slot_count; ++i) {
 		const struct pdev_vdev_range_slot *slot = &slots[i];
 
-		if (!slot->active) {
+		if (!slot->active && !slot->quarantined) {
 			continue;
 		}
 
@@ -198,10 +198,9 @@ static bool pdev_vdev_ranges_on_a_page_overlap(const struct pdev *pd,
 
 /*
  * Check whether the address range specified by a VDEV_CREATE overlaps the
- * address range of any existing VDEV of this PDEV.
+ * address range of any existing VDEV of this PDEV or a quarantined PA range.
  * Note that the VDEV state is not considered when checking overlap, which means
- * VDEVs in error state are checked as well. The ranges of a VDEV are only
- * cleared from PDEV in case of VDEV_DESTROY.
+ * VDEVs in error state are checked as well.
  */
 static bool pdev_vdev_ranges_overlap(const struct pdev *pd,
 				     const struct rmi_address_range *addr_range,
@@ -221,6 +220,7 @@ static bool pdev_vdev_ranges_overlap(const struct pdev *pd,
 	return false;
 }
 
+/* Return the index of an unused range slot with the PDEV granule lock held. */
 static uint32_t pdev_find_free_vdev_slot(const struct pdev *pd)
 {
 	const size_t page_count = pdev_vdev_ranges_allocated_page_count(pd);
@@ -234,7 +234,7 @@ static uint32_t pdev_find_free_vdev_slot(const struct pdev *pd)
 		assert(slots != NULL);
 
 		for (size_t i = 0U; i < slot_count; ++i) {
-			if (!slots[i].active) {
+			if (!slots[i].active && !slots[i].quarantined) {
 				buffer_unmap(slots);
 				return (uint32_t)((page_idx * VDEV_RANGE_SLOTS_PER_GRANULE) + i);
 			}
@@ -246,9 +246,14 @@ static uint32_t pdev_find_free_vdev_slot(const struct pdev *pd)
 	return PDEV_VDEV_SLOT_INVALID;
 }
 
+/*
+ * Store the VDEV PA ranges and their PDEV stream types in a free slot.
+ * The caller holds the PDEV granule lock.
+ */
 static void pdev_set_vdev_ranges(struct pdev *pd, uint32_t slot_idx,
 				 const struct rmi_address_range *addr_range,
-				 unsigned long addr_range_cnt)
+				 unsigned long addr_range_cnt,
+				 const unsigned char *stream_type)
 {
 	struct pdev_vdev_range_slot *slots;
 	struct pdev_vdev_range_slot *slot;
@@ -257,26 +262,90 @@ static void pdev_set_vdev_ranges(struct pdev *pd, uint32_t slot_idx,
 	assert(addr_range_cnt <= RMI_VDEV_PARAMS_ADDR_RANGE_MAX);
 
 	slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
-	slot->num_addr_range = addr_range_cnt;
+	slot->num_addr_range = (uint32_t)addr_range_cnt;
 	slot->active = true;
 	(void)memcpy(slot->addr_range, addr_range,
 		     addr_range_cnt * sizeof(addr_range[0]));
+	(void)memcpy(slot->stream_type, stream_type, addr_range_cnt);
 	buffer_unmap(slots);
 }
 
+/*
+ * Keep only quarantined PA ranges whose PDEV streams still exist.
+ * The caller holds the PDEV granule lock and has mapped the slot.
+ */
+static void pdev_vdev_range_slot_remove_released(struct pdev_vdev_range_slot *slot)
+{
+	uint32_t count = 0U;
+
+	assert(!slot->active);
+	if (slot->quarantined) {
+		for (uint32_t i = 0U; i < slot->num_addr_range; ++i) {
+			if (slot->stream_type[i] != RMI_PDEV_STREAM_TYPE_COUNT) {
+				slot->addr_range[count] = slot->addr_range[i];
+				slot->stream_type[count] = slot->stream_type[i];
+				count++;
+			}
+		}
+	}
+
+	if (count == 0U) {
+		(void)memset(slot, 0, sizeof(*slot));
+	} else {
+		slot->num_addr_range = count;
+	}
+}
+
+/* Release the VDEV allocation with the PDEV granule lock held. */
 static void pdev_clear_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
 {
 	struct pdev_vdev_range_slot *slots;
-	struct pdev_vdev_range_slot *slot;
+	struct pdev_vdev_range_slot *slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
 
-	assert(slot_idx < pd->max_num_vdevs);
-
-	slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
 	slot->active = false;
-	slot->num_addr_range = 0U;
-	(void)memset(slot->addr_range, 0, sizeof(slot->addr_range));
-	/* coverity[uninit_use_in_call:SUPPRESS] */
+	pdev_vdev_range_slot_remove_released(slot);
 	buffer_unmap(slots);
+}
+
+/* Mark the VDEV PA ranges as quarantined with the PDEV granule lock held. */
+static void pdev_quarantine_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
+{
+	struct pdev_vdev_range_slot *slots;
+	struct pdev_vdev_range_slot *slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
+
+	assert(slot->active);
+	slot->quarantined = true;
+	buffer_unmap(slots);
+}
+
+/*
+ * Remove the association with a released PDEV stream. Keep the PA ranges of
+ * each live VDEV allocated until RMI_VDEV_DESTROY. The caller holds the
+ * granule lock of the PDEV that owns the range slots and the PDEV stream.
+ */
+void pdev_release_vdev_ranges(struct pdev *pd, unsigned char stream_type)
+{
+	const size_t page_count = pdev_vdev_ranges_allocated_page_count(pd);
+
+	for (size_t page_idx = 0U; page_idx < page_count; ++page_idx) {
+		const size_t slot_count = pdev_vdev_ranges_count_on_page(pd, page_idx);
+		struct pdev_vdev_range_slot *slots = pdev_vdev_ranges_map_page(pd, page_idx);
+
+		assert(slots != NULL);
+		for (size_t i = 0U; i < slot_count; ++i) {
+			struct pdev_vdev_range_slot *slot = &slots[i];
+
+			for (uint32_t j = 0U; j < slot->num_addr_range; ++j) {
+				if (slot->stream_type[j] == stream_type) {
+					slot->stream_type[j] = RMI_PDEV_STREAM_TYPE_COUNT;
+				}
+			}
+			if (!slot->active && slot->quarantined) {
+				pdev_vdev_range_slot_remove_released(slot);
+			}
+		}
+		buffer_unmap(slots);
+	}
 }
 
 static bool pdev_vdev_range_slot_is_active(const struct pdev *pd, uint32_t slot_idx)
@@ -302,7 +371,16 @@ void vdev_test_pdev_set_vdev_ranges(struct pdev *pd, uint32_t slot_idx,
 				    const struct rmi_address_range *addr_range,
 				    unsigned long addr_range_cnt)
 {
-	pdev_set_vdev_ranges(pd, slot_idx, addr_range, addr_range_cnt);
+	unsigned char stream_type[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
+
+	(void)memset(stream_type, RMI_PDEV_STREAM_NCOH, sizeof(stream_type));
+
+	pdev_set_vdev_ranges(pd, slot_idx, addr_range, addr_range_cnt, stream_type);
+}
+
+void vdev_test_pdev_quarantine_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
+{
+	pdev_quarantine_vdev_ranges(pd, slot_idx);
 }
 
 void vdev_test_pdev_clear_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
@@ -405,7 +483,8 @@ static bool vdev_range_within_pdev_stream(const struct rmi_address_range *range,
 	return false;
 }
 
-static bool vdev_addr_range_in_pdev_streams(
+/* Return the type of the PDEV stream that covers this PA range. */
+static unsigned char vdev_addr_range_pdev_stream_type(
 	const struct rmi_address_range *range,
 	struct pdev_stream (*streams)[RMI_PDEV_STREAM_TYPE_COUNT])
 {
@@ -413,27 +492,34 @@ static bool vdev_addr_range_in_pdev_streams(
 
 	if ((*streams)[RMI_PDEV_STREAM_NCOH].taken &&
 	    vdev_range_within_pdev_stream(range, &(*streams)[RMI_PDEV_STREAM_NCOH])) {
-		return true;
+		return RMI_PDEV_STREAM_NCOH;
 	}
 
 	if ((*streams)[RMI_PDEV_STREAM_COH].taken &&
 	    vdev_range_within_pdev_stream(range, &(*streams)[RMI_PDEV_STREAM_COH])) {
-		return true;
+		return RMI_PDEV_STREAM_COH;
 	}
 
-	return false;
+	return RMI_PDEV_STREAM_TYPE_COUNT;
 }
 
+/*
+ * Record the PDEV stream type for each VDEV PA range. Return false if a PA
+ * range has no covering PDEV stream. The caller keeps the PDEV stream data
+ * stable and supplies space for num_addr_range types.
+ */
 static bool vdev_addr_ranges_in_pdev_streams(
 	struct pdev_stream (*streams)[RMI_PDEV_STREAM_TYPE_COUNT],
 	const struct rmi_address_range *addr_range,
-	unsigned long num_addr_range)
+	unsigned long num_addr_range,
+	unsigned char *stream_type)
 {
-	assert(num_addr_range <= 8U);
+	assert(num_addr_range <= RMI_VDEV_PARAMS_ADDR_RANGE_MAX);
 	assert(streams != NULL);
 
 	for (size_t i = 0; i < num_addr_range; ++i) {
-		if (!vdev_addr_range_in_pdev_streams(&addr_range[i], streams)) {
+		stream_type[i] = vdev_addr_range_pdev_stream_type(&addr_range[i], streams);
+		if (stream_type[i] == RMI_PDEV_STREAM_TYPE_COUNT) {
 			return false;
 		}
 	}
@@ -450,7 +536,10 @@ bool vdev_test_addr_ranges_in_pdev_streams(
 	const struct rmi_address_range *addr_range,
 	unsigned long num_addr_range)
 {
-	return vdev_addr_ranges_in_pdev_streams(streams, addr_range, num_addr_range);
+	unsigned char stream_type[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
+
+	return vdev_addr_ranges_in_pdev_streams(streams, addr_range, num_addr_range,
+					      stream_type);
 }
 
 /*
@@ -545,6 +634,7 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	struct pdev_stream (*streams)[RMI_PDEV_STREAM_TYPE_COUNT];
 	struct pdev_stream *stream;
 	uint32_t vdev_slot;
+	unsigned char stream_type[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
 	struct vdev_map vdev_map;
 	int ret;
 
@@ -624,7 +714,7 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	}
 
 	if (!vdev_addr_ranges_in_pdev_streams(streams, vdev_params.addr_range,
-					      vdev_params.num_addr_range)) {
+					      vdev_params.num_addr_range, stream_type)) {
 		rc = RMI_ERROR_INPUT;
 		goto out_unmap_stream;
 	}
@@ -688,7 +778,7 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 
 	/* Update PDEV */
 	pdev_set_vdev_ranges(pd, vdev_slot, vdev_params.addr_range,
-			     vdev_params.num_addr_range);
+			     vdev_params.num_addr_range, stream_type);
 	pd->num_vdevs++;
 
 out_unmap_rd_aux:
@@ -933,8 +1023,8 @@ static bool vdev_seq_increment(uint64_t *seq)
  * Lock RD, PDEV and VDEV in type order and retain their locks while running
  * device communication and updating VDEV freshness. Report the RMI result
  * through @res after releasing all locks, including RMI_BUSY when another
- * device operation owns the yielded DA app. Communication errors leave the
- * VDEV in ERROR; only successful UNLOCK communication permits destruction.
+ * device operation owns the yielded DA app. On a fatal error in TDISP unlock
+ * communication, quarantine the VDEV PA ranges before setting VDEV_UNLOCKED.
  *
  * rd_addr		- PA of the RD
  * pdev_addr		- PA of the PDEV
@@ -1077,7 +1167,12 @@ void smc_vdev_communicate(unsigned long rd_addr,
 		}
 		vd->op = VDEV_OP_NONE;
 	} else if (vd->comm_state == DEV_COMM_ERROR) {
-		vd->rmi_state = RMI_VDEV_STATE_ERROR;
+		if (vd->op == VDEV_OP_UNLOCK) {
+			pdev_quarantine_vdev_ranges(pd, vd->pdev_slot);
+			vd->rmi_state = RMI_VDEV_STATE_UNLOCKED;
+		} else {
+			vd->rmi_state = RMI_VDEV_STATE_ERROR;
+		}
 		vd->comm_state = DEV_COMM_IDLE;
 		vd->op = VDEV_OP_NONE;
 	}
@@ -1155,9 +1250,9 @@ out_err_input:
  * identity checks. Unwind the shared DA app only if this VDEV owns its yielded
  * operation. Report the RMI result through @res with all locks released.
  * Aborting communication does not prove that the device stopped or cleared
- * Realm secrets. Preserve the architectural error state until UNLOCK succeeds.
+ * Realm secrets. An aborted TDISP unlock request leaves the VDEV in VDEV_ERROR.
  * Leave DMA state unchanged; RMI_VDEV_UNLOCK disables DMA before queuing
- * device cleanup. Keep ownership and address reservations until unlock is proved.
+ * device cleanup.
  *
  * rd_addr	- PA of RD
  * pdev_addr	- PA of the PDEV
@@ -1249,10 +1344,7 @@ out_vdev_buf_unmap:
  * and PDEV that own this VDEV; all three are locked while checking state and
  * app ownership, disabling DMA and releasing resources. Return the RMI result
  * via res, with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
- * Communication-errored VDEVs require successful UNLOCK before destruction.
- * DMA-off alone does not prove that the device cleared Realm secrets, so keep
- * its ownership and address reservations until the specification defines a
- * safe recovery procedure for devices which cannot complete UNLOCK.
+ * Keep quarantined PA ranges until their PDEV streams are released.
  *
  * rd_addr	- PA of RD
  * pdev_addr	- PA of the PDEV
@@ -1308,11 +1400,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 
 	/*
 	 * The Realm can re-enable DMA while UNLOCK communication is pending
-	 * and the VDEV is still STARTED. This in itself is not a security
-	 * issue, as the device must be running a TDISP-compliant firmware and
-	 * in UNLOCK state it should not do realm associated DMA. Disable DMA
-	 * under the VDEV lock before releasing the STE, even though UNLOCK
-	 * already completed successfully.
+	 * and the VDEV is still STARTED. Disable DMA under the VDEV lock
+	 * before releasing the STE.
 	 */
 	if (vd->dma_state == RMI_VDEV_DMA_ENABLED) {
 		if (smmuv3_disable_ste(vd->smmu_idx, vd->sid) != 0) {
@@ -1344,7 +1433,7 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	rd_vdev_refcount_dec(rd);
 
 	/* Update PDEV. */
-	/* Drop the range reservation only after the disabled STE is released. */
+	/* Release the VDEV PA range allocation after releasing the STE. */
 	pdev_clear_vdev_ranges(pd, vdev_slot);
 	pd->num_vdevs -= 1U;
 
@@ -1545,9 +1634,8 @@ out_err_input:
 
 /*
  * Queue cleanup under RD, PDEV and VDEV locks after proving all device ranges
- * unmapped and disabling DMA. A VDEV in ERROR may retry UNLOCK, but only
- * successful device communication permits destruction. Report the first
- * mapped PA in res->x[1].
+ * unmapped and disabling DMA. A VDEV in ERROR may retry UNLOCK. Report the
+ * first mapped PA in res->x[1].
  */
 void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 		     unsigned long vdev_addr, struct smc_result *res)

@@ -99,8 +99,8 @@ static bool delay_ide_program(unsigned long id, struct smc_args *args,
  * still be UNLOCKED even after the Host receives its first device request.
  * Raw RMI wrappers let tests stop at these boundaries. host_dev_communicate()
  * handles the request/response transport until the requested stopping point.
- * ABORT and communication errors leave the VDEV in ERROR until UNLOCK
- * succeeds. Tests which cannot recover intentionally retain the VDEV and
+ * A fatal error in TDISP unlock communication allows VDEV destruction.
+ * Tests which cannot recover intentionally retain the VDEV and
  * its parents until their isolated process exits.
  */
 TEST_GROUP(host_da_e2e_tests) {
@@ -118,6 +118,7 @@ TEST_GROUP(host_da_e2e_tests) {
 	TEST_TEARDOWN()
 	{
 		(void)test_helpers_unregister_cb(CB_MONITOR_CALL);
+		host_da_test_cleanup();
 		host_util_stop_spdm_responder();
 		host_util_pas_enable(false);
 	}
@@ -182,16 +183,6 @@ TEST(host_da_e2e_tests, pdev_ide_rsp_wait)
 	CHECK_EQUAL(0, test_helpers_unregister_cb(CB_MONITOR_CALL));
 	CHECK_EQUAL(0, host_pdev_reclaim(0));
 	CHECK_EQUAL(0, host_pdev_reclaim(pdev_id));
-}
-
-/*
- * Tests retaining live RMM objects must also retain the two VDEV caches and
- * the PDEV certificate and VCA caches until their isolated process exits.
- * Expect exactly these four allocations so additional leaks still fail.
- */
-static void expect_retained_host_buffers(void)
-{
-	EXPECT_N_LEAKS(4);
 }
 
 /* Query the state of an existing PDEV through the Host RMI dispatcher. */
@@ -1095,12 +1086,11 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);
 
-	/* Destruction must retain this VDEV until a real UNLOCK succeeds. */
+	/* DESTROY must preserve ownership while the VDEV is in ERROR. */
 	host_rmi_vdev_destroy(host_realm.rd, endpoint, vdev_obj, &result);
 	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
 	POINTERS_EQUAL(vdev_obj, host_vdev_ptr(vdev));
 	POINTERS_EQUAL(comm, host_vdev_comm_data(vdev));
-	expect_retained_host_buffers();
 }
 
 /* Common endpoint and Realm resources for isolated communication failures. */
@@ -1198,15 +1188,6 @@ static void check_vdev_error(struct vdev_abort_fixture *fixture)
 	granule_unlock(g_pdev);
 }
 
-/* Failed Host cleanup must keep every buffer available for a recovery retry. */
-static void check_failed_reclaim(struct vdev_abort_fixture *fixture)
-{
-	CHECK_EQUAL(-1, host_vdev_reclaim(&fixture->host, fixture->vdev_id));
-	POINTERS_EQUAL(fixture->object, host_vdev_ptr(fixture->vdev));
-	POINTERS_EQUAL(fixture->comm, host_vdev_comm_data(fixture->vdev));
-	check_vdev_error(fixture);
-}
-
 /* Destroy the VDEV and its parents, proving app ownership and references are gone. */
 static void reclaim_abort_fixture(struct vdev_abort_fixture *fixture)
 {
@@ -1261,7 +1242,7 @@ static void fail_vdev_exchange(struct vdev_abort_fixture *fixture)
 	FAIL_TEST("VDEV app did not exit after 16 failed exchanges");
 }
 
-/* Aborting pending LOCK still requires successful UNLOCK before destruction. */
+/* Aborting a pending TDISP lock request leaves VDEV_ERROR. */
 TEST(host_da_e2e_tests, vdev_abort_pending_lock)
 {
 	struct vdev_abort_fixture fixture = {};
@@ -1273,8 +1254,6 @@ TEST(host_da_e2e_tests, vdev_abort_pending_lock)
 	host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint, fixture.object, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 	check_vdev_error(&fixture);
-	check_failed_reclaim(&fixture);
-	expect_retained_host_buffers();
 }
 
 /*
@@ -1291,10 +1270,9 @@ TEST(host_da_e2e_tests, vdev_abort_after_lock_request)
 	host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint, fixture.object, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 	check_vdev_error(&fixture);
-	expect_retained_host_buffers();
 }
 
-/* Failed LOCK communication cannot release ownership without successful UNLOCK. */
+/* Failed TDISP lock communication leaves VDEV_ERROR. */
 TEST(host_da_e2e_tests, vdev_failed_lock_retained)
 {
 	struct vdev_abort_fixture fixture = {};
@@ -1303,14 +1281,10 @@ TEST(host_da_e2e_tests, vdev_failed_lock_retained)
 	yield_lock_request(&fixture);
 	fail_vdev_exchange(&fixture);
 	check_vdev_error(&fixture);
-	check_failed_reclaim(&fixture);
-	expect_retained_host_buffers();
 }
 
 /*
- * Failed communication may discard the SPDM session, making UNLOCK impossible.
  * Retain the VDEV reference and reject endpoint STOP even after IDE disconnect.
- * The isolated process retains these objects until safe recovery is specified.
  */
 TEST(host_da_e2e_tests, vdev_error_retains_parents)
 {
@@ -1322,7 +1296,6 @@ TEST(host_da_e2e_tests, vdev_error_retains_parents)
 	yield_lock_request(&fixture);
 	fail_vdev_exchange(&fixture);
 	check_vdev_error(&fixture);
-	check_failed_reclaim(&fixture);
 
 	host_rmi_pdev_stop(fixture.endpoint, &result);
 	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
@@ -1332,12 +1305,11 @@ TEST(host_da_e2e_tests, vdev_error_retains_parents)
 	smc_realm_destroy(fixture.realm.rd, &result);
 	CHECK_EQUAL(RMI_ERROR_REALM, result.x[0]);
 	check_vdev_error(&fixture);
-	expect_retained_host_buffers();
 }
 
 /*
- * A failed interface report leaves ownership pinned when the Host cannot
- * complete UNLOCK using the remaining SPDM session.
+ * Failed TDISP interface report communication leaves VDEV_ERROR and keeps
+ * the VDEV references.
  */
 TEST(host_da_e2e_tests, vdev_failed_report_retained)
 {
@@ -1362,8 +1334,6 @@ TEST(host_da_e2e_tests, vdev_failed_report_retained)
 	CHECK_TRUE((fixture.comm->exit.flags & RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U);
 	fail_vdev_exchange(&fixture);
 	check_vdev_error(&fixture);
-	check_failed_reclaim(&fixture);
-	expect_retained_host_buffers();
 }
 
 enum unlock_completion {
@@ -1374,8 +1344,8 @@ enum unlock_completion {
 
 /*
  * Complete LOCK before aborting a later operation, then attempt UNLOCK from
- * ERROR. Only successful STOP and CONFIG_UNLOCKED verification permit destroy;
- * transport failure or ABORT must retain the VDEV and its parent references.
+ * ERROR. Completion or a fatal TDISP unlock communication error permits
+ * VDEV destruction. RMI_VDEV_ABORT retains the VDEV and its parent references.
  */
 static void vdev_error_unlock(enum unlock_completion completion)
 {
@@ -1417,15 +1387,15 @@ static void vdev_error_unlock(enum unlock_completion completion)
 			CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 		}
 	}
-	if (completion == UNLOCK_COMPLETE) {
-		CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(fixture.object));
-		reclaim_abort_fixture(&fixture);
-	} else {
+	if (completion == UNLOCK_ABORT) {
 		check_vdev_error(&fixture);
-		if (completion == UNLOCK_FAIL) {
-			check_failed_reclaim(&fixture);
-		}
-		expect_retained_host_buffers();
+	} else {
+		struct vdev_operation_snapshot snapshot = vdev_operation_state(fixture.object);
+
+		CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(fixture.object));
+		CHECK_EQUAL(DEV_COMM_IDLE, snapshot.comm_state);
+		CHECK_EQUAL(VDEV_OP_NONE, snapshot.op);
+		reclaim_abort_fixture(&fixture);
 	}
 }
 
@@ -1435,7 +1405,7 @@ TEST(host_da_e2e_tests, vdev_error_unlock_success)
 	vdev_error_unlock(UNLOCK_COMPLETE);
 }
 
-/* Failed STOP must report ERROR and prevent VDEV and Host buffer reclamation. */
+/* A fatal TDISP unlock communication error permits VDEV destruction. */
 TEST(host_da_e2e_tests, vdev_error_unlock_failure)
 {
 	vdev_error_unlock(UNLOCK_FAIL);
@@ -1449,7 +1419,7 @@ TEST(host_da_e2e_tests, vdev_error_unlock_abort)
 
 /*
  * A mapped range prevents UNLOCK even after ABORT. Unmapping alone must not
- * permit destruction; successful UNLOCK communication is still required.
+ * permit destruction. Complete the TDISP unlock request before destroying the VDEV.
  */
 TEST(host_da_e2e_tests, vdev_error_unlock_mapped)
 {

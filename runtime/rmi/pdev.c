@@ -2106,10 +2106,13 @@ unlock_pdevs:
 	res->x[0] = rmi_rc;
 }
 
+/* Release the PDEV stream and its PA range quarantine with both PDEVs locked. */
 static void release_stream(struct pdev_stream *stream,
 			   struct pdev *pd1,
-			   struct pdev *pd2)
+			   struct pdev *pd2,
+			   unsigned char stream_type)
 {
+	pdev_release_vdev_ranges(pd1, stream_type);
 	stream->state = PDEV_STREAM_DISCONNECTED;
 	stream->taken = false;
 	pd1->associated_stream_count -= 1U;
@@ -2228,7 +2231,7 @@ void smc_pdev_stream_complete(unsigned long pdev1_addr,
 		(pd2->op.curr == PDEV_OP_STREAM_COMPLETE)) {
 			stream->state = PDEV_STREAM_CONNECTED;
 		} else {
-			release_stream(stream, pd1, pd2);
+			release_stream(stream, pd1, pd2, stream_type);
 		}
 		break;
 	case PDEV_STREAM_KEY_PURGING:
@@ -2252,7 +2255,7 @@ void smc_pdev_stream_complete(unsigned long pdev1_addr,
 	case PDEV_STREAM_DISCONNECTING:
 		if (((pd1->rmi_state == RMI_PDEV_STATE_ERROR) ||
 		    ((pd2->rmi_state == RMI_PDEV_STATE_ERROR)))) {
-			release_stream(stream, pd1, pd2);
+			release_stream(stream, pd1, pd2, stream_type);
 		} else {
 			if ((pd1->op.curr == PDEV_OP_STREAM_ABORTED) &&
 			    (pd2->op.curr == PDEV_OP_STREAM_ABORTED)) {
@@ -2260,7 +2263,7 @@ void smc_pdev_stream_complete(unsigned long pdev1_addr,
 			} else {
 				assert(pd1->op.curr == PDEV_OP_STREAM_COMPLETE);
 				assert(pd2->op.curr == PDEV_OP_STREAM_COMPLETE);
-				release_stream(stream, pd1, pd2);
+				release_stream(stream, pd1, pd2, stream_type);
 			}
 		}
 		break;
