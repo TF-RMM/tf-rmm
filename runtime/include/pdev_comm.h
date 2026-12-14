@@ -16,6 +16,9 @@ struct pdev;
  * functions while holding the PDEV granule lock.
  */
 
+/* Return whether op is an active stream transaction. */
+bool pdev_comm_operation_is_stream(unsigned long op);
+
 /* Initialize a newly created PDEV for its first communication request. */
 void pdev_comm_init(struct pdev *pd);
 

@@ -1173,11 +1173,11 @@ out_vdev_buf_unmap:
 /*
  * smc_vdev_destroy
  *
- * Destroy an unlocked VDEV which does not own a yielded DA app operation,
+ * Destroy an unlocked VDEV which does not own a pending DA app operation,
  * including one whose communication is pending. The caller supplies the RD
  * and PDEV that own this VDEV; all three are locked while checking state and
  * app ownership and releasing resources. Return the RMI result via res,
- * with RMI_ERROR_DEVICE if the VDEV still owns a yielded app operation.
+ * with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
  *
  * rd_addr	- PA of RD
  * pdev_addr	- PA of the PDEV
@@ -1242,9 +1242,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 		goto out_err_input;
 	}
 
-	/* A pending communication state can still belong to a yielded app. */
-	if ((pd->da_app_data.exit_flag == APP_EXIT_SVC_YIELD_FLAG) &&
-	    (pd->da_app_yield_owner == g_vdev)) {
+	/* A pending operation must release app ownership before destruction. */
+	if (pd->da_app_owner == g_vdev) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}

@@ -8,6 +8,7 @@ add_library(rmm-lib-glob_data)
 target_link_libraries(rmm-lib-glob_data
     PUBLIC rmm-lib-xlat
            rmm-lib-common
+           rmm-lib-dev_assign-headers
            rmm-lib-mec
            rmm-lib-xlat_low_va
     PRIVATE rmm-lib-debug
@@ -29,3 +30,5 @@ endif()
 
 target_sources(rmm-lib-glob_data
             PRIVATE "src/glob_data.c")
+
+rmm_unittest_include("tests/CMakeLists.txt")

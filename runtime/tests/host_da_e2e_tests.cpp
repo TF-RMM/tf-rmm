@@ -9,6 +9,7 @@ extern "C" {
 #include <app.h>
 #include <buffer.h>
 #include <dev.h>
+#include <firme.h>
 #include <granule.h>
 #include <host_da.h>
 #include <host_rmi_wrappers.h>
@@ -18,6 +19,69 @@ extern "C" {
 }
 
 #include <rmi_test_helpers.h>
+
+static unsigned int ide_submissions;
+static unsigned int ide_polls;
+static unsigned long ide_nonce;
+static struct smc_args ide_submit_args;
+
+/* Firmware waits request another Host call without SPDM transport or a response. */
+static void check_ide_wait(const struct rmi_dev_comm_data *comm)
+{
+	UNSIGNED_LONGS_EQUAL(RMI_DEV_COMM_EXIT_FLAGS_RSP_WAIT_BIT, comm->exit.flags);
+	UNSIGNED_LONGS_EQUAL(0UL, comm->exit.req_len);
+	UNSIGNED_LONGS_EQUAL(0UL, comm->exit.timeout);
+	CHECK_EQUAL(RMI_DEV_COMM_ENTER_STATUS_NONE, comm->enter.status);
+	UNSIGNED_LONGS_EQUAL(0UL, comm->enter.resp_len);
+}
+
+/*
+ * Reject the first PROGRAM twice, then defer its accepted result for five
+ * polls. Check that the real Host loop resumes RSP_WAIT with no response and
+ * does not resubmit accepted work. Other calls use the normal model.
+ */
+static bool delay_ide_program(unsigned long id, struct smc_args *args,
+			      struct smc_result *res)
+{
+	struct rmi_dev_comm_data *comm = host_pdev_comm_data(host_pdev_current());
+
+	if ((id == SMC_FIRME_IDE_KEYSET_PROG) && (ide_polls < 6U)) {
+		CHECK_TRUE(ide_submissions < 3U);
+		if (ide_submissions == 0U) {
+			ide_submit_args = *args;
+			CHECK_TRUE((comm->exit.flags & RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U);
+		} else {
+			/* Each rejected submission can allocate a fresh nonce. */
+			MEMCMP_EQUAL(ide_submit_args.v, args->v, 7U * sizeof(args->v[0]));
+			if (ide_submissions == 2U) {
+				check_ide_wait(comm);
+			}
+		}
+		ide_submissions++;
+		res->x[0] = FIRME_BUSY;
+		if (ide_submissions == 3U) {
+			ide_nonce = args->v[7];
+			CHECK_TRUE(ide_nonce != 0UL);
+			res->x[0] = FIRME_INCOMPLETE;
+		}
+		return true;
+	}
+	if ((id == SMC_FIRME_IDE_KEYSET_POLL) && (ide_nonce != 0UL)) {
+		UNSIGNED_LONGS_EQUAL(ide_submit_args.v[0], args->v[0]);
+		UNSIGNED_LONGS_EQUAL(ide_submit_args.v[2], args->v[2]);
+		check_ide_wait(comm);
+		ide_polls++;
+		CHECK_TRUE(ide_polls <= 6U);
+		res->x[0] = ((ide_polls % 2U) == 0U) ? FIRME_BUSY : FIRME_INCOMPLETE;
+		if (ide_polls == 6U) {
+			res->x[0] = FIRME_SUCCESS;
+			res->x[1] = ide_nonce;
+			ide_nonce = 0UL;
+		}
+		return true;
+	}
+	return false;
+}
 
 /*
  * Run each DA case in its own process because the emulator has a fixed port
@@ -46,10 +110,72 @@ TEST_GROUP(host_da_e2e_tests) {
 
 	TEST_TEARDOWN()
 	{
+		(void)test_helpers_unregister_cb(CB_MONITOR_CALL);
 		host_util_stop_spdm_responder();
 		host_util_pas_enable(false);
 	}
 };
+
+/*
+ * TC2: Keep communicating while endpoint RSP_WAIT reports pending EL3 work.
+ *
+ * Public APIs tested:
+ *   host_pdev_probe_and_setup(), host_dev_communicate(), RMI_PDEV_COMMUNICATE.
+ *
+ * Aim:
+ *   Keep a real SPDM/IDE operation progressing across successful RSP_WAIT exits
+ *   without interpreting them as completion or replaying a device response.
+ *
+ * Method:
+ *   Create the endpoint and root port using the real app and responder. Return
+ *   FIRME_BUSY for two PROGRAM submissions, then FIRME_INCOMPLETE. Alternate
+ *   INCOMPLETE and BUSY for five polls before completing the accepted nonce.
+ *   Check the Host entry and exit flags at subsequent firmware calls, and finish
+ *   stream setup and key refresh through the ordinary Host communication loop.
+ *
+ * Expected results:
+ *   Setup succeeds after three submissions and six polls of the first PROGRAM.
+ *   Wait exits set only RSP_WAIT, with no request or timeout. The Host resumes
+ *   with status NONE and zero response length; accepted work is never
+ *   resubmitted. Both PDEVs reach READY, communication is IDLE with no app owner
+ *   or suspended stack, and the final successful exit has zero flags. Normal
+ *   disconnect, STOP and destruction succeed for both PDEVs.
+ */
+TEST(host_da_e2e_tests, pdev_ide_rsp_wait)
+{
+	union test_harness_cbs cb = {};
+	struct host_pdev *pdev;
+	struct granule *g_pdev;
+	struct pdev *pd;
+	int pdev_id;
+
+	ide_submissions = ide_polls = 0U;
+	ide_nonce = 0UL;
+	cb.monitor_call = delay_ide_program;
+	CHECK_EQUAL(0, test_helpers_register_cb(cb, CB_MONITOR_CALL));
+	pdev_id = host_pdev_probe_and_setup();
+	CHECK_TRUE(pdev_id > 0);
+	CHECK_EQUAL(3U, ide_submissions);
+	CHECK_EQUAL(6U, ide_polls);
+	UNSIGNED_LONGS_EQUAL(0UL, ide_nonce);
+	pdev = host_pdev_current();
+	for (unsigned int i = 0U; i < 2U; i++) {
+		g_pdev = tr_addr_to_granule((uintptr_t)host_pdev_ptr(pdev, i != 0U));
+		granule_lock(g_pdev, GRANULE_STATE_PDEV);
+		pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
+		CHECK_TRUE(pd != NULL);
+		UNSIGNED_LONGS_EQUAL(RMI_PDEV_STATE_READY, pd->rmi_state);
+		CHECK_EQUAL(DEV_COMM_IDLE, pd->dev_comm_state);
+		POINTERS_EQUAL(NULL, pd->da_app_owner);
+		CHECK_TRUE(pd->da_app_data.exit_flag != APP_EXIT_SVC_YIELD_FLAG);
+		buffer_unmap(pd);
+		granule_unlock(g_pdev);
+	}
+	UNSIGNED_LONGS_EQUAL(0UL, host_pdev_comm_data(pdev)->exit.flags);
+	CHECK_EQUAL(0, test_helpers_unregister_cb(CB_MONITOR_CALL));
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	CHECK_EQUAL(0, host_pdev_reclaim(pdev_id));
+}
 
 /* Query the state of an existing PDEV through the Host RMI dispatcher. */
 static unsigned long pdev_state(void *pdev)
@@ -260,6 +386,66 @@ TEST(host_da_e2e_tests, pdev_yielded_abort_stop)
 TEST(host_da_e2e_tests, pdev_failed_abort_stop)
 {
 	initial_abort_stop(false);
+}
+
+/*
+ * TC3: Finish endpoint STOP with RP_READY cached from a stream operation.
+ *
+ * Public APIs tested:
+ *   RMI_PDEV_STOP, RMI_PDEV_COMMUNICATE, RMI_PDEV_GET_STATE.
+ *
+ * Aim:
+ *   Complete STOP independently of the previous stream handshake.
+ *
+ * Method:
+ *   Disconnect a READY endpoint, cache RP_READY under its PDEV lock, then
+ *   request STOP and answer its SPDM requests using the host responder.
+ *
+ * Expected results:
+ *   STOP and COMMUNICATE return RMI_SUCCESS. Every exit clears STREAM_WAIT
+ *   and the final exit has zero flags with the endpoint in STOPPED.
+ */
+TEST(host_da_e2e_tests, pdev_stop_cached_rp_ready)
+{
+	struct host_pdev *pdev;
+	struct rmi_dev_comm_data *comm;
+	struct smc_result result = {};
+	struct granule *g_pdev;
+	struct pdev *pd;
+	void *endpoint;
+
+	CHECK_TRUE(host_pdev_probe_and_setup() > 0);
+	pdev = host_pdev_current();
+	CHECK_EQUAL(0, host_pdev_stream_disconnect(pdev));
+	endpoint = host_pdev_ptr(pdev, true);
+	g_pdev = tr_addr_to_granule((uintptr_t)endpoint);
+	granule_lock(g_pdev, GRANULE_STATE_PDEV);
+	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
+	pd->op.stream_op_state = STREAM_OP_STATE_RP_READY;
+	buffer_unmap(pd);
+	granule_unlock(g_pdev);
+
+	host_rmi_pdev_stop(endpoint, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	comm = host_pdev_comm_data(pdev);
+	comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+	comm->enter.resp_len = 0U;
+	do {
+		host_rmi_pdev_communicate(endpoint, comm, &result);
+		CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+		UNSIGNED_LONGS_EQUAL(0UL, comm->exit.flags &
+				     RMI_DEV_COMM_EXIT_FLAGS_STREAM_WAIT_BIT);
+		comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+		comm->enter.resp_len = 0U;
+		if ((comm->exit.flags & RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U) {
+			CHECK_EQUAL(0, host_pdev_spdm_rsp_communicate(pdev, &comm->enter,
+								     &comm->exit));
+		}
+	} while (comm->exit.flags != 0U);
+	CHECK_EQUAL(RMI_PDEV_STATE_STOPPED, pdev_state(endpoint));
+	CHECK_EQUAL(0, host_pdev_destroy(pdev, true));
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	host_pdev_cleanup(pdev, true);
 }
 
 /*
@@ -605,11 +791,33 @@ TEST(host_da_e2e_tests, vdev_destroy_pending_lock)
 }
 
 /*
- * GET_MEASUREMENTS admission depends on VDEV communication, independently of
- * PDEV communication, and must preserve pending and active LOCK operations.
- * DESTROY must preserve the yielded app's VDEV owner so ABORT can unwind it. This
- * isolated case ends after verifying that the app has exited and its
- * ownership has been released.
+ * TC1: Preserve a yielded VDEV owner until abort unwinds its app.
+ *
+ * Public APIs tested:
+ *   smc_vdev_get_measurements(), smc_vdev_lock(), smc_vdev_communicate(),
+ *   smc_vdev_destroy(), smc_vdev_abort() through the host RMI wrappers where
+ *   applicable.
+ *
+ * Aim:
+ *   Admit measurements according to VDEV communication state, preserve pending
+ *   and active LOCK operations on rejection, and retain the yielded app's
+ *   owner until ABORT can unwind it.
+ *
+ * Method:
+ *   Create a DA Realm with one assigned VDEV. Request raw measurements with
+ *   nonce bytes i + 1 while PDEV communication is PENDING, ACTIVE and ERROR;
+ *   restore PDEV IDLE before completing each exchange. Queue LOCK and retry
+ *   measurements both before and after COMMUNICATE yields the app. Attempt
+ *   DESTROY while LOCK is active, then ABORT and inspect ownership.
+ *
+ * Expected results:
+ *   Initial measurement requests return RMI_SUCCESS, retain the raw flag and
+ *   nonce, and leave PDEV communication unchanged. Each exchange completes
+ *   with VDEV communication IDLE. Measurements during LOCK and DESTROY of its
+ *   yielded owner return RMI_ERROR_DEVICE without replacing LOCK or its
+ *   communication state. The VDEV stays UNLOCKED and owns the yielded app.
+ *   ABORT returns RMI_SUCCESS, sets the VDEV to ERROR with communication IDLE,
+ *   exits the app and clears ownership. The PDEV still has one VDEV.
  */
 TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 {
@@ -737,7 +945,7 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	granule_lock(g_pdev, GRANULE_STATE_PDEV);
 	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
 	CHECK_EQUAL(APP_EXIT_SVC_YIELD_FLAG, pd->da_app_data.exit_flag);
-	POINTERS_EQUAL(g_vdev, pd->da_app_yield_owner);
+	POINTERS_EQUAL(g_vdev, pd->da_app_owner);
 	CHECK_EQUAL(1U, pd->num_vdevs);
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);
@@ -751,7 +959,7 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	granule_lock(g_pdev, GRANULE_STATE_PDEV);
 	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
 	CHECK_EQUAL(APP_EXIT_SVC_EXIT_FLAG, pd->da_app_data.exit_flag);
-	POINTERS_EQUAL(NULL, pd->da_app_yield_owner);
+	POINTERS_EQUAL(NULL, pd->da_app_owner);
 	CHECK_EQUAL(1U, pd->num_vdevs);
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);

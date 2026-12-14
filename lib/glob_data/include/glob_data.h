@@ -6,6 +6,7 @@
 #ifndef GLOBDATA_H
 #define GLOBDATA_H
 
+#include <dev_assign_ide_state.h>
 #include <mec.h>
 #include <smc-rmi.h>
 #include <stdbool.h>
@@ -63,6 +64,11 @@ struct glob_data {
 
 	/* Next EL3 signing ticket, retained across firmware activations. */
 	uint64_t el3_token_sign_ticket;
+
+	/* Separate retained allocation for IDE state and its variable-size queue. */
+	uintptr_t ide_km_pa;
+	uintptr_t ide_km_va;
+	size_t ide_km_sz;
 };
 
 uintptr_t glob_data_init(struct glob_data *gl);
@@ -87,6 +93,9 @@ bool glob_data_transition_rmm_state(enum rmm_state expected,
 uintptr_t glob_data_get_sro_ctx_va(size_t *alloc_size);
 unsigned long *glob_data_get_sro_object_count(void);
 unsigned long glob_data_get_fw_img_sequence(void);
+
+/* Return retained IDE storage; global data must have been initialized. */
+struct dev_assign_ide_state *glob_data_get_ide_state(void);
 
 /*
  * Add or remove a Realm's LFA denial, serializing count changes and EL3

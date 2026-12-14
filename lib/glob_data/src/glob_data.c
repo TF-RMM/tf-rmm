@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <atomics.h>
 #include <debug.h>
+#include <errno.h>
 #include <glob_data.h>
 #include <mapped_va_arch.h>
 #include <rmm_el3_ifc.h>
@@ -13,6 +14,7 @@
 #include <smmuv3.h>
 #include <spinlock.h>
 #include <sro_context.h>
+#include <string.h>
 #include <tracking_region.h>
 #include <xlat_low_va.h>
 
@@ -21,6 +23,15 @@ static spinlock_t rmm_state_lock;
 
 /* Keep counter transitions and their EL3 notifications in the same order. */
 static spinlock_t lfa_disallow_lock;
+
+/* Return retained IDE storage; global data must have been initialized. */
+struct dev_assign_ide_state *glob_data_get_ide_state(void)
+{
+	assert(glob != NULL);
+
+	return (struct dev_assign_ide_state *)MAPPED_VA_ARCH(
+		glob->ide_km_va, glob->ide_km_pa);
+}
 
 uintptr_t glob_data_get_smmu_driv_hdl_va(size_t *alloc_size)
 {
@@ -174,9 +185,51 @@ uint64_t glob_data_next_token_sign_ticket(void)
 }
 
 /*
+ * Allocate and map retained IDE storage sized by dev_assign_ide_alloc_size().
+ * Clear the queue, set its capacity and start the handle sequence at one.
+ * Called on cold boot before concurrent users; LFA preserves the existing state.
+ * Return zero on success or a negative error.
+ */
+static int glob_data_init_ide(struct glob_data *data)
+{
+	struct dev_assign_ide_state *state;
+	uint16_t el3_capacity = rmm_el3_ifc_ide_max_ops();
+	size_t ports;
+	size_t num_ops;
+	int ret;
+
+	ret = rmm_el3_ifc_get_root_port_count(&ports);
+	if (ret != 0) {
+		return ret;
+	}
+
+	data->ide_km_sz = dev_assign_ide_alloc_size(ports, el3_capacity, &num_ops);
+	ret = rmm_el3_ifc_reserve_memory(data->ide_km_sz, 0, GRANULE_SIZE,
+				       &data->ide_km_pa);
+	if (ret != 0) {
+		return ret;
+	}
+
+	data->ide_km_va = xlat_low_va_map(data->ide_km_sz, MT_RW_DATA | MT_REALM,
+					data->ide_km_pa, true);
+	if (data->ide_km_va == 0UL) {
+		return -ENOMEM;
+	}
+	state = (struct dev_assign_ide_state *)MAPPED_VA_ARCH(data->ide_km_va,
+							 data->ide_km_pa);
+	(void)memset(state, 0, data->ide_km_sz);
+	state->header.num_ops = num_ops;
+	state->header.next_handle = 1UL;
+	flush_dcache_range((uintptr_t)state, data->ide_km_sz);
+	INFO("IDE queue capacity: EL3=%u, RMM=%lu\n",
+	     (unsigned int)el3_capacity, num_ops);
+	return 0;
+}
+
+/*
  * Initialize global data during primary CPU boot, before concurrent users.
  * A non-NULL gl is the PA of retained data from the previous firmware image;
- * reuse it only when its version matches, preserving the signing counter.
+ * reuse it only when its version matches, preserving signing and IDE state.
  * Return its PA on success (also when already initialized), or zero on error.
  */
 uintptr_t glob_data_init(struct glob_data *gl)
@@ -309,6 +362,12 @@ uintptr_t glob_data_init(struct glob_data *gl)
 	new_gl->fw_img_sequence = 1UL;
 	/* Only cold boot may reset the EL3 signing ticket sequence. */
 	new_gl->el3_token_sign_ticket = 1UL;
+	/* Only cold boot may allocate IDE storage and start its nonce sequence. */
+	ret = glob_data_init_ide(new_gl);
+	if (ret != 0) {
+		ERROR("Failed to allocate retained IDE state\n");
+		return 0UL;
+	}
 
 	glob = new_gl;
 

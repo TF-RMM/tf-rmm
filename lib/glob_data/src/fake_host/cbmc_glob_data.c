@@ -7,6 +7,13 @@
 #include <stdbool.h>
 #include <tb_common.h>
 
+/* Retained IDE state is outside the supported CBMC entry points. */
+struct dev_assign_ide_state *glob_data_get_ide_state(void)
+{
+	ASSERT(false, "glob_data_get_ide_state");
+	return NULL;
+}
+
 unsigned long glob_data_get_fw_img_sequence(void)
 {
 	ASSERT(false, "glob_data_get_fw_img_sequence");

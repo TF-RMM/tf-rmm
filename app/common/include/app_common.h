@@ -37,7 +37,8 @@
 #define APP_SERVICE_RP_IDE_KEY_SET_STOP			11U
 #define APP_SERVICE_NS_MMIO_READ_4			12U
 #define APP_SERVICE_REALM_MMIO_WRITE_4			13U
-#define APP_SERVICE_COUNT				14U
+#define APP_SERVICE_RP_IDE_KEY_SET_POLL			14U
+#define APP_SERVICE_COUNT				15U
 
 #define APP_SERVICE_RW_NS_BUF_SHARED		0U
 #define APP_SERVICE_RW_NS_BUF_HEAP		1U
@@ -69,6 +70,9 @@ struct service_rp_ide_op_struct {
 	uint64_t ecam_addr;
 	uint16_t rp_id;
 	uint64_t ide_sid;
+
+	/* PDEV granule address, checked against the current PDEV's IDE context. */
+	uint64_t owner_id;
 };
 COMPILER_ASSERT(sizeof(struct service_rp_ide_op_struct) <= GRANULE_SIZE);
 

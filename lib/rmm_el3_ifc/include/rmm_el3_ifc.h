@@ -258,9 +258,6 @@ COMPILER_ASSERT(U(offsetof(struct el3_token_sign_response, signature_buf)) == 0x
 #define EL3_IFC_IDE_STREAM_INFO_KEY_SLOT_SHIFT		U(12)
 #define EL3_IFC_IDE_STREAM_INFO_KEY_SLOT_WIDTH		U(1)
 
-/* Number of times to retry an IDE KM call if the SMC returns E_RMM_BUSY */
-#define EL3_IFC_IDE_KM_RETRY_COUNT_MAX			U(3)
-
 /* Construct stream_info from key set, key direction, key substream, stream id */
 #define EL3_IFC_IDE_MAKE_STREAM_INFO(_kslot, _kdir, _ksubstream, _id)	\
 	(INPLACE(EL3_IFC_IDE_STREAM_INFO_KEY_SLOT, (_kslot)) |\
@@ -615,6 +612,14 @@ int rmm_el3_ifc_get_dev_range_validated_pa(unsigned long max_num_banks,
  */
 int rmm_el3_ifc_get_cached_smmu_list_pa(struct smmu_list **plat_smmu_list);
 
+/*
+ * Count Root Ports across the cached Boot Manifest with the MMU enabled.
+ * Write count on success; absent PCIe data or an older manifest gives zero.
+ * Return zero on success, E_RMM_BOOT_MANIFEST_DATA_ERROR on invalid data or
+ * overflow. count must be non-NULL. No caller-held lock is required.
+ */
+int rmm_el3_ifc_get_root_port_count(size_t *count);
+
 /****************************************************************************
  * RMM-EL3 Runtime interface APIs
  ***************************************************************************/
@@ -870,52 +875,69 @@ struct el3_ifc_rp_ide_iv {
 	unsigned long iq_w1;
 };
 
+/* Logical Root Port keyset; the EL3 interface owns its wire encoding. */
+struct rmm_el3_ide_keyset {
+	unsigned long rp_id;
+	unsigned long kslot;
+	unsigned long kdir;
+	unsigned long ide_sub_sid;
+	unsigned long ide_sid;
+};
+
+enum rmm_el3_ide_command {
+	RMM_EL3_IDE_KEY_PROG,
+	RMM_EL3_IDE_KEY_SET_GO,
+	RMM_EL3_IDE_KEY_SET_STOP
+};
+
+/* True when FIRME IDE support, including asynchronous work and polling, is available. */
+bool rmm_el3_ifc_ide_firme_supported(void);
+
 /*
- * Stateless IDE firmware calls. The caller serializes conflicting keysets and
- * tracks accepted FIRME work using a unique nonzero handle. These calls do
- * not allocate requests, retry or acquire PDEV locks. Legacy stream fields
- * are packed here; FIRME callers supply an encoded Keyset ID.
+ * Return the cached FIRME IDE concurrency limit after feature discovery.
+ * Zero means the limit is unspecified or FIRME IDE support is unavailable.
  */
+uint16_t rmm_el3_ifc_ide_max_ops(void);
 
-/* Poll a FIRME keyset once. Write handle_ret only on success; return an RMM errno. */
-int rmm_el3_ifc_firme_ide_poll(unsigned long ecam_addr,
-			       unsigned long keyset_id,
-			       unsigned long *handle_ret);
+/*
+ * Return the opaque identity of a valid keyset for asynchronous tracking and
+ * polling. The caller must not interpret the encoding. It is unique within
+ * an ECAM for the supported Root Port, key slot, direction and stream fields.
+ */
+unsigned long rmm_el3_ifc_ide_keyset_id(const struct rmm_el3_ide_keyset *keyset);
 
-/* Program a legacy Root Port key and IV; return the raw legacy RMM status. */
-int rmm_el3_ifc_legacy_ide_key_prog(unsigned long ecam_addr, unsigned long rp_id,
-				    unsigned long kslot, unsigned long kdir,
-				    unsigned long ide_sub_sid,
-				    unsigned long ide_sid,
-				    struct el3_ifc_rp_ide_key *key,
-				    struct el3_ifc_rp_ide_iv *iv);
+/*
+ * Submit one IDE operation using the available EL3 interface. The caller
+ * serializes conflicting keysets; this function does not queue or retry.
+ * keyset must be non-NULL. PROGRAM requires non-NULL key and iv, but only
+ * legacy firmware uses the IV contents. GO/STOP ignore key and iv.
+ * Use a unique nonzero handle to track accepted asynchronous work. Legacy
+ * submissions require handle zero (asserted as a caller precondition) and
+ * never return E_RMM_IN_PROGRESS or E_RMM_OP_CONFLICT.
+ *
+ * Return E_RMM_OK for immediate completion, E_RMM_IN_PROGRESS for accepted async
+ * work, E_RMM_BUSY to retry, or E_RMM_OP_CONFLICT for a conflicting FIRME
+ * operation.
+ * E_RMM_NOTSUP reports an unsupported firmware operation. Other results are
+ * E_RMM_INVAL, E_RMM_FAULT (legacy access failure), E_RMM_DENIED (FIRME GO/STOP),
+ * or E_RMM_UNK for unexpected responses.
+ */
+int rmm_el3_ifc_ide_submit(unsigned long ecam_addr,
+			   const struct rmm_el3_ide_keyset *keyset,
+			   enum rmm_el3_ide_command command,
+			   const struct el3_ifc_rp_ide_key *key,
+			   const struct el3_ifc_rp_ide_iv *iv,
+			   unsigned long handle);
 
-/* Program a FIRME keyset with the caller-provided handle; return an RMM errno. */
-int rmm_el3_ifc_firme_ide_key_prog(unsigned long ecam_addr,
-				   unsigned long keyset_id,
-				   struct el3_ifc_rp_ide_key *key,
-				   unsigned long handle);
-
-/* Activate a legacy Root Port keyset; return the raw legacy RMM status. */
-int rmm_el3_ifc_legacy_ide_key_go(unsigned long ecam_addr, unsigned long rp_id,
-				  unsigned long kslot, unsigned long kdir,
-				  unsigned long ide_sub_sid,
-				  unsigned long ide_sid);
-
-/* Activate a FIRME keyset with the caller-provided handle; return an RMM errno. */
-int rmm_el3_ifc_firme_ide_key_go(unsigned long ecam_addr, unsigned long keyset_id,
-				 unsigned long handle);
-
-/* Stop a legacy Root Port keyset; return the raw legacy RMM status. */
-int rmm_el3_ifc_legacy_ide_key_stop(unsigned long ecam_addr, unsigned long rp_id,
-				    unsigned long kslot, unsigned long kdir,
-				    unsigned long ide_sub_sid,
-				    unsigned long ide_sid);
-
-/* Stop a FIRME keyset with the caller-provided handle; return an RMM errno. */
-int rmm_el3_ifc_firme_ide_key_stop(unsigned long ecam_addr,
-				   unsigned long keyset_id,
-				   unsigned long handle);
+/*
+ * Poll the identity returned by rmm_el3_ifc_ide_keyset_id() within ecam_addr.
+ * Return E_RMM_NOTSUP without an SMC when asynchronous IDE is unavailable.
+ * Otherwise return an RMM errno: OK completes, IN_PROGRESS/BUSY retain pending work,
+ * and other firmware errors terminate it. Write the non-NULL handle_ret only
+ * on success. The caller reserves the request against competing polls.
+ */
+int rmm_el3_ifc_ide_poll(unsigned long ecam_addr, unsigned long keyset_id,
+			 unsigned long *handle_ret);
 
 /*
  * Check whether @segment matches the PCIe segment identifier of the Root

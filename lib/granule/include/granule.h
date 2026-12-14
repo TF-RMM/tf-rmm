@@ -325,6 +325,17 @@ unsigned long tr_find_lock_granule(unsigned long addr,
 				   struct granule **g);
 
 /*
+ * Try to find and lock a fine granule without waiting for its granule lock.
+ * The caller holds no other granule locks. Tracking selection remains stable
+ * through the lock attempt. Return RMI_SUCCESS with *g locked, RMI_BUSY for a
+ * locked granule, or the lookup/state errors of tr_find_lock_granule(). Leave
+ * *g NULL on failure. The tracking-region read lock is acquired normally.
+ */
+unsigned long tr_find_trylock_granule(unsigned long addr,
+				      unsigned char expected_state,
+				      struct granule **g);
+
+/*
  * Find and lock one granule in the active fine or coarse representation.
  * @addr must be Granule aligned; @g and @tracking_size must be non-NULL.
  * On RMI_SUCCESS, *@g is locked in @expected_state and *@tracking_size reports

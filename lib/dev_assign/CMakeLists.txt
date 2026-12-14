@@ -22,7 +22,11 @@ target_link_libraries(rmm-lib-dev_assign
     PUBLIC rmm-lib-app_fw
            rmm-lib-dev_assign-headers
            rmm-lib-sro-headers
-    PRIVATE rmm-lib-rmm_el3_ifc)
+    PRIVATE rmm-lib-arch
+            rmm-lib-debug
+            rmm-lib-granule
+            rmm-lib-rmm_el3_ifc
+            rmm-lib-slot_buf)
 
 if(HOST_VARIANT STREQUAL "host_cbmc")
     target_sources(rmm-lib-dev_assign
@@ -31,3 +35,5 @@ else()
     target_sources(rmm-lib-dev_assign
         PRIVATE "src/dev_assign_ide_km.c")
 endif()
+
+rmm_unittest_include("tests/CMakeLists.txt")

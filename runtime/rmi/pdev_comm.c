@@ -8,7 +8,7 @@
 #include <pdev_comm.h>
 
 /* Return whether an in-progress PDEV operation acts on a stream. */
-static bool pdev_comm_operation_is_stream(unsigned long op)
+bool pdev_comm_operation_is_stream(unsigned long op)
 {
 	return (op == PDEV_OP_CONNECT) ||
 	       (op == PDEV_OP_DISCONNECT) ||
@@ -16,7 +16,7 @@ static bool pdev_comm_operation_is_stream(unsigned long op)
 	       (op == PDEV_OP_KEY_PURGE);
 }
 
-/* Initialize PDEV communication and clear any yielded app owner. */
+/* Initialize PDEV communication and clear any pending app owner. */
 void pdev_comm_init(struct pdev *pd)
 {
 	assert(pd != NULL);
@@ -25,7 +25,7 @@ void pdev_comm_init(struct pdev *pd)
 	pd->dev_comm_state = DEV_COMM_PENDING;
 	pd->op.curr = PDEV_OP_NONE;
 	pd->op.stream_op_state = STREAM_OP_STATE_NONE;
-	pd->da_app_yield_owner = NULL;
+	pd->da_app_owner = NULL;
 }
 
 /* Begin an operation after its command-specific checks have passed. */
@@ -78,7 +78,7 @@ static void pdev_comm_complete_operation(struct pdev *pd, bool success)
 	}
 }
 
-/* Apply a dispatched command's result to the PDEV state machine. */
+/* Keep incomplete communication active until its app has exited or been cancelled. */
 void pdev_comm_complete(struct pdev *pd, int app_rc, bool app_unwound)
 {
 	assert(pd != NULL);
@@ -89,14 +89,12 @@ void pdev_comm_complete(struct pdev *pd, int app_rc, bool app_unwound)
 		pd->dev_comm_state = DEV_COMM_ACTIVE;
 		return;
 	}
+	if ((app_rc < 0) && !app_unwound) {
+		pd->dev_comm_state = DEV_COMM_ACTIVE;
+		return;
+	}
 
 	if (pd->op.curr == PDEV_OP_STOP) {
-		if ((app_rc < 0) && !app_unwound) {
-			/* Keep STOP resumable until the app exit is confirmed. */
-			pd->dev_comm_state = DEV_COMM_ACTIVE;
-			return;
-		}
-
 		assert(app_unwound);
 		assert((app_rc == DEV_ASSIGN_STATUS_SUCCESS) ||
 		       (app_rc < 0));

@@ -13,9 +13,13 @@
 #include <cpuid.h>
 #include <debug.h>
 #include <dev_assign_ide.h>
+#include <dev_assign_pdev.h>
 #include <errno.h>
+#include <granule.h>
 #include <random_app.h>
 #include <rmm_el3_ifc.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 typedef uint64_t (*app_service_func)(struct app_data_cfg *app_data,
@@ -484,9 +488,30 @@ static uint64_t app_service_read_from_ns_buf_aligned(struct app_data_cfg *app_da
 }
 
 /*
- * Program an IDE key and IV from the mapped app shared page.
- * Retry BUSY up to the existing service limit. Return the RMM status on
- * completion, or a generic errno when the retry budget is exhausted.
+ * Recover the locked, mapped PDEV from its embedded DA app configuration.
+ * Other apps need not have a containing PDEV, so reject them before deriving
+ * the enclosing object. Return NULL if the app is not a DA app or owner_id
+ * differs from the PA represented by the PDEV's fine granule. The caller
+ * keeps that granule locked throughout lookup and use of the returned context.
+ */
+static struct dev_assign_ide_ctx *app_service_ide_ctx(struct app_data_cfg *app_data,
+						      unsigned long owner_id)
+{
+	struct pdev *pd;
+
+	if (app_data->app_id != RMM_DEV_ASSIGN_APP_ID) {
+		return NULL;
+	}
+
+	pd = (struct pdev *)((uintptr_t)app_data -
+			    offsetof(struct pdev, da_app_data));
+	return (tr_granule_addr(pd->g_pdev) == owner_id) ? &pd->ide_km : NULL;
+}
+
+/*
+ * Program an IDE key and IV using the locked, mapped PDEV context.
+ * Validate EL0's PDEV address against its granule before passing it to the IDE library.
+ * Return a generic errno; EL2 retains pending work and collected results.
  */
 static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 				      unsigned long kslot,
@@ -495,14 +520,20 @@ static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 				      unsigned long arg3)
 {
 	struct service_rp_ide_op_struct *params;
+	struct dev_assign_ide_ctx *ctx;
+	unsigned long pdev_addr;
 	struct el3_ifc_rp_ide_iv iv;
 	int rc;
-	uint32_t retry = 0;
 
 	(void)arg3;
 
 	assert(app_data->el2_shared_page != NULL);
 	params = (struct service_rp_ide_op_struct *)app_data->el2_shared_page;
+	pdev_addr = params->owner_id;
+	ctx = app_service_ide_ctx(app_data, pdev_addr);
+	if (ctx == NULL) {
+		return (uint64_t)-EINVAL;
+	}
 
 	/* pci_ide_km_aes_256_gcm_key_buffer_t uses 8 bytes for IV */
 	iv.iq_w0 = (unsigned long)params->iv[0] |
@@ -510,27 +541,19 @@ static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 	iv.iq_w1 = 0U;
 
 	assert(sizeof(params->key) == sizeof(struct el3_ifc_rp_ide_key));
-
-	do {
-		rc = dev_assign_ide_key_prog(params->ecam_addr,
-						 params->rp_id, kslot,
-						 ((is_rx != 0U) ? 1U : 0U),
-						 sub_stream, params->ide_sid,
-				 (struct el3_ifc_rp_ide_key *)&params->key,
-						 &iv);
-
-		if (rc != E_RMM_BUSY) {
-			return (uint64_t)rc;
-		}
-	} while (++retry < EL3_IFC_IDE_KM_RETRY_COUNT_MAX);
+	rc = dev_assign_ide_key_prog(params->ecam_addr, params->rp_id,
+				     kslot, ((is_rx != 0U) ? 1U : 0U),
+				     sub_stream, params->ide_sid,
+				     (struct el3_ifc_rp_ide_key *)&params->key,
+				     &iv, ctx, pdev_addr);
 
 	return (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
 /*
- * Activate an IDE keyset from the mapped app shared page.
- * Retry BUSY up to the existing service limit. Return the RMM status on
- * completion, or a generic errno when the retry budget is exhausted.
+ * Activate an IDE keyset using the locked, mapped PDEV context.
+ * Validate EL0's PDEV address against its granule before passing it to the IDE library.
+ * Return a generic errno; EL2 retains pending work and collected results.
  */
 static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 				      unsigned long kslot,
@@ -539,33 +562,32 @@ static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 				      unsigned long arg3)
 {
 	struct service_rp_ide_op_struct *params;
+	struct dev_assign_ide_ctx *ctx;
+	unsigned long pdev_addr;
 	int rc;
-	uint32_t retry = 0;
 
 	(void)arg3;
 
 	assert(app_data->el2_shared_page != NULL);
 	params = (struct service_rp_ide_op_struct *)app_data->el2_shared_page;
+	pdev_addr = params->owner_id;
+	ctx = app_service_ide_ctx(app_data, pdev_addr);
+	if (ctx == NULL) {
+		return (uint64_t)-EINVAL;
+	}
 
-
-	do {
-		rc = dev_assign_ide_key_set_go(params->ecam_addr,
-						   params->rp_id, kslot,
-						   ((is_rx != 0U) ? 1U : 0U),
-						   sub_stream, params->ide_sid);
-
-		if (rc != E_RMM_BUSY) {
-			return (uint64_t)rc;
-		}
-	} while (++retry < EL3_IFC_IDE_KM_RETRY_COUNT_MAX);
+	rc = dev_assign_ide_key_set_go(params->ecam_addr, params->rp_id,
+				       kslot, ((is_rx != 0U) ? 1U : 0U),
+				       sub_stream, params->ide_sid,
+				       ctx, pdev_addr);
 
 	return (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
 /*
- * Stop an IDE keyset from the mapped app shared page.
- * Retry BUSY up to the existing service limit. Return the RMM status on
- * completion, or a generic errno when the retry budget is exhausted.
+ * Stop an IDE keyset using the locked, mapped PDEV context.
+ * Validate EL0's PDEV address against its granule before passing it to the IDE library.
+ * Return a generic errno; EL2 retains pending work and collected results.
  */
 static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
 				      unsigned long kslot,
@@ -574,25 +596,58 @@ static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
 				      unsigned long arg3)
 {
 	struct service_rp_ide_op_struct *params;
+	struct dev_assign_ide_ctx *ctx;
+	unsigned long pdev_addr;
 	int rc;
-	uint32_t retry = 0;
 
 	(void)arg3;
 
 	assert(app_data->el2_shared_page != NULL);
 	params = (struct service_rp_ide_op_struct *)app_data->el2_shared_page;
+	pdev_addr = params->owner_id;
+	ctx = app_service_ide_ctx(app_data, pdev_addr);
+	if (ctx == NULL) {
+		return (uint64_t)-EINVAL;
+	}
 
-	do {
-		rc = dev_assign_ide_key_set_stop(params->ecam_addr,
-						     params->rp_id, kslot,
-						     ((is_rx != 0U) ? 1U : 0U),
-						     sub_stream,
-						     params->ide_sid);
+	rc = dev_assign_ide_key_set_stop(params->ecam_addr, params->rp_id,
+					 kslot, ((is_rx != 0U) ? 1U : 0U),
+					 sub_stream, params->ide_sid,
+					 ctx, pdev_addr);
 
-		if (rc != E_RMM_BUSY) {
-			return (uint64_t)rc;
-		}
-	} while (++retry < EL3_IFC_IDE_KM_RETRY_COUNT_MAX);
+	return (uint64_t)rmm_errno_to_generic_errno(rc);
+}
+
+/*
+ * Return the pending or saved IDE-KM result using the locked, mapped PDEV context.
+ * Validate EL0's PDEV address against its granule before passing it to the IDE library.
+ * Return a generic errno; EL2 retains pending work and collected results.
+ */
+static uint64_t app_service_rp_ide_key_set_poll(struct app_data_cfg *app_data,
+						unsigned long kslot,
+						unsigned long is_rx,
+						unsigned long sub_stream,
+						unsigned long arg3)
+{
+	int rc;
+	struct service_rp_ide_op_struct *params;
+	struct dev_assign_ide_ctx *ctx;
+	unsigned long pdev_addr;
+
+	(void)arg3;
+
+	assert(app_data->el2_shared_page != NULL);
+	params = (struct service_rp_ide_op_struct *)app_data->el2_shared_page;
+	pdev_addr = params->owner_id;
+	ctx = app_service_ide_ctx(app_data, pdev_addr);
+	if (ctx == NULL) {
+		return (uint64_t)-EINVAL;
+	}
+
+	rc = dev_assign_ide_key_set_poll(params->ecam_addr, params->rp_id,
+					 kslot, ((is_rx != 0U) ? 1U : 0U),
+					 sub_stream, params->ide_sid,
+					 ctx, pdev_addr);
 
 	return (uint64_t)rmm_errno_to_generic_errno(rc);
 }
@@ -643,6 +698,7 @@ static app_service_func service_functions[APP_SERVICE_COUNT] = {
 	[APP_SERVICE_RP_IDE_KEY_SET_STOP] = app_service_rp_ide_key_set_stop,
 	[APP_SERVICE_NS_MMIO_READ_4] = app_service_ns_mmio_read_4,
 	[APP_SERVICE_REALM_MMIO_WRITE_4] = app_service_realm_mmio_write_4,
+	[APP_SERVICE_RP_IDE_KEY_SET_POLL] = app_service_rp_ide_key_set_poll
 };
 
 uint64_t call_app_service(unsigned long service_id,
