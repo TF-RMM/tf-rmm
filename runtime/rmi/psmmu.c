@@ -530,8 +530,7 @@ void psmmu_create_l2_finish(unsigned long fid, struct smc_result *res)
 	(void)fid;
 	struct sro_smmu_ctx *ctx = sro_ctx_smmu();
 	struct smmuv3_dev *smmu;
-	unsigned long sid;
-	int ret;
+	unsigned long sid, ret;
 
 	/* Validate that this was invoked from RMI_OP_CONTINUE */
 	assert(fid == SMC_RMI_OP_CONTINUE);
@@ -542,7 +541,7 @@ void psmmu_create_l2_finish(unsigned long fid, struct smc_result *res)
 	sid = ctx->sid;
 
 	ret = smmuv3_psmmu_register_st_l2(smmu, sid, ctx->smmu_range[0].base);
-	if (ret == 0) {
+	if (ret == RMI_SUCCESS) {
 		/* Finish the command with SUCCESS */
 		res->x[0] = RMI_SUCCESS;
 		return;
@@ -552,7 +551,7 @@ void psmmu_create_l2_finish(unsigned long fid, struct smc_result *res)
 	 * The command failed, so request the host to reclaim
 	 * the donated memory and return.
 	 */
-	smmu_prepare_reclaim(SRO_RECLAIM_START, RMI_ERROR_INPUT, false, res);
+	smmu_prepare_reclaim(SRO_RECLAIM_START, ret, false, res);
 }
 
 /*
@@ -574,7 +573,6 @@ void smc_psmmu_st_l2_destroy(unsigned long psmmu_ptr, unsigned long sid,
 	struct sro_smmu_ctx *ctx;
 	uintptr_t l2tab_pa;
 	unsigned long ret;
-	int rc;
 
 	if (!is_rmi_feat_da_enabled()) {
 		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
@@ -602,10 +600,10 @@ void smc_psmmu_st_l2_destroy(unsigned long psmmu_ptr, unsigned long sid,
 		return;
 	}
 
-	rc = smmuv3_psmmu_release_st_l2(smmu, sid, &l2tab_pa);
-	if (rc != 0) {
-		res->x[0] = RMI_ERROR_INPUT;
-		sro_smmu_release(RMI_ERROR_INPUT);
+	ret = smmuv3_psmmu_release_st_l2(smmu, sid, &l2tab_pa);
+	if (ret != RMI_SUCCESS) {
+		res->x[0] = ret;
+		sro_smmu_release(ret);
 		return;
 	}
 

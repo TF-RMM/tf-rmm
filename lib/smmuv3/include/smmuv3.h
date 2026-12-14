@@ -116,7 +116,11 @@ uintptr_t smmuv3_driver_setup(struct smmu_list *plat_smmu_list,
 int smmuv3_init(uintptr_t driv_hdl, size_t hdl_sz);
 
 /*
- * Configure stage-2 translation parameters for a given TDI identifier.
+ * Configure a Stream Table Entry (STE) for the specified TDI.
+ *
+ * Derive the StreamID and select the SMMU instance using the ECAM
+ * base address and TDI identifier. Configure the corresponding STE
+ * with the supplied stage-2 translation parameters.
  *
  * Parameters:
  *   ecam_addr	- ECAM base address identifying the Root Complex.
@@ -129,18 +133,32 @@ int smmuv3_init(uintptr_t driv_hdl, size_t hdl_sz);
  *		  platform SMMU list.
  *
  * Return:
- *   0		- Success.
- *   -EINVAL	- ecam_addr, tdi_id or s2_cfg is invalid, or the STE is already valid.
- *		  In this case, no driver state or STE contents are modified.
- *   -ETIMEDOUT	- Timed out while issuing the SMMU command to write the STE.
- *   -EIO	- SMMU queue or command interface error.
+ *   RMI_SUCCESS
+ *       The STE was successfully configured.
  *
- * On -EINVAL error, no Stream Table Entry (STE) is programmed and the driver's
- * internal state remains unchanged.
+ *   RMI_ERROR_INPUT
+ *       The ECAM address, TDI identifier or derived StreamID is
+ *       invalid, or the selected PSMMU is not active.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 1
+ *       The required L2 Stream Table does not exist.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 2
+ *       The STE is already configured.
+ *
+ *   RMI_ERROR_DEVICE
+ *       SMMU configuration invalidation failed.
+ *
+ * The StreamID and SMMU instance index are returned only on success.
+ * If configuration invalidation fails, the STE configuration and
+ * L2 Stream Table refcount update are rolled back.
+ *
+ * On RMI_ERROR_INPUT or RMI_ERROR_PSMMU_ST, the STE and the driver's
+ * internal state remain unchanged.
  */
-int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
-			    struct smmu_stg2_config *s2_cfg,
-			    unsigned int *sid_ptr, unsigned int *idx_ptr);
+unsigned long smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
+					struct smmu_stg2_config *s2_cfg,
+					unsigned int *sid_ptr, unsigned int *idx_ptr);
 
 /*
  * Enable a previously configured Stream Table Entry (STE) for the given
@@ -186,25 +204,41 @@ int smmuv3_enable_ste(unsigned int smmu_idx, unsigned int sid);
 int smmuv3_disable_ste(unsigned int smmu_idx, unsigned int sid);
 
 /*
- * Release a previously allocated Stream Table Entry.
+ * Release a previously configured Stream Table Entry (STE).
+ *
+ * The STE must be disabled before it can be released. Clear the STE,
+ * decrement the L2 Stream Table refcount and invalidate the cached
+ * configuration.
  *
  * Parameters:
  *   smmu_idx	- Index of the SMMU instance.
  *   sid	- StreamID whose STE must be removed.
  *
  * Return:
- *   0		- success.
- *   -EINVAL	- invalid smmu_idx or sid, STE not allocated, or STE still valid.
- *                No driver structures are modified in this case.
- *   -ETIMEDOUT	- SMMU invalidation timeout.
- *   -EIO	- command or queue hardware error.
+ *   RMI_SUCCESS
+ *       The STE was successfully released.
  *
- * On -EINVAL error, no STEs are programmed and the driver's internal state
- * remains unchanged.
- * If there are no remaining users of the Level 1 Stream Table Descriptor,
- * it is cleared and the SMMU TLBs are invalidated.
+ *   RMI_ERROR_INPUT
+ *       The SMMU index or StreamID is invalid, or the PSMMU
+ *       is not active.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 1
+ *       The required L2 Stream Table does not exist.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 2
+ *       The L2 Stream Table contains no configured STEs,
+ *       or the specified STE is still valid.
+ *
+ *   RMI_ERROR_DEVICE
+ *       SMMU configuration invalidation failed.
+ *
+ * On RMI_ERROR_INPUT or RMI_ERROR_PSMMU_ST, the STE and the driver's
+ * internal state remain unchanged.
+ *
+ * Releasing the last STE leaves the L2 Stream Table registered
+ * until it is explicitly released.
  */
-int smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid);
+unsigned long smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid);
 
 /*
  * Perform a context-wide invalidation for all SMMUs that do not support

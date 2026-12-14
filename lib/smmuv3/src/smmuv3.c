@@ -15,6 +15,7 @@
 #include <smmuv3.h>
 #include <smmuv3_arch.h>
 #include <smmuv3_priv.h>
+#include <status.h>
 #include <utils_def.h>
 #include <xlat_tables.h>
 
@@ -1169,20 +1170,20 @@ static int change_ste(unsigned int smmu_idx, unsigned int sid, bool enable)
  * smmu->lock pins its published L2 table through the refcount update, so a
  * pending tracking transition cannot invalidate the owned struct granule.
  */
-int smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
+unsigned long smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 {
 	struct smmuv3_dev *smmu;
 	struct ste_entry *ste_ptr;
 	struct granule *g_l2tab;
 	unsigned int l1_idx;
 	uintptr_t l2tab_pa;
-	int ret;
+	unsigned long ret;
 
 	SMMU_DEBUG("%s(0x%x)\n", __func__, sid);
 
 	smmu = get_by_index(smmu_idx, sid);
 	if (smmu == NULL) {
-		return -EINVAL;
+		return RMI_ERROR_INPUT;
 	}
 
 	/* L1STD index in L1 table */
@@ -1194,7 +1195,7 @@ int smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 		SMMU_ERROR(smmu, "PSMMU not active (state=%u) for SID 0x%x\n",
 				smmu->state, sid);
 		spinlock_release(&smmu->lock);
-		return -EINVAL;
+		return RMI_ERROR_INPUT;
 	}
 
 	assert(smmu_va_is_committed(smmu->strtab_base));
@@ -1203,7 +1204,7 @@ int smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 	if (smmu->strtab_base[l1_idx] == 0UL) {
 		spinlock_release(&smmu->lock);
 		SMMU_ERROR(smmu, "STRTAB L2 for SID 0x%x not found\n", sid);
-		return -EINVAL;
+		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U);
 	}
 
 	l2tab_pa = smmu_l1std_l2tab_pa(smmu, l1_idx);
@@ -1214,7 +1215,7 @@ int smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 		granule_unlock(g_l2tab);
 		spinlock_release(&smmu->lock);
 		SMMU_ERROR(smmu, "No STEs in STRTAB L2 for SID 0x%x\n", sid);
-		return -EINVAL;
+		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
 	}
 
 	ste_ptr = sid_to_ste(smmu, sid);
@@ -1225,7 +1226,7 @@ int smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 		granule_unlock(g_l2tab);
 		spinlock_release(&smmu->lock);
 		SMMU_ERROR(smmu, "Cannot release valid STE with SID 0x%x\n", sid);
-		return -EINVAL;
+		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
 	}
 
 	/*
@@ -1240,7 +1241,8 @@ int smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 	granule_unlock(g_l2tab);
 
 	/* Invalidate configuration structure */
-	ret = inval_cached_ste(smmu, sid, true);
+	ret = (inval_cached_ste(smmu, sid, true) == 0) ?
+		RMI_SUCCESS : RMI_ERROR_DEVICE;
 	spinlock_release(&smmu->lock);
 	return ret;
 }
@@ -1261,19 +1263,23 @@ int smmuv3_disable_ste(unsigned int smmu_idx, unsigned int sid)
 
 /*
  * Configure an STE and return its SID and SMMU index on success.
- * smmu->lock pins the published L2 table through refcount update and rollback;
- * lock its struct granule directly. Return 0 or a negative error code.
+ *
+ * smmu->lock pins the published L2 table through refcount update and
+ * rollback; lock its struct granule directly.
+ *
+ * Return an RMI status code, including the Stream Table walk level
+ * for RMI_ERROR_PSMMU_ST.
  */
-int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
-			    struct smmu_stg2_config *s2_cfg,
-			    unsigned int *sid_ptr, unsigned int *idx_ptr)
+unsigned long smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
+					struct smmu_stg2_config *s2_cfg,
+					unsigned int *sid_ptr, unsigned int *idx_ptr)
 {
 	struct smmuv3_dev *smmu;
 	struct ste_entry *ste_ptr;
 	struct granule *g_l2tab;
 	unsigned int l1_idx, smmu_idx, sid;
 	uintptr_t l2tab_pa;
-	int ret;
+	unsigned long ret;
 
 	assert(s2_cfg != NULL);
 	assert(sid_ptr != NULL);
@@ -1285,12 +1291,12 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
 
 	if (rmm_el3_ifc_bdf_to_smmu(ecam_addr, tdi_id, &smmu_idx, &sid) != E_RMM_OK) {
 		ERROR("TDI id 0x%x not found\n", tdi_id);
-		return -EINVAL;
+		return RMI_ERROR_INPUT;
 	}
 
 	smmu = get_by_index(smmu_idx, sid);
 	if (smmu == NULL) {
-		return -EINVAL;
+		return RMI_ERROR_INPUT;
 	}
 
 	assert((s2_cfg->vmid < (U(1) << 8)) ||
@@ -1306,7 +1312,7 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
 		SMMU_ERROR(smmu, "PSMMU not active (state=%u) for SID 0x%x\n",
 				smmu->state, sid);
 		spinlock_release(&smmu->lock);
-		return -EINVAL;
+		return RMI_ERROR_INPUT;
 	}
 
 	assert(smmu_va_is_committed(smmu->strtab_base));
@@ -1315,7 +1321,7 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
 	if (smmu->strtab_base[l1_idx] == 0UL) {
 		spinlock_release(&smmu->lock);
 		SMMU_ERROR(smmu, "STRTAB L2 for SID 0x%x not found\n", sid);
-		return -EINVAL;
+		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U);
 	}
 
 	ste_ptr = sid_to_ste(smmu, sid);
@@ -1325,7 +1331,7 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
 	if (ste_ptr->ste[0] != 0UL) {
 		spinlock_release(&smmu->lock);
 		SMMU_ERROR(smmu, "STE for SID 0x%x already configured\n", sid);
-		return -EINVAL;
+		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
 	}
 
 	l2tab_pa = smmu_l1std_l2tab_pa(smmu, l1_idx);
@@ -1340,15 +1346,16 @@ int smmuv3_configure_stream(unsigned long ecam_addr, unsigned int tdi_id,
 	configure_ste(ste_ptr, s2_cfg);
 
 	/* Invalidate configuration structure */
-	ret = inval_cached_ste(smmu, sid, true);
-	if (ret == 0) {
+	if (inval_cached_ste(smmu, sid, true) == 0) {
 		*sid_ptr = sid;
 		*idx_ptr = smmu_idx;
+		ret = RMI_SUCCESS;
 	} else {
 		clear_ste(ste_ptr);
 
 		/* Roll back the refcount taken before writing the STE fields */
 		atomic_granule_put_release(g_l2tab);
+		ret = RMI_ERROR_DEVICE;
 	}
 
 	spinlock_release(&smmu->lock);

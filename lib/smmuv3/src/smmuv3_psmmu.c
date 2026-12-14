@@ -13,6 +13,7 @@
 #include <smmuv3_arch.h>
 #include <smmuv3_priv.h>
 #include <smmuv3_psmmu.h>
+#include <status.h>
 #include <string.h>
 #include <xlat_tables.h>
 
@@ -217,16 +218,34 @@ bool smmuv3_psmmu_validate_sid(struct smmuv3_dev *smmu, unsigned long sid)
 }
 
 /*
- * Validate a L2 Stream Table entry.
- * Must be called with smmu->lock held, which pins a published L2 table and
- * its fine metadata even while a tracking transition is pending.
+ * Validate the PSMMU state and the L1 Stream Table Descriptor.
  *
- * When l2tab_pa is NULL, validates that the entry is free (for create).
- * When l2tab_pa is non-NULL, validates that the entry exists with zero
- * configured STEs and extracts its physical address (for destroy).
+ * When l2tab_pa is NULL, verify that the L2 Stream Table does not
+ * exist, in preparation for creation.
+ *
+ * When l2tab_pa is non-NULL, verify that the L2 Stream Table exists
+ * and contains no configured STEs, and return its physical address
+ * in preparation for destruction.
+ *
+ * Return:
+ *   RMI_SUCCESS
+ *       Validation completed successfully.
+ *
+ *   RMI_ERROR_INPUT
+ *       The PSMMU is not active.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 1
+ *       The L1 Stream Table Descriptor is in an unexpected state.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 2
+ *       The L2 Stream Table contains configured STEs.
+ *
+ * The caller must hold smmu->lock, which pins the published L2
+ * Stream Table and its fine metadata even while a tracking
+ * transition is pending.
  */
-static int validate_st_l2(struct smmuv3_dev *smmu, unsigned long l1_idx,
-			  unsigned long sid, uintptr_t *l2tab_pa)
+static unsigned long validate_st_l2(struct smmuv3_dev *smmu, unsigned long l1_idx,
+				    unsigned long sid, uintptr_t *l2tab_pa)
 {
 	struct granule *g_l2tab;
 	uintptr_t pa;
@@ -234,7 +253,7 @@ static int validate_st_l2(struct smmuv3_dev *smmu, unsigned long l1_idx,
 
 	/* Check PSMMU state */
 	if (smmu->state != PSMMU_ACTIVE) {
-		return -EINVAL;
+		return RMI_ERROR_INPUT;
 	}
 
 	assert(smmu_va_is_committed(smmu->strtab_base));
@@ -248,7 +267,7 @@ static int validate_st_l2(struct smmuv3_dev *smmu, unsigned long l1_idx,
 		if (smmu->strtab_base[l1_idx] != 0UL) {
 			SMMU_ERROR(smmu, "L2 StrTab for SID 0x%lx is already created\n",
 					sid);
-			return -EINVAL;
+			return pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U);
 		}
 	} else {
 		/*
@@ -258,7 +277,7 @@ static int validate_st_l2(struct smmuv3_dev *smmu, unsigned long l1_idx,
 		if (smmu->strtab_base[l1_idx] == 0UL) {
 			SMMU_ERROR(smmu, "L2 StrTab for SID 0x%lx not found\n",
 					sid);
-			return -EINVAL;
+			return pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U);
 		}
 
 		pa = smmu_l1std_l2tab_pa(smmu, l1_idx);
@@ -272,14 +291,14 @@ static int validate_st_l2(struct smmuv3_dev *smmu, unsigned long l1_idx,
 		if (refcount != 0U) {
 			SMMU_ERROR(smmu, "L2 StrTab for SID 0x%lx has %u STEs\n",
 					sid, refcount);
-			return -EINVAL;
+			return pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
 		}
 
 		/* Extract physical address of L2 Stream Table */
 		*l2tab_pa = pa;
 	}
 
-	return 0;
+	return RMI_SUCCESS;
 }
 
 void smmuv3_psmmu_get_donated(struct smmuv3_dev *smmu, uintptr_t *range_base,
@@ -356,13 +375,13 @@ int smmuv3_psmmu_register_st_l1(struct smmuv3_dev *smmu, uintptr_t l1_st_pa)
  * Depopulation after a failed commit must succeed; only assertion-enabled
  * builds inspect that cleanup result.
  */
-int smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
-				uintptr_t l2tab_pa)
+unsigned long smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu,
+					  unsigned long sid, uintptr_t l2tab_pa)
 {
 	unsigned long l1_idx;
 	struct granule *g_l2tab;
 	uintptr_t l2tab_va;
-	int ret;
+	unsigned long ret;
 
 	assert(smmu != NULL);
 
@@ -372,7 +391,7 @@ int smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
 	spinlock_acquire(&smmu->lock);
 
 	ret = validate_st_l2(smmu, l1_idx, sid, NULL);
-	if (ret != 0) {
+	if (ret != RMI_SUCCESS) {
 		spinlock_release(&smmu->lock);
 		return ret;
 	}
@@ -381,20 +400,18 @@ int smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
 	l2tab_va = smmu_l2tab_va(smmu, l1_idx);
 
 	/* Populate and commit the reserved VA with the L2 table PA */
-	ret = smmuv3_arch_populate(l2tab_va, l2tab_pa, GRANULE_SIZE,
-				   MT_RW_DATA | MT_REALM);
-	if (ret != 0) {
+	if (smmuv3_arch_populate(l2tab_va, l2tab_pa, GRANULE_SIZE,
+				 MT_RW_DATA | MT_REALM) != 0) {
 		spinlock_release(&smmu->lock);
-		return -ENOMEM;
+		return RMI_ERROR_INPUT;
 	}
 
-	ret = smmuv3_arch_commit_clear(l2tab_va, GRANULE_SIZE);
-	if (ret != 0) {
+	if (smmuv3_arch_commit_clear(l2tab_va, GRANULE_SIZE) != 0) {
 		int cleanup_ret __unused = smmuv3_arch_depopulate(l2tab_va, GRANULE_SIZE);
 
 		assert(cleanup_ret == 0);
 		spinlock_release(&smmu->lock);
-		return -ENOMEM;
+		return RMI_ERROR_INPUT;
 	}
 
 	g_l2tab = tr_addr_to_granule(l2tab_pa);
@@ -412,8 +429,7 @@ int smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
 	dsb(ish);
 
 	/* Invalidate configuration structure */
-	ret = inval_cached_ste(smmu, sid, false);
-	if (ret != 0) {
+	if (inval_cached_ste(smmu, sid, false) != 0) {
 		/* Clear L1STD */
 		smmu->strtab_base[l1_idx] = 0UL;
 		dsb(ish);
@@ -425,7 +441,8 @@ int smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
 		/* Decommit and depopulate L2 Stream Table */
 		decommit_depopulate(l2tab_va, GRANULE_SIZE);
 		spinlock_release(&smmu->lock);
-		return ret;
+
+		return RMI_ERROR_DEVICE;
 	}
 
 	/* Increment L1 Stream Table refcount */
@@ -437,21 +454,23 @@ int smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
 	SMMU_DEBUG("L1STD[%lu] 0x%lx for SID 0x%lx: L2 table VA 0x%lx PA 0x%lx\n",
 		   l1_idx, smmu->strtab_base[l1_idx], sid,
 		   l2tab_va, l2tab_pa);
-	return ret;
+	return RMI_SUCCESS;
 }
 
 /*
  * Remove an unused L2 stream table, returning its PA through @l2tab_pa.
  * smmu->lock pins the table through removal and transition back to INTERNAL.
- * Return 0 or a negative error code.
+ *
+ * Return an RMI status code, including the Stream Table walk level
+ * for RMI_ERROR_PSMMU_ST.
  */
-int smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
-				uintptr_t *l2tab_pa)
+unsigned long smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu,
+					 unsigned long sid, uintptr_t *l2tab_pa)
 {
 	unsigned long l1_idx;
 	struct granule *g_l2tab;
 	uintptr_t l2tab_va;
-	int ret;
+	unsigned long ret;
 
 	assert(smmu != NULL);
 	assert(l2tab_pa != NULL);
@@ -462,7 +481,7 @@ int smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
 	spinlock_acquire(&smmu->lock);
 
 	ret = validate_st_l2(smmu, l1_idx, sid, l2tab_pa);
-	if (ret != 0) {
+	if (ret != RMI_SUCCESS) {
 		spinlock_release(&smmu->lock);
 		return ret;
 	}
@@ -482,7 +501,8 @@ int smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
 	decommit_depopulate(l2tab_va, GRANULE_SIZE);
 
 	/* Invalidate configuration structure */
-	ret = inval_cached_ste(smmu, sid, false);
+	ret = (inval_cached_ste(smmu, sid, false) == 0) ?
+		RMI_SUCCESS : RMI_ERROR_DEVICE;
 
 	g_l2tab = tr_addr_to_granule(*l2tab_pa);
 	granule_lock(g_l2tab, GRANULE_STATE_PSMMU_ST_L2);

@@ -743,16 +743,15 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	s2_cfg.vmid = plane_0_s2_context->vmid;
 	s2_cfg.mecid = plane_0_s2_context->mecid;
 
-	/* If the TDI is already in use, this call would fail */
-	if (smmuv3_configure_stream(pd->dev.ecam_addr,
-				   (unsigned int)vdev_params.tdi_id,
-				   &s2_cfg, &sid, &smmu_idx) != 0) {
+	/* Configure the STE and propagate any PSMMU Stream Table error */
+	rc = smmuv3_configure_stream(pd->dev.ecam_addr,
+					(unsigned int)vdev_params.tdi_id,
+					&s2_cfg, &sid, &smmu_idx);
+	if (rc != RMI_SUCCESS) {
 		int ret __unused;
 
-		/* The RD lock still protects the entry inserted above. */
 		ret = sarray_delete_vdev_map(&rd_aux->vdev_map_hnd, vd->id, NULL);
 		assert(ret == 0);
-		rc = RMI_ERROR_DEVICE;
 		goto out_unmap_rd_aux;
 	}
 
@@ -1414,8 +1413,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	assert((vdev_slot < pd->max_num_vdevs) &&
 	       (pdev_vdev_range_slot_is_active(pd, vdev_slot)));
 
-	if (smmuv3_release_ste(vd->smmu_idx, vd->sid) != 0) {
-		smc_rc = RMI_ERROR_DEVICE;
+	smc_rc = smmuv3_release_ste(vd->smmu_idx, vd->sid);
+	if (smc_rc != RMI_SUCCESS) {
 		goto out_err_input;
 	}
 

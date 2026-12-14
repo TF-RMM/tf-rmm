@@ -70,13 +70,77 @@ void smmuv3_psmmu_get_donated(struct smmuv3_dev *smmu, uintptr_t *range_base,
 void smmuv3_psmmu_unmap(struct smmuv3_dev *smmu);
 
 /*
- * These functions are called during RMI_PSMMU_ST_L2_CREATE
- * and RMI_PSMMU_ST_L2_DESTROY.
+ * Register an L2 Stream Table for the specified StreamID.
+ *
+ * Map and clear the supplied L2 Stream Table, install the corresponding
+ * Level 1 Stream Table Descriptor (L1STD), and invalidate the cached
+ * SMMU configuration.
+ *
+ * Called during RMI_PSMMU_ST_L2_CREATE.
+ *
+ * Parameters:
+ *   smmu     - Pointer to the SMMU instance.
+ *   sid      - StreamID identifying the L1 Stream Table Descriptor.
+ *   l2tab_pa - Physical address of the L2 Stream Table.
+ *
+ * Return:
+ *   RMI_SUCCESS
+ *       The L2 Stream Table was successfully registered.
+ *
+ *   RMI_ERROR_INPUT
+ *       The PSMMU is not active, or the L2 Stream Table could not
+ *       be mapped or initialized.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 1
+ *       An L2 Stream Table is already registered for the
+ *       specified StreamID.
+ *
+ *   RMI_ERROR_DEVICE
+ *       SMMU configuration invalidation failed.
+ *
+ * If configuration invalidation fails, the L1STD installation
+ * and L2 Stream Table registration are rolled back.
  */
-int smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
-				uintptr_t l2tab_pa);
-int smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu, unsigned long sid,
-				uintptr_t *l2tab_pa);
+unsigned long smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu,
+					  unsigned long sid, uintptr_t l2tab_pa);
+
+/*
+ * Release the L2 Stream Table associated with the specified StreamID.
+ *
+ * The L2 Stream Table must contain no configured STEs. Clear the
+ * corresponding Level 1 Stream Table Descriptor (L1STD), release
+ * the L2 Stream Table mapping and invalidate the cached SMMU
+ * configuration.
+ *
+ * Called during RMI_PSMMU_ST_L2_DESTROY.
+ *
+ * Parameters:
+ *   smmu     - Pointer to the SMMU instance.
+ *   sid      - StreamID identifying the L1 Stream Table Descriptor.
+ *   l2tab_pa - Pointer to return the physical address of the
+ *              released L2 Stream Table.
+ *
+ * Return:
+ *   RMI_SUCCESS
+ *       The L2 Stream Table was successfully released.
+ *
+ *   RMI_ERROR_INPUT
+ *       The PSMMU is not active.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 1
+ *       The required L2 Stream Table does not exist.
+ *
+ *   RMI_ERROR_PSMMU_ST, level 2
+ *       The L2 Stream Table still contains configured STEs.
+ *
+ *   RMI_ERROR_DEVICE
+ *       SMMU configuration invalidation failed after the Stream Table
+ *	 was modified.
+ *
+ * The returned physical address is valid on success.
+ */
+unsigned long smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu,
+					 unsigned long sid, uintptr_t *l2tab_pa);
 
 /*
  * Reset the PSMMU to post-init state (PSMMU_INACTIVE).
