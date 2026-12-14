@@ -484,7 +484,6 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	struct pdev_stream *stream;
 	uint32_t vdev_slot;
 	struct vdev_map vdev_map;
-	int ret;
 
 	if (!is_rmi_feat_da_enabled()) {
 		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
@@ -580,8 +579,7 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	rd_aux = buffer_rd_aux_granules_map(&rd->aux_granules[0], rd->num_rd_aux);
 	assert(rd_aux != NULL);
 	vdev_map.vdev = vdev_addr;
-	ret = sarray_insert_vdev_map(&rd_aux->vdev_map_hnd, vd->id, &vdev_map);
-	if (ret != 0) { /* error if vdev_id exists or no-space */
+	if (sarray_insert_vdev_map(&rd_aux->vdev_map_hnd, vd->id, &vdev_map) != 0) {
 		rc = RMI_ERROR_INPUT;
 		goto out_unmap_rd_aux;
 	}
@@ -597,6 +595,9 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	if (smmuv3_configure_stream(pd->dev.ecam_addr,
 				   (unsigned int)vdev_params.tdi_id,
 				   &s2_cfg, &sid, &smmu_idx) != 0) {
+		int ret __unused;
+
+		/* The RD lock still protects the entry inserted above. */
 		ret = sarray_delete_vdev_map(&rd_aux->vdev_map_hnd, vd->id, NULL);
 		assert(ret == 0);
 		rc = RMI_ERROR_DEVICE;
