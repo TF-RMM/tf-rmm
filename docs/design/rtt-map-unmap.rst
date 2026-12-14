@@ -53,11 +53,10 @@ Unmap commands produce output descriptors:
 - ``LIST`` copies descriptors to the NS list at ``oaddr`` and reports the
   number copied in ``x[3]``.
 
-The descriptor size field determines the RTT level for a map operation. The
-first descriptor selects the level for the whole call, and every later block
-processed in the call must use the same level. For unmap, the walk itself
-selects the level: if ``base`` is covered by a block entry, the command runs at
-that block level; otherwise it runs at page level.
+DATA, DEV and UNPROT map walk toward page level and use the level reached
+at ``base``. A descriptor describes a contiguous PA range. For example, a
+2 MiB descriptor can supply 512 consecutive 4 KiB mappings when an L3 table
+already exists. Unmap also uses the level reached at ``base``.
 
 Progress model
 ==============
@@ -173,11 +172,11 @@ Map flow
    Validate RD state, descriptor source, IPA range and PAR side
              |
              v
-   Decode first descriptor level and walk to the leaf containing base
+   Walk toward page level to find the existing leaf containing base
              |
              v
    For each entry in that leaf while IPA < top:
-       pop one descriptor and run per-block checks
+       consume output addresses and run per-entry checks
        DATA/DEV: stamp drain-pending entry and drain backing granules
                  yield via SRO if an IRQ is pending and this block has progress
        UNPROT:  write assigned_ns entry synchronously
@@ -218,8 +217,7 @@ Common validation
 
 The range map commands share a validator. It checks that the Realm is ``NEW``
 or ``ACTIVE``, that ``top`` is greater than ``base``, and that the descriptor
-source is valid. The first descriptor is decoded to get the walk level and
-block size.
+source is valid.
 
 The IPA range is then checked against the Realm IPA size and |PAR|:
 
@@ -227,17 +225,16 @@ The IPA range is then checked against the Realm IPA size and |PAR|:
 - UNPROT map requires the entire range to be outside the |PAR|.
 
 Per-block checks are done inside the walk loop because they depend on the
-current descriptor and the remaining IPA range. Each block must match the call
-level, fit before ``top``, be aligned to the block size, and fit within the PA
-width when LPA2 is disabled. DATA and DEV map also require the expected
-descriptor operation state; UNPROT map validates the resulting host NS S2TTE.
+current descriptor and the remaining IPA range. Each mapping must fit before
+``top`` and its PA must be aligned to the mapping size and fit within the
+Realm's PA width. UNPROT map also validates the resulting host NS S2TTE.
 
 Common execution
 ================
 
 After validation, the command locks the root RTT, releases the RD lock, walks
-to ``base`` at the requested level, and maps the leaf RTT with the Realm MECID.
-The loop then consumes one block descriptor per leaf slot until it reaches the
+to ``base``, and maps the leaf RTT with the Realm MECID.
+The loop then processes one leaf entry at a time until it reaches the
 end of the leaf, the requested ``top``, the descriptor list, an error, or a
 yield point.
 
@@ -494,11 +491,16 @@ DEV map
 
 DEV map consumes descriptors whose state is ``RMI_OP_MEM_DELEGATED`` and maps
 them inside the |PAR|. It also validates the VDEV granule, verifies that the
-VDEV belongs to the target RD, and snapshots the VDEV address ranges before
-walking the RTT. Every mapped block must fit entirely inside one of those VDEV
-ranges.
+VDEV belongs to the target RD, and checks the requested PA spans in the
+snapshotted input against the locked VDEV before walking the RTT. Adjacent
+VDEV ranges may cover a span. A gap returns ``RMI_ERROR_INPUT``.
 
-The leaf entry must be ``unassigned_empty`` or ``unassigned_destroyed``. The
+An existing device mapping to the requested PA counts as progress after the
+backing granule passes the MAPPED state and tracking checks. DEV map preserves
+its RIPAS, permissions and leaf reference. A different PA stops the walk at
+that entry.
+
+A new mapping requires an ``unassigned_empty`` or ``unassigned_destroyed`` leaf. The
 entry is stamped with the SRO handle and drain-pending bit, then each backing
 ``dev_granule`` is locked in DELEGATED state and transitioned to MAPPED. The
 coherency type of the first ``dev_granule`` is recorded, and every later
