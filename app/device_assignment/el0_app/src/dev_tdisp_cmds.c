@@ -224,9 +224,9 @@ out:
 }
 
 /*
- * Stop the interface and verify CONFIG_UNLOCKED using the initialized app
- * session and TDISP parameters. Return success only after both exchanges
- * succeed. Clear nonce output on every exit; only LOCK produces a nonce.
+ * Stop the named interface using the initialized app session. Return success
+ * only when a secured state query confirms CONFIG_UNLOCKED, including when
+ * STOP was rejected on an already-unlocked interface. Clear nonce output on exit.
  */
 /* cppcheck-suppress misra-c2012-8.7 */
 int dev_tdisp_stop_main(struct dev_assign_info *info)
@@ -246,7 +246,20 @@ int dev_tdisp_stop_main(struct dev_assign_info *info)
 
 	status = pci_tdisp_stop_interface(NULL, info->libspdm_ctx,
 					  &info->session_id, &tdisp_id);
-	if (status != LIBSPDM_STATUS_SUCCESS) {
+	/*
+	 * The requester reports a TDISP ERROR as INVALID_MSG_SIZE because it
+	 * is larger than STOP_INTERFACE_RSP. An already-unlocked TDI can
+	 * reject STOP, and a LOCK aborted before dispatch never negotiated
+	 * TDISP. Establish the version before querying that interface.
+	 * Only the secured state response proves unlock.
+	 */
+	if (status == LIBSPDM_STATUS_INVALID_MSG_SIZE) {
+		status = pci_tdisp_get_version(NULL, info->libspdm_ctx,
+					       &info->session_id, &tdisp_id);
+		if (status != LIBSPDM_STATUS_SUCCESS) {
+			goto out;
+		}
+	} else if (status != LIBSPDM_STATUS_SUCCESS) {
 		ERROR("%s: pci_tdisp_stop_interface failed. tdi_id = %u, status = 0x%x\n",
 			__func__, tdisp_params->tdi_id, status);
 		goto out;

@@ -80,6 +80,7 @@ rmm_build_unittest(NAME host_da_e2e_tests
                        realm_terminate_rejects_nonzero_vdev_count
                        vdev_pending_input
                        vdev_destroy_pending_lock
+                       vdev_destroy_valid_ste
                        vdev_destroy_yielded_owner
                        vdev_abort_after_lock_request
                        vdev_abort_pending_lock
@@ -105,6 +106,7 @@ set_tests_properties(
     host_da_e2e_tests::realm_terminate_rejects_nonzero_vdev_count
     host_da_e2e_tests::vdev_pending_input
     host_da_e2e_tests::vdev_destroy_pending_lock
+    host_da_e2e_tests::vdev_destroy_valid_ste
     host_da_e2e_tests::vdev_destroy_yielded_owner
     host_da_e2e_tests::vdev_abort_after_lock_request
     host_da_e2e_tests::vdev_abort_pending_lock
