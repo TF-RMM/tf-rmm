@@ -60,6 +60,10 @@ static int random_app_init(
 				  APP_INSTANCE_FLAG_PERSISTENT);
 }
 
+/*
+ * Seed this CPU's app before initialization completes. Return the app status
+ * or -EINVAL if the seed exceeds one granule or the status exceeds INT_MAX.
+ */
 static int random_app_prng_init(struct app_data_cfg *app_data,
 			 uint8_t *seed,
 			 size_t seed_len)
@@ -68,7 +72,7 @@ static int random_app_prng_init(struct app_data_cfg *app_data,
 
 	assert(!random_app_init_done[my_cpuid()]);
 	if (seed_len > GRANULE_SIZE) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 
 	app_map_shared_page(app_data);
@@ -81,23 +85,28 @@ static int random_app_prng_init(struct app_data_cfg *app_data,
 	assert(app_data->exit_flag != APP_EXIT_SVC_YIELD_FLAG);
 
 	if (ret > (unsigned long)INT_MAX) {
-		return - EINVAL;
+		return -EINVAL;
 	} else {
 		return (int)ret;
 	}
 }
 
+/*
+ * Fill buf with output_size bytes from this CPU's app and return its status.
+ * Return -EINVAL for an uninitialized app, a request larger than one granule,
+ * or a status above INT_MAX. Copy the result only on success.
+ */
 int random_app_prng_get_random(struct app_data_cfg *app_data, uint8_t *buf, size_t output_size)
 {
 	unsigned long ret;
 	unsigned int cpuid = my_cpuid();
 
 	if (!random_app_init_done[cpuid]) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 
 	if (output_size > GRANULE_SIZE) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 	SIMD_FPU_ALLOW(
 	ret = app_run(app_data, RANDOM_APP_FUNC_ID_PRNG_GET_RANDOM, output_size, 0, 0, 0));
@@ -105,7 +114,7 @@ int random_app_prng_get_random(struct app_data_cfg *app_data, uint8_t *buf, size
 	assert(app_data->exit_flag != APP_EXIT_SVC_YIELD_FLAG);
 
 	if (ret > (unsigned long)INT_MAX) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 	if (ret != 0UL) {
 		return (int)ret;
@@ -170,12 +179,13 @@ void random_app_init_prng(void)
 	random_app_init_done[cpuid] = true;
 }
 
+/* Return the current CPU's app configuration after PRNG initialization. */
 struct app_data_cfg *random_app_get_data_cfg(void)
 {
 	unsigned int cpuid = my_cpuid();
 
 	assert(random_app_init_done[cpuid]);
-	return & rmm_random_app_datas[cpuid];
+	return &rmm_random_app_datas[cpuid];
 }
 
 void random_reset_app_state(void)

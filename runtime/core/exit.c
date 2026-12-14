@@ -1098,7 +1098,8 @@ static void do_handle_plane_exit(unsigned int exit_reason,
 	handle_plane_exit_syndrome(exit, plane, exit_reason);
 }
 
-static void copy_timer_state_to_plane_exit(STRUCT_TYPE sysreg_state * sysregs,
+/* Report the exiting plane's saved physical and virtual timer registers. */
+static void copy_timer_state_to_plane_exit(STRUCT_TYPE sysreg_state *sysregs,
 					   struct rsi_plane_exit *exit)
 {
 	exit->cntp_ctl = sysregs->pp_sysregs.cntp_ctl_el0;
@@ -1107,8 +1108,9 @@ static void copy_timer_state_to_plane_exit(STRUCT_TYPE sysreg_state * sysregs,
 	exit->cntv_cval = sysregs->pp_sysregs.cntv_cval_el0;
 }
 
+/* Populate the exit GPR, timer and GIC fields from the same plane's saved state. */
 static void copy_state_to_plane_exit(struct rec_plane *plane,
-				     STRUCT_TYPE sysreg_state * sysreg,
+				     STRUCT_TYPE sysreg_state *sysreg,
 				     struct rsi_plane_exit *exit)
 {
 	for (unsigned int i = 0; i < RSI_PLANE_NR_GPRS; i++) {

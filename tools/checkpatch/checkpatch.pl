@@ -713,6 +713,7 @@ our @typeList = (
 	qr{bool},
 	qr{struct\s+$Ident},
 	qr{union\s+$Ident},
+	qr{STRUCT_TYPE\s+$Ident},	# TF-RMM struct/union selector
 	qr{enum\s+$Ident},
 	qr{${Ident}_t},
 	qr{${Ident}_handler},
