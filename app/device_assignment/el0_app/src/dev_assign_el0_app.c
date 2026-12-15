@@ -891,6 +891,42 @@ static int cache_spdm_vdm_response(struct dev_assign_info *info,
 	return rc;
 }
 
+/*
+ * Return true if FINISH and its response are exchanged inside the
+ * session, that is, unless the requester and the responder both support
+ * HANDSHAKE_IN_THE_CLEAR. Return false if the capabilities cannot be read.
+ */
+static bool spdm_handshake_is_encrypted(void *spdm_context)
+{
+	libspdm_data_parameter_t param;
+	uint32_t req_flags = 0U;
+	uint32_t rsp_flags = 0U;
+	size_t data_sz;
+
+	(void)memset(&param, 0, sizeof(param));
+
+	param.location = LIBSPDM_DATA_LOCATION_LOCAL;
+	data_sz = sizeof(req_flags);
+	if (libspdm_get_data(spdm_context, LIBSPDM_DATA_CAPABILITY_FLAGS,
+			     &param, &req_flags, &data_sz) !=
+	    LIBSPDM_STATUS_SUCCESS) {
+		return false;
+	}
+
+	param.location = LIBSPDM_DATA_LOCATION_CONNECTION;
+	data_sz = sizeof(rsp_flags);
+	if (libspdm_get_data(spdm_context, LIBSPDM_DATA_CAPABILITY_FLAGS,
+			     &param, &rsp_flags, &data_sz) !=
+	    LIBSPDM_STATUS_SUCCESS) {
+		return false;
+	}
+
+	return ((req_flags &
+		 SPDM_GET_CAPABILITIES_REQUEST_FLAGS_HANDSHAKE_IN_THE_CLEAR_CAP) == 0U) ||
+	       ((rsp_flags &
+		 SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_HANDSHAKE_IN_THE_CLEAR_CAP) == 0U);
+}
+
 static libspdm_return_t
 spdm_transport_decode_secured_message(struct dev_assign_info *info,
 				      void *spdm_context, uint32_t **session_id,
@@ -905,6 +941,7 @@ spdm_transport_decode_secured_message(struct dev_assign_info *info,
 	void *sec_msg_ctx;
 	uint8_t *sec_msg;
 	size_t sec_msg_size;
+	uint32_t sec_session_id;
 
 	/* No transport headers, set secured message and its size */
 	sec_msg = transport_message;
@@ -915,26 +952,46 @@ spdm_transport_decode_secured_message(struct dev_assign_info *info,
 
 	/*
 	 * Last message was sent inside session, get session ID from the
-	 * encrpyted message received and check against the session id in CMA
-	 * SPDM context.
+	 * encrypted message received. libspdm compares the ID returned from
+	 * here with the session ID of the request.
+	 *
+	 * Once a session is established, also check the ID against the
+	 * session id in CMA SPDM context. That one is 0 until
+	 * libspdm_start_session() returns, so it cannot be used for the
+	 * FINISH response, which is sent inside the session when the
+	 * responder does not support HANDSHAKE_IN_THE_CLEAR.
 	 */
 	sec_msg_hdr1 = (spdm_secured_message_a_data_header1_t *)sec_msg;
-	if (sec_msg_hdr1->session_id != info->session_id) {
+	sec_session_id = sec_msg_hdr1->session_id;
+	if ((sec_session_id == 0U) ||
+	    ((info->session_id != 0U) && (sec_session_id != info->session_id))) {
 		return LIBSPDM_STATUS_UNSUPPORTED_CAP;
 	}
 
 	/* Get secured message context from session id */
 	sec_msg_ctx = libspdm_get_secured_message_context_via_session_id(
-		spdm_context,  info->session_id);
+		spdm_context, sec_session_id);
 	if (sec_msg_ctx == NULL) {
 		spdm_error.error_code = SPDM_ERROR_CODE_INVALID_SESSION;
-		spdm_error.session_id = info->session_id;
+		spdm_error.session_id = sec_session_id;
 		libspdm_set_last_spdm_error_struct(spdm_context, &spdm_error);
 		return LIBSPDM_STATUS_UNSUPPORTED_CAP;
 	}
 
+	/*
+	 * Until the CMA SPDM context has the session ID, accept a message
+	 * inside a session only for the case above: the session is in its
+	 * handshake, and the handshake is not in the clear.
+	 */
+	if ((info->session_id == 0U) &&
+	    (!spdm_handshake_is_encrypted(spdm_context) ||
+	     (libspdm_secured_message_get_session_state(sec_msg_ctx) !=
+	      LIBSPDM_SESSION_STATE_HANDSHAKING))) {
+		return LIBSPDM_STATUS_UNSUPPORTED_CAP;
+	}
+
 	/* Convert secured mssage to normal message */
-	status = libspdm_decode_secured_message(sec_msg_ctx, info->session_id,
+	status = libspdm_decode_secured_message(sec_msg_ctx, sec_session_id,
 						is_request_message,
 						sec_msg_size, sec_msg,
 						message_size, message,
@@ -946,7 +1003,7 @@ spdm_transport_decode_secured_message(struct dev_assign_info *info,
 		return status;
 	}
 
-	*session_id = &info->session_id;
+	*session_id = &sec_msg_hdr1->session_id;
 
 	return LIBSPDM_STATUS_SUCCESS;
 }
