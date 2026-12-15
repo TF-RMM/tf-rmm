@@ -19,6 +19,7 @@
 void vdev_test_pdev_set_vdev_ranges(struct pdev *pd, uint32_t slot_idx,
 				    const struct rmi_address_range *addr_range,
 				    unsigned long addr_range_cnt);
+void vdev_test_pdev_quarantine_vdev_ranges(struct pdev *pd, uint32_t slot_idx);
 void vdev_test_pdev_clear_vdev_ranges(struct pdev *pd, uint32_t slot_idx);
 bool vdev_test_pdev_vdev_range_slot_is_active(const struct pdev *pd,
 					      uint32_t slot_idx);

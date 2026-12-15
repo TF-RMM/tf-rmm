@@ -121,7 +121,7 @@ struct host_vdev {
 	size_t ifc_report_len;
 };
 
-static struct host_pdev gbl_host_pdev;
+static struct host_pdev gbl_host_pdev = { .spdm_rsp_id = -1 };
 static struct host_vdev gbl_host_vdev;
 
 /* Return the singleton PDEV context; callers serialize Host DA operations. */
@@ -164,6 +164,23 @@ struct rmi_dev_comm_data *host_vdev_comm_data(struct host_vdev *vdev)
 	return vdev->dev_comm_data;
 }
 
+/* Close the Host responder connection and free the endpoint caches. */
+static void host_pdev_release_resources(struct host_pdev *dev)
+{
+	if (dev->spdm_rsp_id >= 0) {
+		(void)host_spdm_rsp_deinit(dev->spdm_rsp_id);
+		dev->spdm_rsp_id = -1;
+	}
+
+	free(dev->cert_chain);
+	dev->cert_chain = NULL;
+	dev->cert_chain_len = 0;
+
+	free(dev->vca);
+	dev->vca = NULL;
+	dev->vca_len = 0;
+}
+
 /*
  * Release Host resources when the selected RMI PDEV object is absent, either
  * because creation has not completed or teardown has finished. No RMM locks
@@ -171,6 +188,7 @@ struct rmi_dev_comm_data *host_vdev_comm_data(struct host_vdev *vdev)
  */
 void host_pdev_cleanup(struct host_pdev *dev, bool ep_pdev)
 {
+	struct smc_result result;
 	unsigned long *pdev_id;
 	void **pdev_ptr;
 
@@ -180,22 +198,8 @@ void host_pdev_cleanup(struct host_pdev *dev, bool ep_pdev)
 
 	if (ep_pdev) {
 		dev->stream_handle = 0UL;
-
-		if (dev->spdm_rsp_id >= 0) {
-			(void)host_spdm_rsp_deinit(dev->spdm_rsp_id);
-			dev->spdm_rsp_id = -1;
-		}
-
-		free(dev->cert_chain);
-		dev->cert_chain = NULL;
-		dev->cert_chain_len = 0;
-
-		free(dev->vca);
-		dev->vca = NULL;
-		dev->vca_len = 0;
+		host_pdev_release_resources(dev);
 	}
-
-	struct smc_result result;
 
 	if (*pdev_ptr != NULL) {
 		host_rmi_granule_range_undelegate(*pdev_ptr,
@@ -206,10 +210,9 @@ void host_pdev_cleanup(struct host_pdev *dev, bool ep_pdev)
 
 }
 
-void host_vdev_cleanup(struct host_vdev *dev)
+/* Free the Host copies of the VDEV measurements and interface report. */
+static void host_vdev_release_cache(struct host_vdev *dev)
 {
-	struct smc_result result;
-
 	free(dev->meas);
 	dev->meas = NULL;
 	dev->meas_len = 0;
@@ -217,6 +220,14 @@ void host_vdev_cleanup(struct host_vdev *dev)
 	free(dev->ifc_report);
 	dev->ifc_report = NULL;
 	dev->ifc_report_len = 0;
+}
+
+/* Release Host resources for an absent VDEV and undelegate any allocated granule. */
+void host_vdev_cleanup(struct host_vdev *dev)
+{
+	struct smc_result result;
+
+	host_vdev_release_cache(dev);
 
 	if (dev->vdev_ptr != NULL) {
 		host_rmi_granule_range_undelegate(dev->vdev_ptr,
@@ -225,6 +236,13 @@ void host_vdev_cleanup(struct host_vdev *dev)
 		dev->vdev_ptr = NULL;
 	}
 	dev->dev_comm_data = NULL;
+}
+
+/* Release the Host caches and responder connection at isolated test teardown. */
+void host_da_test_cleanup(void)
+{
+	host_vdev_release_cache(&gbl_host_vdev);
+	host_pdev_release_resources(&gbl_host_pdev);
 }
 
 static const char *const pdev_state_str[] = {
@@ -732,9 +750,11 @@ int host_pdev_spdm_rsp_communicate(struct host_pdev *h_pdev,
 }
 
 /*
- * Call either PDEV or VDEV communicate until the target state is reached for
- * either PDEV or VDEV. A firmware RSP_WAIT exit needs another communication
- * call with status NONE and no device response, preserving the pending work.
+ * Drive PDEV or VDEV communication to the target state and, if requested,
+ * the STREAM_WAIT exit. Return zero on completion or -1 on failure.
+ * Resume a firmware RSP_WAIT with status NONE and no device response.
+ * UNLOCK can begin in ERROR, so continue its yielded exchanges until
+ * the exit flags report completion before treating ERROR as a failure.
  */
 int host_dev_communicate(struct host_realm *realm,
 			 struct host_pdev *h_pdev,
@@ -1708,6 +1728,11 @@ int host_vdev_abort_pending_report(struct host_realm *realm, int host_vdev_id)
 	return 0;
 }
 
+/*
+ * Unlock when necessary, destroy the VDEV, then release Host buffers. ERROR
+ * permits an UNLOCK retry. Abort failed transport to unwind any yielded app.
+ * Return -1 with Host ownership intact if cleanup or destruction cannot complete.
+ */
 int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id)
 {
 	void *rd_ptr;
@@ -1716,7 +1741,6 @@ int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id)
 	struct host_pdev *h_pdev;
 	struct host_vdev *h_vdev;
 	struct smc_result result;
-	int rc;
 	unsigned char state;
 
 	assert(host_vdev_id >= 0);
@@ -1734,38 +1758,35 @@ int host_vdev_reclaim(struct host_realm *realm, int host_vdev_id)
 
 	rd_ptr = realm->rd;
 
-	rc = host_vdev_get_state(h_vdev, &state);
-	if (rc != 0) {
-		rc = -1;
-		goto out_destroy;
+	if (host_vdev_get_state(h_vdev, &state) != 0) {
+		return -1;
 	}
 
 	if ((state == RMI_VDEV_STATE_LOCKED) || (state == RMI_VDEV_STATE_STARTED) ||
 	    (state == RMI_VDEV_STATE_ERROR)) {
 		host_rmi_vdev_unlock(rd_ptr, pdev_ptr, vdev_ptr, &result);
 		if (!IS_RMI_RESULT_SUCCESS(result)) {
-			rc = -1;
+			return -1;
 		}
 
-		/* Do vdev_communicate to move to UNLOCKED state */
 		if (host_dev_communicate(realm, h_pdev, true, h_vdev,
 					 RMI_VDEV_STATE_UNLOCKED, false) != 0) {
-			INFO("VDEV unlock -> UNLOCKED failed\n");
-			rc = -1;
+			/* A failed transport may leave the app yielded in UNLOCK. */
+			host_rmi_vdev_abort(rd_ptr, pdev_ptr, vdev_ptr, &result);
+			if (host_vdev_get_state(h_vdev, &state) != 0 ||
+			    state != RMI_VDEV_STATE_UNLOCKED) {
+				return -1;
+			}
 		}
-	} else if (state > RMI_VDEV_STATE_ERROR) {
-		INFO("Unexpected VDEV state %u\n", state);
-		rc = -1;
 	}
 
-out_destroy:
 	host_rmi_vdev_destroy(rd_ptr, pdev_ptr, vdev_ptr, &result);
 	if (!IS_RMI_RESULT_SUCCESS(result)) {
-		rc = -1;
+		return -1;
 	}
 
 	host_vdev_cleanup(h_vdev);
-	return rc;
+	return 0;
 }
 
 /* Resolve an RHI object ID without relying on RMI object encodings. */

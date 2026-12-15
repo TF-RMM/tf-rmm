@@ -592,3 +592,63 @@ TEST(vdev_range_slot_tests, overwrite_replaces_existing_range)
 	CHECK_FALSE(vdev_test_pdev_vdev_ranges_overlap(&pd, &query_old, 1UL));
 	CHECK_TRUE(vdev_test_pdev_vdev_ranges_overlap(&pd, &query_new, 1UL));
 }
+
+TEST(vdev_range_slot_tests, quarantine_survives_vdev_destroy_until_pdev_stream_release)
+{
+	struct pdev pd;
+	uintptr_t page_addrs[1];
+	struct pdev_vdev_range_slot *slot;
+	struct rmi_address_range ranges[2] = {
+		{ .base = granule_addr_from_idx(10U),
+		  .top = granule_addr_from_idx(12U) },
+		{ .base = granule_addr_from_idx(20U),
+		  .top = granule_addr_from_idx(22U) }
+	};
+
+	get_contiguous_rand_granule_array(page_addrs, ARRAY_SIZE(page_addrs));
+	setup_test_pdev(&pd, page_addrs, ARRAY_SIZE(page_addrs), 1U);
+
+	vdev_test_pdev_set_vdev_ranges(&pd, 0U, ranges, ARRAY_SIZE(ranges));
+	slot = (struct pdev_vdev_range_slot *)page_addrs[0];
+	slot->stream_type[0] = RMI_PDEV_STREAM_COH;
+	vdev_test_pdev_quarantine_vdev_ranges(&pd, 0U);
+	vdev_test_pdev_clear_vdev_ranges(&pd, 0U);
+
+	CHECK_FALSE(vdev_test_pdev_vdev_range_slot_is_active(&pd, 0U));
+	CHECK_TRUE(vdev_test_pdev_vdev_ranges_overlap(&pd, &ranges[0], 1U));
+	CHECK_TRUE(vdev_test_pdev_vdev_ranges_overlap(&pd, &ranges[1], 1U));
+	CHECK_EQUAL(PDEV_VDEV_SLOT_INVALID, vdev_test_pdev_find_free_vdev_slot(&pd));
+
+	pdev_release_vdev_ranges(&pd, RMI_PDEV_STREAM_COH);
+	CHECK_FALSE(vdev_test_pdev_vdev_ranges_overlap(&pd, &ranges[0], 1U));
+	CHECK_TRUE(vdev_test_pdev_vdev_ranges_overlap(&pd, &ranges[1], 1U));
+	CHECK_EQUAL(PDEV_VDEV_SLOT_INVALID, vdev_test_pdev_find_free_vdev_slot(&pd));
+
+	pdev_release_vdev_ranges(&pd, RMI_PDEV_STREAM_NCOH);
+	CHECK_FALSE(vdev_test_pdev_vdev_ranges_overlap(&pd, &ranges[1], 1U));
+	CHECK_EQUAL(0U, vdev_test_pdev_find_free_vdev_slot(&pd));
+}
+
+TEST(vdev_range_slot_tests, pdev_stream_release_preserves_live_vdev_allocation)
+{
+	struct pdev pd;
+	uintptr_t page_addrs[1];
+	struct rmi_address_range range = {
+		.base = granule_addr_from_idx(10U),
+		.top = granule_addr_from_idx(12U)
+	};
+
+	get_contiguous_rand_granule_array(page_addrs, ARRAY_SIZE(page_addrs));
+	setup_test_pdev(&pd, page_addrs, ARRAY_SIZE(page_addrs), 1U);
+
+	vdev_test_pdev_set_vdev_ranges(&pd, 0U, &range, 1U);
+	pdev_release_vdev_ranges(&pd, RMI_PDEV_STREAM_NCOH);
+
+	CHECK_TRUE(vdev_test_pdev_vdev_range_slot_is_active(&pd, 0U));
+	CHECK_TRUE(vdev_test_pdev_vdev_ranges_overlap(&pd, &range, 1U));
+
+	vdev_test_pdev_quarantine_vdev_ranges(&pd, 0U);
+	vdev_test_pdev_clear_vdev_ranges(&pd, 0U);
+	CHECK_FALSE(vdev_test_pdev_vdev_ranges_overlap(&pd, &range, 1U));
+	CHECK_EQUAL(0U, vdev_test_pdev_find_free_vdev_slot(&pd));
+}

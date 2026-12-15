@@ -98,6 +98,9 @@ int host_pdev_stream_disconnect(struct host_pdev *pdev);
 void host_pdev_cleanup(struct host_pdev *pdev, bool endpoint);
 void host_vdev_cleanup(struct host_vdev *dev);
 
+/* Release Host caches and the responder connection before the test exits. */
+void host_da_test_cleanup(void);
+
 /*
  * Drive PDEV/VDEV communication until the requested state and exit condition.
  * A VDEV requires a Realm context; a PDEV uses endpoint to select its object.

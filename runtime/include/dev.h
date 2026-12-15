@@ -178,6 +178,7 @@ unsigned long dev_communicate(struct pdev *pd, struct vdev *vd,
 			      struct granule *g_vdev,
 			      unsigned long dev_comm_data_addr);
 int dev_abort_app_if_owner(struct pdev *pd, struct granule *owner);
+void pdev_release_vdev_ranges(struct pdev *pd, unsigned char stream_type);
 struct pdev_stream *pdev_stream_granules_lock_map(struct granule *g_streams,
 						  unsigned char stream_type);
 struct pdev_stream (*pdev_streams_granules_lock_map(struct granule *g_streams))

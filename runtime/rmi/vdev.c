@@ -180,7 +180,7 @@ static bool pdev_vdev_ranges_on_a_page_overlap(const struct pdev *pd,
 	for (size_t i = 0U; i < slot_count; ++i) {
 		const struct pdev_vdev_range_slot *slot = &slots[i];
 
-		if (!slot->active) {
+		if (!slot->active && !slot->quarantined) {
 			continue;
 		}
 
@@ -198,10 +198,9 @@ static bool pdev_vdev_ranges_on_a_page_overlap(const struct pdev *pd,
 
 /*
  * Check whether the address range specified by a VDEV_CREATE overlaps the
- * address range of any existing VDEV of this PDEV.
+ * address range of any existing VDEV of this PDEV or a quarantined PA range.
  * Note that the VDEV state is not considered when checking overlap, which means
- * VDEVs in error state are checked as well. The ranges of a VDEV are only
- * cleared from PDEV in case of VDEV_DESTROY.
+ * VDEVs in error state are checked as well.
  */
 static bool pdev_vdev_ranges_overlap(const struct pdev *pd,
 				     const struct rmi_address_range *addr_range,
@@ -221,6 +220,7 @@ static bool pdev_vdev_ranges_overlap(const struct pdev *pd,
 	return false;
 }
 
+/* Return the index of an unused range slot with the PDEV granule lock held. */
 static uint32_t pdev_find_free_vdev_slot(const struct pdev *pd)
 {
 	const size_t page_count = pdev_vdev_ranges_allocated_page_count(pd);
@@ -234,7 +234,7 @@ static uint32_t pdev_find_free_vdev_slot(const struct pdev *pd)
 		assert(slots != NULL);
 
 		for (size_t i = 0U; i < slot_count; ++i) {
-			if (!slots[i].active) {
+			if (!slots[i].active && !slots[i].quarantined) {
 				buffer_unmap(slots);
 				return (uint32_t)((page_idx * VDEV_RANGE_SLOTS_PER_GRANULE) + i);
 			}
@@ -246,9 +246,14 @@ static uint32_t pdev_find_free_vdev_slot(const struct pdev *pd)
 	return PDEV_VDEV_SLOT_INVALID;
 }
 
+/*
+ * Store the VDEV PA ranges and their PDEV stream types in a free slot.
+ * The caller holds the PDEV granule lock.
+ */
 static void pdev_set_vdev_ranges(struct pdev *pd, uint32_t slot_idx,
 				 const struct rmi_address_range *addr_range,
-				 unsigned long addr_range_cnt)
+				 unsigned long addr_range_cnt,
+				 const unsigned char *stream_type)
 {
 	struct pdev_vdev_range_slot *slots;
 	struct pdev_vdev_range_slot *slot;
@@ -257,26 +262,90 @@ static void pdev_set_vdev_ranges(struct pdev *pd, uint32_t slot_idx,
 	assert(addr_range_cnt <= RMI_VDEV_PARAMS_ADDR_RANGE_MAX);
 
 	slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
-	slot->num_addr_range = addr_range_cnt;
+	slot->num_addr_range = (uint32_t)addr_range_cnt;
 	slot->active = true;
 	(void)memcpy(slot->addr_range, addr_range,
 		     addr_range_cnt * sizeof(addr_range[0]));
+	(void)memcpy(slot->stream_type, stream_type, addr_range_cnt);
 	buffer_unmap(slots);
 }
 
+/*
+ * Keep only quarantined PA ranges whose PDEV streams still exist.
+ * The caller holds the PDEV granule lock and has mapped the slot.
+ */
+static void pdev_vdev_range_slot_remove_released(struct pdev_vdev_range_slot *slot)
+{
+	uint32_t count = 0U;
+
+	assert(!slot->active);
+	if (slot->quarantined) {
+		for (uint32_t i = 0U; i < slot->num_addr_range; ++i) {
+			if (slot->stream_type[i] != RMI_PDEV_STREAM_TYPE_COUNT) {
+				slot->addr_range[count] = slot->addr_range[i];
+				slot->stream_type[count] = slot->stream_type[i];
+				count++;
+			}
+		}
+	}
+
+	if (count == 0U) {
+		(void)memset(slot, 0, sizeof(*slot));
+	} else {
+		slot->num_addr_range = count;
+	}
+}
+
+/* Release the VDEV allocation with the PDEV granule lock held. */
 static void pdev_clear_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
 {
 	struct pdev_vdev_range_slot *slots;
-	struct pdev_vdev_range_slot *slot;
+	struct pdev_vdev_range_slot *slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
 
-	assert(slot_idx < pd->max_num_vdevs);
-
-	slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
 	slot->active = false;
-	slot->num_addr_range = 0U;
-	(void)memset(slot->addr_range, 0, sizeof(slot->addr_range));
-	/* coverity[uninit_use_in_call:SUPPRESS] */
+	pdev_vdev_range_slot_remove_released(slot);
 	buffer_unmap(slots);
+}
+
+/* Mark the VDEV PA ranges as quarantined with the PDEV granule lock held. */
+static void pdev_quarantine_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
+{
+	struct pdev_vdev_range_slot *slots;
+	struct pdev_vdev_range_slot *slot = pdev_vdev_range_slot_map(pd, slot_idx, &slots);
+
+	assert(slot->active);
+	slot->quarantined = true;
+	buffer_unmap(slots);
+}
+
+/*
+ * Remove the association with a released PDEV stream. Keep the PA ranges of
+ * each live VDEV allocated until RMI_VDEV_DESTROY. The caller holds the
+ * granule lock of the PDEV that owns the range slots and the PDEV stream.
+ */
+void pdev_release_vdev_ranges(struct pdev *pd, unsigned char stream_type)
+{
+	const size_t page_count = pdev_vdev_ranges_allocated_page_count(pd);
+
+	for (size_t page_idx = 0U; page_idx < page_count; ++page_idx) {
+		const size_t slot_count = pdev_vdev_ranges_count_on_page(pd, page_idx);
+		struct pdev_vdev_range_slot *slots = pdev_vdev_ranges_map_page(pd, page_idx);
+
+		assert(slots != NULL);
+		for (size_t i = 0U; i < slot_count; ++i) {
+			struct pdev_vdev_range_slot *slot = &slots[i];
+
+			for (uint32_t j = 0U; j < slot->num_addr_range; ++j) {
+				if (slot->stream_type[j] == stream_type) {
+					slot->stream_type[j] = RMI_PDEV_STREAM_TYPE_COUNT;
+				}
+			}
+			if (!slot->active && slot->quarantined) {
+				pdev_vdev_range_slot_remove_released(slot);
+			}
+		}
+		buffer_unmap(slots);
+	}
 }
 
 static bool pdev_vdev_range_slot_is_active(const struct pdev *pd, uint32_t slot_idx)
@@ -302,7 +371,16 @@ void vdev_test_pdev_set_vdev_ranges(struct pdev *pd, uint32_t slot_idx,
 				    const struct rmi_address_range *addr_range,
 				    unsigned long addr_range_cnt)
 {
-	pdev_set_vdev_ranges(pd, slot_idx, addr_range, addr_range_cnt);
+	unsigned char stream_type[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
+
+	(void)memset(stream_type, RMI_PDEV_STREAM_NCOH, sizeof(stream_type));
+
+	pdev_set_vdev_ranges(pd, slot_idx, addr_range, addr_range_cnt, stream_type);
+}
+
+void vdev_test_pdev_quarantine_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
+{
+	pdev_quarantine_vdev_ranges(pd, slot_idx);
 }
 
 void vdev_test_pdev_clear_vdev_ranges(struct pdev *pd, uint32_t slot_idx)
@@ -405,7 +483,8 @@ static bool vdev_range_within_pdev_stream(const struct rmi_address_range *range,
 	return false;
 }
 
-static bool vdev_addr_range_in_pdev_streams(
+/* Return the type of the PDEV stream that covers this PA range. */
+static unsigned char vdev_addr_range_pdev_stream_type(
 	const struct rmi_address_range *range,
 	struct pdev_stream (*streams)[RMI_PDEV_STREAM_TYPE_COUNT])
 {
@@ -413,27 +492,34 @@ static bool vdev_addr_range_in_pdev_streams(
 
 	if ((*streams)[RMI_PDEV_STREAM_NCOH].taken &&
 	    vdev_range_within_pdev_stream(range, &(*streams)[RMI_PDEV_STREAM_NCOH])) {
-		return true;
+		return RMI_PDEV_STREAM_NCOH;
 	}
 
 	if ((*streams)[RMI_PDEV_STREAM_COH].taken &&
 	    vdev_range_within_pdev_stream(range, &(*streams)[RMI_PDEV_STREAM_COH])) {
-		return true;
+		return RMI_PDEV_STREAM_COH;
 	}
 
-	return false;
+	return RMI_PDEV_STREAM_TYPE_COUNT;
 }
 
+/*
+ * Record the PDEV stream type for each VDEV PA range. Return false if a PA
+ * range has no covering PDEV stream. The caller keeps the PDEV stream data
+ * stable and supplies space for num_addr_range types.
+ */
 static bool vdev_addr_ranges_in_pdev_streams(
 	struct pdev_stream (*streams)[RMI_PDEV_STREAM_TYPE_COUNT],
 	const struct rmi_address_range *addr_range,
-	unsigned long num_addr_range)
+	unsigned long num_addr_range,
+	unsigned char *stream_type)
 {
-	assert(num_addr_range <= 8U);
+	assert(num_addr_range <= RMI_VDEV_PARAMS_ADDR_RANGE_MAX);
 	assert(streams != NULL);
 
 	for (size_t i = 0; i < num_addr_range; ++i) {
-		if (!vdev_addr_range_in_pdev_streams(&addr_range[i], streams)) {
+		stream_type[i] = vdev_addr_range_pdev_stream_type(&addr_range[i], streams);
+		if (stream_type[i] == RMI_PDEV_STREAM_TYPE_COUNT) {
 			return false;
 		}
 	}
@@ -450,13 +536,78 @@ bool vdev_test_addr_ranges_in_pdev_streams(
 	const struct rmi_address_range *addr_range,
 	unsigned long num_addr_range)
 {
-	return vdev_addr_ranges_in_pdev_streams(streams, addr_range, num_addr_range);
+	unsigned char stream_type[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
+
+	return vdev_addr_ranges_in_pdev_streams(streams, addr_range, num_addr_range,
+					      stream_type);
+}
+
+/*
+ * Validate the DA feature gate and the common object PAs before any lookup.
+ * Return RMI_ERROR_NOT_SUPPORTED before address errors when DA is unavailable;
+ * callers validate any additional parameter or communication buffer PA.
+ */
+static unsigned long vdev_validate_addrs(unsigned long rd_addr,
+					 unsigned long pdev_addr,
+					 unsigned long vdev_addr)
+{
+	if (!is_rmi_feat_da_enabled()) {
+		return RMI_ERROR_NOT_SUPPORTED;
+	}
+	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
+	    !GRANULE_ALIGNED(vdev_addr)) {
+		return RMI_ERROR_INPUT;
+	}
+	return RMI_SUCCESS;
+}
+
+/*
+ * Validate the common RMI inputs, then lock RD, PDEV and VDEV in type order.
+ * No object lock may be held on entry. Return the validation or tracking
+ * error with no locks held, or RMI_SUCCESS with all output granules locked.
+ */
+static unsigned long vdev_lock_granules(unsigned long rd_addr,
+					unsigned long pdev_addr,
+					unsigned long vdev_addr,
+					struct granule **g_rd,
+					struct granule **g_pdev,
+					struct granule **g_vdev)
+{
+	unsigned long ret;
+
+	ret = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	return tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, g_rd,
+					      pdev_addr, GRANULE_STATE_PDEV, g_pdev,
+					      vdev_addr, GRANULE_STATE_VDEV, g_vdev);
+}
+
+/*
+ * Check parent identity under the VDEV lock, which pins both parents.
+ * Return RMI_ERROR_INPUT for a different RD, RMI_ERROR_DEVICE for a different
+ * PDEV, or RMI_SUCCESS. Handlers preserve these distinct ownership errors.
+ */
+static unsigned long vdev_check_ownership(const struct vdev *vd,
+					 unsigned long rd_addr,
+					 unsigned long pdev_addr)
+{
+	if (tr_granule_addr(vd->g_rd) != rd_addr) {
+		return RMI_ERROR_INPUT;
+	}
+	if (tr_granule_addr(vd->g_pdev) != pdev_addr) {
+		return RMI_ERROR_DEVICE;
+	}
+	return RMI_SUCCESS;
 }
 
 /*
  * Create a VDEV and return its RMI status in res->x[0].
  * The RD lock protects the map until stream configuration commits creation;
  * remove the temporary map entry if configuration fails.
+ * Validate object and parameter PAs before locking RD, PDEV and the delegated
+ * VDEV granule in type order. Return the RMI status in res with locks released.
  *
  * rd_addr		- PA of RD
  * pdev_addr		- PA of the PDEV
@@ -483,16 +634,17 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	struct pdev_stream (*streams)[RMI_PDEV_STREAM_TYPE_COUNT];
 	struct pdev_stream *stream;
 	uint32_t vdev_slot;
+	unsigned char stream_type[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
 	struct vdev_map vdev_map;
 	int ret;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
+	rc = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (rc != RMI_SUCCESS) {
+		res->x[0] = rc;
 		return;
 	}
 
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr) || !GRANULE_ALIGNED(vdev_params_addr)) {
+	if (!GRANULE_ALIGNED(vdev_params_addr)) {
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
@@ -562,7 +714,7 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	}
 
 	if (!vdev_addr_ranges_in_pdev_streams(streams, vdev_params.addr_range,
-					      vdev_params.num_addr_range)) {
+					      vdev_params.num_addr_range, stream_type)) {
 		rc = RMI_ERROR_INPUT;
 		goto out_unmap_stream;
 	}
@@ -626,7 +778,7 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 
 	/* Update PDEV */
 	pdev_set_vdev_ranges(pd, vdev_slot, vdev_params.addr_range,
-			     vdev_params.num_addr_range);
+			     vdev_params.num_addr_range, stream_type);
 	pd->num_vdevs++;
 
 out_unmap_rd_aux:
@@ -669,6 +821,90 @@ static unsigned long vdev_check_parent(unsigned long addr, unsigned char state)
 }
 
 /*
+ * Validate the common RMI inputs and find a VDEV needing only its own lock.
+ * No object lock may be held on entry. Validate parent states without
+ * retaining their locks before locking VDEV, then check parent identity.
+ * On success return a locked granule and mapped VDEV through the outputs;
+ * on any lookup or ownership error retain no lock or buffer mapping.
+ */
+static unsigned long vdev_lock_map(unsigned long rd_addr,
+				   unsigned long pdev_addr,
+				   unsigned long vdev_addr,
+				   struct granule **g_vdev,
+				   struct vdev **vd)
+{
+	struct granule *g;
+	struct vdev *vdev;
+	unsigned long ret;
+
+	ret = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	ret = vdev_check_parent(rd_addr, GRANULE_STATE_RD);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	ret = vdev_check_parent(pdev_addr, GRANULE_STATE_PDEV);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	ret = tr_find_lock_granule(vdev_addr, GRANULE_SIZE, GRANULE_STATE_VDEV, &g);
+	if (ret != RMI_SUCCESS) {
+		return ret;
+	}
+	vdev = buffer_granule_map(g, SLOT_VDEV);
+	assert(vdev != NULL);
+
+	ret = vdev_check_ownership(vdev, rd_addr, pdev_addr);
+	if (ret != RMI_SUCCESS) {
+		buffer_unmap(vdev);
+		granule_unlock(g);
+		return ret;
+	}
+	*g_vdev = g;
+	*vd = vdev;
+	return RMI_SUCCESS;
+}
+
+/*
+ * Check for device mappings under the VDEV lock. Return an RMI error and the
+ * first mapped or uncheckable PA through addr, or success with addr zero.
+ * The caller must not queue UNLOCK while mappings remain.
+ */
+static unsigned long vdev_check_unmapped(const struct vdev *vd, unsigned long *addr)
+{
+	*addr = 0UL;
+	for (unsigned long i = 0U; i < vd->num_addr_range; i++) {
+		for (unsigned long pa = vd->addr_range[i].base;
+		     pa < vd->addr_range[i].top; pa += GRANULE_SIZE) {
+			struct dev_granule *g;
+			enum dev_coh_type type;
+			unsigned long tracking_size;
+			unsigned long ret;
+
+			/*
+			 * Also detect coarse mappings at an interior PA.
+			 * TODO: Check state and extent under one region read lock,
+			 * then skip unmapped units, capped at the VDEV range's top.
+			 */
+			ret = tr_find_lock_active_dev_granule(pa, DEV_GRANULE_STATE_MAPPED,
+							    &g, &type, &tracking_size);
+			if (ret == RMI_SUCCESS) {
+				dev_granule_unlock(g);
+				*addr = pa;
+				return RMI_ERROR_GRANULE;
+			}
+			if (ret != RMI_ERROR_INPUT) {
+				*addr = pa;
+				return ret;
+			}
+		}
+	}
+	return RMI_SUCCESS;
+}
+
+/*
  * smc_vdev_lock
  *
  * Validate parent states under their locks, then release those locks before
@@ -687,46 +923,13 @@ void smc_vdev_lock(unsigned long rd_addr, unsigned long pdev_addr,
 	unsigned long rmi_rc;
 	struct dev_tdisp_params *tdisp_params;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	rmi_rc = vdev_check_parent(rd_addr, GRANULE_STATE_RD);
+	rmi_rc = vdev_lock_map(rd_addr, pdev_addr, vdev_addr, &g_vdev, &vdev);
 	if (rmi_rc != RMI_SUCCESS) {
 		res->x[0] = rmi_rc;
 		return;
 	}
 
-	rmi_rc = vdev_check_parent(pdev_addr, GRANULE_STATE_PDEV);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	rmi_rc = tr_find_lock_granule(vdev_addr, GRANULE_SIZE,
-				      GRANULE_STATE_VDEV, &g_vdev);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	vdev = buffer_granule_map(g_vdev, SLOT_VDEV);
-	assert(vdev != NULL);
-
-	if (tr_granule_addr(vdev->g_rd) != rd_addr) {
-		rmi_rc = RMI_ERROR_INPUT;
-		goto out;
-	}
-
-	if ((tr_granule_addr(vdev->g_pdev) != pdev_addr) ||
-	    (vdev->rmi_state != RMI_VDEV_STATE_UNLOCKED) ||
+	if ((vdev->rmi_state != RMI_VDEV_STATE_UNLOCKED) ||
 	    (vdev->comm_state != DEV_COMM_IDLE)) {
 		rmi_rc = RMI_ERROR_DEVICE;
 		goto out;
@@ -771,46 +974,13 @@ void smc_vdev_start(unsigned long rd_addr, unsigned long pdev_addr,
 	unsigned long rmi_rc;
 	struct dev_tdisp_params *tdisp_params;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	rmi_rc = vdev_check_parent(rd_addr, GRANULE_STATE_RD);
+	rmi_rc = vdev_lock_map(rd_addr, pdev_addr, vdev_addr, &g_vdev, &vdev);
 	if (rmi_rc != RMI_SUCCESS) {
 		res->x[0] = rmi_rc;
 		return;
 	}
 
-	rmi_rc = vdev_check_parent(pdev_addr, GRANULE_STATE_PDEV);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	rmi_rc = tr_find_lock_granule(vdev_addr, GRANULE_SIZE,
-				      GRANULE_STATE_VDEV, &g_vdev);
-	if (rmi_rc != RMI_SUCCESS) {
-		res->x[0] = rmi_rc;
-		return;
-	}
-
-	vdev = buffer_granule_map(g_vdev, SLOT_VDEV);
-	assert(vdev != NULL);
-
-	if (tr_granule_addr(vdev->g_rd) != rd_addr) {
-		rmi_rc = RMI_ERROR_INPUT;
-		goto out;
-	}
-
-	if ((tr_granule_addr(vdev->g_pdev) != pdev_addr) ||
-	    (vdev->rmi_state != RMI_VDEV_STATE_LOCKED) ||
+	if ((vdev->rmi_state != RMI_VDEV_STATE_LOCKED) ||
 	    (vdev->comm_state != DEV_COMM_IDLE)) {
 		rmi_rc = RMI_ERROR_DEVICE;
 		goto out;
@@ -853,7 +1023,8 @@ static bool vdev_seq_increment(uint64_t *seq)
  * Lock RD, PDEV and VDEV in type order and retain their locks while running
  * device communication and updating VDEV freshness. Report the RMI result
  * through @res after releasing all locks, including RMI_BUSY when another
- * device operation owns the yielded DA app.
+ * device operation owns the yielded DA app. On a fatal error in TDISP unlock
+ * communication, quarantine the VDEV PA ranges before setting VDEV_UNLOCKED.
  *
  * rd_addr		- PA of the RD
  * pdev_addr		- PA of the PDEV
@@ -874,13 +1045,13 @@ void smc_vdev_communicate(unsigned long rd_addr,
 	struct vdev *vd = NULL;
 	unsigned long rmi_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
+	rmi_rc = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (rmi_rc != RMI_SUCCESS) {
+		res->x[0] = rmi_rc;
 		return;
 	}
 
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr) || !GRANULE_ALIGNED(dev_comm_data_addr)) {
+	if (!GRANULE_ALIGNED(dev_comm_data_addr)) {
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
@@ -904,13 +1075,8 @@ void smc_vdev_communicate(unsigned long rd_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (tr_granule_addr(vd->g_rd) != rd_addr) {
-		rmi_rc = RMI_ERROR_INPUT;
-		goto out;
-	}
-
-	if (vd->g_pdev != g_pdev) {
-		rmi_rc = RMI_ERROR_DEVICE;
+	rmi_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (rmi_rc != RMI_SUCCESS) {
 		goto out;
 	}
 
@@ -1001,8 +1167,14 @@ void smc_vdev_communicate(unsigned long rd_addr,
 		}
 		vd->op = VDEV_OP_NONE;
 	} else if (vd->comm_state == DEV_COMM_ERROR) {
-		vd->rmi_state = RMI_VDEV_STATE_ERROR;
+		if (vd->op == VDEV_OP_UNLOCK) {
+			pdev_quarantine_vdev_ranges(pd, vd->pdev_slot);
+			vd->rmi_state = RMI_VDEV_STATE_UNLOCKED;
+		} else {
+			vd->rmi_state = RMI_VDEV_STATE_ERROR;
+		}
 		vd->comm_state = DEV_COMM_IDLE;
+		vd->op = VDEV_OP_NONE;
 	}
 
 out:
@@ -1077,6 +1249,10 @@ out_err_input:
  * acquiring the operation locks. The locked VDEV pins the parents used for
  * identity checks. Unwind the shared DA app only if this VDEV owns its yielded
  * operation. Report the RMI result through @res with all locks released.
+ * Aborting communication does not prove that the device stopped or cleared
+ * Realm secrets. An aborted TDISP unlock request leaves the VDEV in VDEV_ERROR.
+ * Leave DMA state unchanged; RMI_VDEV_UNLOCK disables DMA before queuing
+ * device cleanup.
  *
  * rd_addr	- PA of RD
  * pdev_addr	- PA of the PDEV
@@ -1094,15 +1270,9 @@ void smc_vdev_abort(unsigned long rd_addr,
 	struct pdev *pd;
 	struct vdev *vd;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if ((!GRANULE_ALIGNED(rd_addr)) ||
-	    (!GRANULE_ALIGNED(pdev_addr)) ||
-	    (!GRANULE_ALIGNED(vdev_addr))) {
-		res->x[0] = RMI_ERROR_INPUT;
+	smc_rc = vdev_validate_addrs(rd_addr, pdev_addr, vdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
+		res->x[0] = smc_rc;
 		return;
 	}
 
@@ -1131,17 +1301,12 @@ void smc_vdev_abort(unsigned long rd_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
+		goto out_vdev_buf_unmap;
+	}
+
 	if (vd->comm_state == DEV_COMM_IDLE) {
-		smc_rc = RMI_ERROR_DEVICE;
-		goto out_vdev_buf_unmap;
-	}
-
-	if (tr_granule_addr(vd->g_rd) != rd_addr) {
-		smc_rc = RMI_ERROR_INPUT;
-		goto out_vdev_buf_unmap;
-	}
-
-	if (vd->g_pdev != g_pdev) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_vdev_buf_unmap;
 	}
@@ -1159,6 +1324,7 @@ void smc_vdev_abort(unsigned long rd_addr,
 		vd->rmi_state = RMI_VDEV_STATE_ERROR;
 	}
 	vd->comm_state = DEV_COMM_IDLE;
+	vd->op = VDEV_OP_NONE;
 	smc_rc = RMI_SUCCESS;
 
 out_vdev_buf_unmap:
@@ -1176,8 +1342,9 @@ out_vdev_buf_unmap:
  * Destroy an unlocked VDEV which does not own a pending DA app operation,
  * including one whose communication is pending. The caller supplies the RD
  * and PDEV that own this VDEV; all three are locked while checking state and
- * app ownership and releasing resources. Return the RMI result via res,
- * with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
+ * app ownership, disabling DMA and releasing resources. Return the RMI result
+ * via res, with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
+ * Keep quarantined PA ranges until their PDEV streams are released.
  *
  * rd_addr	- PA of RD
  * pdev_addr	- PA of the PDEV
@@ -1197,20 +1364,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	uint32_t vdev_slot;
 	int ret __unused;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		return;
@@ -1225,13 +1380,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if ((vd->g_rd != g_rd)) {
-		smc_rc = RMI_ERROR_INPUT;
-		goto out_err_input;
-	}
-
-	if (vd->g_pdev != g_pdev) {
-		smc_rc = RMI_ERROR_DEVICE;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
 		goto out_err_input;
 	}
 
@@ -1249,11 +1399,17 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	}
 
 	/*
-	 * The VDEV state machine enforces DMA-off before reaching a destroyable
-	 * state. In particular, smc_vdev_unlock() disables the STE before the
-	 * VDEV can transition to RMI_VDEV_STATE_UNLOCKED.
+	 * The Realm can re-enable DMA while UNLOCK communication is pending
+	 * and the VDEV is still STARTED. Disable DMA under the VDEV lock
+	 * before releasing the STE.
 	 */
-	assert(vd->dma_state == RMI_VDEV_DMA_DISABLED);
+	if (vd->dma_state == RMI_VDEV_DMA_ENABLED) {
+		if (smmuv3_disable_ste(vd->smmu_idx, vd->sid) != 0) {
+			smc_rc = RMI_ERROR_DEVICE;
+			goto out_err_input;
+		}
+		vd->dma_state = RMI_VDEV_DMA_DISABLED;
+	}
 
 	vdev_slot = vd->pdev_slot;
 	assert((vdev_slot < pd->max_num_vdevs) &&
@@ -1277,13 +1433,7 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	rd_vdev_refcount_dec(rd);
 
 	/* Update PDEV. */
-	/*
-	 * The ranges of a VDEV are only cleared from a pdev on VDEV_DESTROY.
-	 * This is true for VDEVS that are in error state, regardless whether
-	 * they got into error state because of a failed VDEV_COMMUNICATE or a
-	 * VDEV_ABORT. To destroy a VDEV in error state, VDEV_UNLOCK must be
-	 * called on it before VDEV_DESTROY.
-	 */
+	/* Release the VDEV PA range allocation after releasing the STE. */
 	pdev_clear_vdev_ranges(pd, vdev_slot);
 	pd->num_vdevs -= 1U;
 
@@ -1338,12 +1488,13 @@ static unsigned long validate_vdev_get_measurements_params(
 }
 
 /*
- * Queue measurements for an idle VDEV independently of PDEV communication.
- * rd_addr, pdev_addr and vdev_addr are PAs of the owning RD, PDEV and VDEV;
- * params_addr is the PA of Non-secure measurement parameters. The handler
- * validates and locks all three objects before checking VDEV ownership and
- * communication state. Return the RMI status in res->x[0], with success
- * leaving the measurement operation pending for VDEV_COMMUNICATE.
+ * Queue device measurements for the VDEV owned by the supplied RD and PDEV.
+ * All address parameters are granule-aligned PAs; params_addr holds the
+ * Non-secure measurement parameters. Validate ownership and require idle
+ * VDEV communication under the RD, PDEV and VDEV granule locks before queuing.
+ * Shared DA app contention is handled by VDEV_COMMUNICATE. Return the RMI
+ * status in res->x[0] with all locks released. Busy VDEV communication returns
+ * RMI_ERROR_DEVICE without changing the existing operation.
  */
 void smc_vdev_get_measurements(unsigned long rd_addr, unsigned long pdev_addr,
 			       unsigned long vdev_addr, unsigned long params_addr,
@@ -1358,20 +1509,8 @@ void smc_vdev_get_measurements(unsigned long rd_addr, unsigned long pdev_addr,
 
 	unsigned long smc_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		return;
@@ -1380,13 +1519,12 @@ void smc_vdev_get_measurements(unsigned long rd_addr, unsigned long pdev_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (vd->g_rd != g_rd) {
-		smc_rc = RMI_ERROR_INPUT;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
 		goto out_err_input;
 	}
 
-	if ((vd->g_pdev != g_pdev) ||
-	    (vd->comm_state != DEV_COMM_IDLE)) {
+	if (vd->comm_state != DEV_COMM_IDLE) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}
@@ -1428,6 +1566,11 @@ out_err_input:
 	res->x[0] = smc_rc;
 }
 
+/*
+ * Queue an interface report only for a usable locked or started VDEV. Hold
+ * RD, PDEV and VDEV locks through validation; ERROR rejects report retrieval.
+ * Return the RMI status through res after releasing every lock and mapping.
+ */
 void smc_vdev_get_interface_report(unsigned long rd_addr, unsigned long pdev_addr,
 				   unsigned long vdev_addr,
 				   struct smc_result *res)
@@ -1440,20 +1583,8 @@ void smc_vdev_get_interface_report(unsigned long rd_addr, unsigned long pdev_add
 
 	unsigned long smc_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		return;
@@ -1462,23 +1593,14 @@ void smc_vdev_get_interface_report(unsigned long rd_addr, unsigned long pdev_add
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (vd->g_rd != g_rd) {
-		smc_rc = RMI_ERROR_INPUT;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
 		goto out_err_input;
 	}
 
-	if (vd->g_pdev != g_pdev) {
-		smc_rc = RMI_ERROR_DEVICE;
-		goto out_err_input;
-	}
-
-	if ((vd->rmi_state != RMI_VDEV_STATE_LOCKED) &&
-	    (vd->rmi_state != RMI_VDEV_STATE_STARTED)) {
-		smc_rc = RMI_ERROR_DEVICE;
-		goto out_err_input;
-	}
-
-	if (vd->comm_state != DEV_COMM_IDLE) {
+	if ((vd->comm_state != DEV_COMM_IDLE) ||
+	    ((vd->rmi_state != RMI_VDEV_STATE_LOCKED) &&
+	     (vd->rmi_state != RMI_VDEV_STATE_STARTED))) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}
@@ -1510,6 +1632,11 @@ out_err_input:
 	res->x[0] = smc_rc;
 }
 
+/*
+ * Queue cleanup under RD, PDEV and VDEV locks after proving all device ranges
+ * unmapped and disabling DMA. A VDEV in ERROR may retry UNLOCK. Report the
+ * first mapped PA in res->x[1].
+ */
 void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 		     unsigned long vdev_addr, struct smc_result *res)
 {
@@ -1520,22 +1647,8 @@ void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 	struct vdev *vd = NULL;
 	unsigned long smc_rc;
 
-	if (!is_rmi_feat_da_enabled()) {
-		res->x[0] = RMI_ERROR_NOT_SUPPORTED;
-		res->x[1] = 0U;
-		return;
-	}
-
-	if (!GRANULE_ALIGNED(rd_addr) || !GRANULE_ALIGNED(pdev_addr) ||
-	    !GRANULE_ALIGNED(vdev_addr)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		res->x[1] = 0U;
-		return;
-	}
-
-	smc_rc = tr_find_lock_three_fine_granules(rd_addr, GRANULE_STATE_RD, &g_rd,
-				      pdev_addr, GRANULE_STATE_PDEV, &g_pdev,
-				      vdev_addr, GRANULE_STATE_VDEV, &g_vdev);
+	smc_rc = vdev_lock_granules(rd_addr, pdev_addr, vdev_addr,
+				    &g_rd, &g_pdev, &g_vdev);
 	if (smc_rc != RMI_SUCCESS) {
 		res->x[0] = smc_rc;
 		res->x[1] = 0U;
@@ -1545,14 +1658,9 @@ void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 	vd = buffer_granule_map(g_vdev, SLOT_VDEV);
 	assert(vd != NULL);
 
-	if (vd->g_rd != g_rd) {
-		res->x[0] = RMI_ERROR_INPUT;
-		res->x[1] = 0U;
-		goto out_unlock;
-	}
-
-	if (vd->g_pdev != g_pdev) {
-		res->x[0] = RMI_ERROR_DEVICE;
+	smc_rc = vdev_check_ownership(vd, rd_addr, pdev_addr);
+	if (smc_rc != RMI_SUCCESS) {
+		res->x[0] = smc_rc;
 		res->x[1] = 0U;
 		goto out_unlock;
 	}
@@ -1572,46 +1680,10 @@ void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 		goto out_unlock;
 	}
 
-	/*
-	 * Make sure that no dev granules are mapped in the address ranges of
-	 * this VDEV
-	 */
-	for (unsigned long i = 0U; i < vd->num_addr_range; ++i) {
-		unsigned long base = vd->addr_range[i].base;
-		unsigned long top = vd->addr_range[i].top;
-
-		for (unsigned long addr = base; addr < top; addr += GRANULE_SIZE) {
-			enum dev_coh_type type;
-			struct dev_granule *g;
-			unsigned long tracking_size;
-			unsigned long ret;
-
-			ret = tr_find_lock_active_dev_granule(
-					addr, DEV_GRANULE_STATE_MAPPED,
-					&g, &type, &tracking_size);
-
-			/*
-			 * Probing any address in a coarse granule must detect a
-			 * mapping owned by this VDEV range.
-			 *
-			 * TODO: Optimize to check state and extent under the same region
-			 * read lock, then skip to the end of an unmapped unit, capped at top.
-			 * Addr may start inside a coarse unit, so simply adding tracking_size
-			 * is unsafe.
-			 */
-			if (ret == RMI_SUCCESS) {
-				dev_granule_unlock(g);
-				res->x[0] = RMI_ERROR_GRANULE;
-				res->x[1] = addr;
-				goto out_unlock;
-			}
-			/* A blocked lookup cannot establish that the range is unmapped. */
-			if (ret != RMI_ERROR_INPUT) {
-				res->x[0] = ret;
-				res->x[1] = addr;
-				goto out_unlock;
-			}
-		}
+	smc_rc = vdev_check_unmapped(vd, &res->x[1]);
+	if (smc_rc != RMI_SUCCESS) {
+		res->x[0] = smc_rc;
+		goto out_unlock;
 	}
 
 	/*

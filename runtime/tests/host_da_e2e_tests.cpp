@@ -9,13 +9,17 @@ extern "C" {
 #include <app.h>
 #include <buffer.h>
 #include <dev.h>
+#include <dev_granule.h>
 #include <firme.h>
 #include <granule.h>
 #include <host_da.h>
 #include <host_rmi_wrappers.h>
 #include <host_utils.h>
+#include <platform_api.h>
 #include <realm.h>
 #include <rec.h>
+#include <smmuv3.h>
+#include <vdev_test.h>
 }
 
 #include <rmi_test_helpers.h>
@@ -90,11 +94,14 @@ static bool delay_ide_program(unsigned long id, struct smc_args *args,
  *
  * An operation call queues work as PENDING. COMMUNICATE drives that work;
  * operations needing device exchanges start the DA app through this call.
- * A yield awaiting Host transport makes communication ACTIVE, and completion
- * makes it IDLE. The RMI device state changes only when the operation reaches
- * its state transition, so a pending or active LOCK can still be UNLOCKED.
+ * A yield keeps communication ACTIVE, and completion makes it IDLE. The RMI
+ * device state changes only at completion, so a pending or active LOCK can
+ * still be UNLOCKED even after the Host receives its first device request.
  * Raw RMI wrappers let tests stop at these boundaries. host_dev_communicate()
  * handles the request/response transport until the requested stopping point.
+ * A fatal error in TDISP unlock communication allows VDEV destruction.
+ * Tests which cannot recover intentionally retain the VDEV and
+ * its parents until their isolated process exits.
  */
 TEST_GROUP(host_da_e2e_tests) {
 	TEST_SETUP()
@@ -111,6 +118,7 @@ TEST_GROUP(host_da_e2e_tests) {
 	TEST_TEARDOWN()
 	{
 		(void)test_helpers_unregister_cb(CB_MONITOR_CALL);
+		host_da_test_cleanup();
 		host_util_stop_spdm_responder();
 		host_util_pas_enable(false);
 	}
@@ -203,7 +211,7 @@ struct vdev_operation_snapshot {
 	struct dev_meas_params meas_params;
 };
 
-/* Read the pending operation and communication state under the VDEV lock. */
+/* Read operation and communication state under the VDEV lock. */
 static struct vdev_operation_snapshot vdev_operation_state(void *vdev_addr)
 {
 	struct granule *g_vdev = tr_addr_to_granule((uintptr_t)vdev_addr);
@@ -674,18 +682,103 @@ TEST(host_da_e2e_tests, vdev_duplicate_id)
 }
 
 /*
- * Verify VDEV validation while LOCK has a pending communication request.
+ * Check rejection with an NS granule in each object slot and with unrelated parents.
+ * The caller supplies an idle, unlocked VDEV owned by rd_addr and endpoint,
+ * plus another existing PDEV. Hold no granule locks. Repeated calls and the
+ * final snapshot also check that rejected lookups release locks and mappings.
+ */
+static void check_vdev_validation(unsigned long rd_addr, void *endpoint,
+				  void *other_pdev, void *vdev_obj)
+{
+	const struct {
+		void (*call)(unsigned long rd, unsigned long pdev,
+			     unsigned long vdev, struct smc_result *res);
+		unsigned long wrong_rd_status;
+	} handlers[] = {
+		{ smc_vdev_lock, RMI_ERROR_INPUT },
+		{ smc_vdev_start, RMI_ERROR_INPUT },
+		{ smc_vdev_abort, RMI_ERROR_INPUT },
+		{ smc_vdev_destroy, RMI_ERROR_INPUT },
+		{ smc_vdev_get_interface_report, RMI_ERROR_INPUT },
+		{ smc_vdev_unlock, RMI_ERROR_INPUT }
+	};
+	struct rmi_test_realm other_realm;
+	struct rmi_vdev_measure_params *measure_params;
+	struct smc_result result = {};
+	struct vdev_operation_snapshot snapshot;
+	unsigned long addrs[] = { rd_addr, (uintptr_t)endpoint, (uintptr_t)vdev_obj };
+
+	/* A valid but unrelated RD distinguishes ownership from granule errors. */
+	rmi_test_realm_prepare(&other_realm);
+	rmi_test_realm_create(&other_realm);
+	for (unsigned int i = 0U; i < ARRAY_SIZE(handlers); i++) {
+		for (unsigned int j = 0U; j < ARRAY_SIZE(addrs); j++) {
+			addrs[j]++;
+			handlers[i].call(addrs[0], addrs[1], addrs[2], &result);
+			CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+			addrs[j]--;
+		}
+
+		/* The Realm parameter page is aligned, NS and distinct from all three objects. */
+		handlers[i].call(other_realm.params, addrs[1], addrs[2], &result);
+		CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+		handlers[i].call(addrs[0], other_realm.params, addrs[2], &result);
+		CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+		handlers[i].call(addrs[0], addrs[1], other_realm.params, &result);
+		CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+
+		/* Preserve each RMI's RD error and RD-before-PDEV precedence. */
+		handlers[i].call(other_realm.rd, addrs[1], addrs[2], &result);
+		CHECK_EQUAL(handlers[i].wrong_rd_status, result.x[0]);
+		handlers[i].call(other_realm.rd, (uintptr_t)other_pdev, addrs[2], &result);
+		CHECK_EQUAL(handlers[i].wrong_rd_status, result.x[0]);
+		handlers[i].call(addrs[0], (uintptr_t)other_pdev, addrs[2], &result);
+		CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	}
+
+	/* GET_MEASUREMENTS has an extra input and preserves distinct parent errors. */
+	measure_params = (struct rmi_vdev_measure_params *)allocate_granule(1U);
+	(void)memset(measure_params, 0, sizeof(*measure_params));
+	smc_vdev_get_measurements(other_realm.rd, (uintptr_t)endpoint,
+				 (uintptr_t)vdev_obj, (uintptr_t)measure_params, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_get_measurements(other_realm.rd, (uintptr_t)other_pdev,
+				 (uintptr_t)vdev_obj, (uintptr_t)measure_params, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_get_measurements(rd_addr, (uintptr_t)other_pdev,
+				 (uintptr_t)vdev_obj, (uintptr_t)measure_params, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+
+	CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(vdev_obj));
+	snapshot = vdev_operation_state(vdev_obj);
+	CHECK_EQUAL(VDEV_OP_NONE, snapshot.op);
+	CHECK_EQUAL(DEV_COMM_IDLE, snapshot.comm_state);
+	rmi_test_realm_destroy(&other_realm);
+}
+
+/*
+ * TC3: Reject invalid VDEV inputs before and during LOCK.
  *
- * Setup: Create a DA-enabled Realm, establish the endpoint SPDM session and
- * IDE stream, activate its PSMMU table, and bind a VDEV to the Realm.
- * Action: Reject ABORT on the idle VDEV, start LOCK, reject an unsolicited
- * RESPONSE, then complete the real TDISP/SPDM exchanges with the responder.
- * Expected: Invalid calls leave the VDEV usable; LOCK reaches LOCKED; unlock,
- * destroy, PDEV cleanup, and Realm destruction all succeed.
+ * Public APIs tested:
+ *   smc_vdev_lock(), smc_vdev_start(), smc_vdev_abort(), smc_vdev_destroy(),
+ *   smc_vdev_get_interface_report(), smc_vdev_unlock(), smc_vdev_get_measurements(),
+ *   smc_vdev_communicate() and smc_vdev_get_state().
+ * Aim:
+ *   Check object validation on an idle VDEV and preserve a pending LOCK on rejection.
+ * Method:
+ *   On an assigned VDEV, pass a misaligned PA and then a distinct NS page in each
+ *   object slot. Try unrelated parents and an idle ABORT. Start LOCK, retry ABORT
+ *   with unrelated parents, then submit an unsolicited RESPONSE before driving LOCK.
+ * Expected results:
+ *   Invalid object PAs, granule states and unrelated RDs return RMI_ERROR_INPUT.
+ *   An unrelated PDEV with the owning RD, idle ABORT and unsolicited RESPONSE return
+ *   RMI_ERROR_DEVICE. LOCK reaches LOCKED and the device and Realm teardown succeeds.
  */
 TEST(host_da_e2e_tests, vdev_pending_input)
 {
 	struct rmi_test_realm realm;
+	struct rmi_test_realm other_realm;
+	struct vdev_operation_snapshot snapshot;
 	struct host_realm host_realm = {};
 	struct rmi_realm_params *params;
 	struct smc_result result = {};
@@ -720,6 +813,8 @@ TEST(host_da_e2e_tests, vdev_pending_input)
 	vdev_obj = host_vdev_ptr(vdev);
 	comm = host_vdev_comm_data(vdev);
 
+	check_vdev_validation(realm.rd, endpoint, host_pdev_ptr(pdev, false), vdev_obj);
+
 	/* With no operation in progress, ABORT must leave the VDEV usable. */
 	host_rmi_vdev_abort(host_realm.rd, endpoint, vdev_obj, &result);
 	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
@@ -727,6 +822,25 @@ TEST(host_da_e2e_tests, vdev_pending_input)
 	/* LOCK only queues work; a RESPONSE before its first request is invalid. */
 	host_rmi_vdev_lock(host_realm.rd, endpoint, vdev_obj, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+
+	/* Ownership errors must not abort the pending LOCK operation. */
+	rmi_test_realm_prepare(&other_realm);
+	rmi_test_realm_create(&other_realm);
+	smc_vdev_abort(other_realm.rd, (uintptr_t)endpoint,
+		       (uintptr_t)vdev_obj, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_abort(other_realm.rd, (uintptr_t)host_pdev_ptr(pdev, false),
+		       (uintptr_t)vdev_obj, &result);
+	CHECK_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	smc_vdev_abort(realm.rd, (uintptr_t)host_pdev_ptr(pdev, false),
+		       (uintptr_t)vdev_obj, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(vdev_obj));
+	snapshot = vdev_operation_state(vdev_obj);
+	CHECK_EQUAL(VDEV_OP_LOCK, snapshot.op);
+	CHECK_EQUAL(DEV_COMM_PENDING, snapshot.comm_state);
+	rmi_test_realm_destroy(&other_realm);
+
 	comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_RESPONSE;
 	comm->enter.resp_len = 1U;
 	host_rmi_vdev_communicate(host_realm.rd, endpoint, vdev_obj, comm, &result);
@@ -818,6 +932,7 @@ TEST(host_da_e2e_tests, vdev_destroy_pending_lock)
  *   communication state. The VDEV stays UNLOCKED and owns the yielded app.
  *   ABORT returns RMI_SUCCESS, sets the VDEV to ERROR with communication IDLE,
  *   exits the app and clears ownership. The PDEV still has one VDEV.
+ *   DESTROY after ABORT returns RMI_ERROR_DEVICE and retains the VDEV.
  */
 TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 {
@@ -917,12 +1032,13 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	CHECK_EQUAL(VDEV_OP_LOCK, snapshot.op);
 	CHECK_EQUAL(DEV_COMM_PENDING, snapshot.comm_state);
 
-	/* Start LOCK and leave its app yielded awaiting Host transport. */
+	/* Start LOCK and leave its app yielded at the first device request. */
 	comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
 	comm->enter.resp_len = 0U;
 	host_rmi_vdev_communicate(host_realm.rd, endpoint, vdev_obj, comm, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 	CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(vdev_obj));
+	CHECK_TRUE((comm->exit.flags & RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U);
 	snapshot = vdev_operation_state(vdev_obj);
 	CHECK_EQUAL(VDEV_OP_LOCK, snapshot.op);
 	CHECK_EQUAL(DEV_COMM_ACTIVE, snapshot.comm_state);
@@ -950,11 +1066,17 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);
 
-	/* ABORT must find that same owner, unwind LOCK, and restore comms to IDLE. */
+	/* Failed reclamation must retain Host buffers for ABORT and a retry. */
+	CHECK_EQUAL(-1, host_vdev_reclaim(&host_realm, vdev_id));
+	POINTERS_EQUAL(vdev_obj, host_vdev_ptr(vdev));
+	POINTERS_EQUAL(comm, host_vdev_comm_data(vdev));
+
+	/* ABORT unwinds LOCK without proving that the device is unlocked. */
 	host_rmi_vdev_abort(host_realm.rd, endpoint, vdev_obj, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 	CHECK_EQUAL(RMI_VDEV_STATE_ERROR, vdev_state(vdev_obj));
 	snapshot = vdev_operation_state(vdev_obj);
+	CHECK_EQUAL(VDEV_OP_NONE, snapshot.op);
 	CHECK_EQUAL(DEV_COMM_IDLE, snapshot.comm_state);
 	granule_lock(g_pdev, GRANULE_STATE_PDEV);
 	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
@@ -963,8 +1085,392 @@ TEST(host_da_e2e_tests, vdev_destroy_yielded_owner)
 	CHECK_EQUAL(1U, pd->num_vdevs);
 	buffer_unmap(pd);
 	granule_unlock(g_pdev);
-	host_vdev_cleanup(vdev);
-	host_pdev_cleanup(pdev, true);
+
+	/* DESTROY must preserve ownership while the VDEV is in ERROR. */
+	host_rmi_vdev_destroy(host_realm.rd, endpoint, vdev_obj, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	POINTERS_EQUAL(vdev_obj, host_vdev_ptr(vdev));
+	POINTERS_EQUAL(comm, host_vdev_comm_data(vdev));
+}
+
+/* Common endpoint and Realm resources for isolated communication failures. */
+struct vdev_abort_fixture {
+	struct rmi_test_realm realm;
+	struct host_realm host;
+	struct host_pdev *pdev;
+	struct host_vdev *vdev;
+	struct rmi_dev_comm_data *comm;
+	void *endpoint;
+	void *object;
+	int pdev_id;
+	int vdev_id;
+};
+
+/* Create a DA-enabled Realm and finish VDEV INIT, leaving it idle and UNLOCKED. */
+static void prepare_abort_fixture(struct vdev_abort_fixture *fixture)
+{
+	struct rmi_realm_params *params;
+	struct smc_result result = {};
+
+	rmi_test_realm_prepare(&fixture->realm);
+	params = (struct rmi_realm_params *)fixture->realm.params;
+	params->flags0 = INPLACE(RMI_REALM_FLAGS0_DA, RMI_FEATURE_TRUE);
+	params->max_num_vdevs = 1UL;
+	rmi_test_realm_create(&fixture->realm);
+	smc_realm_activate(fixture->realm.rd, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	fixture->host.rd = (void *)fixture->realm.rd;
+	fixture->pdev_id = host_pdev_probe_and_setup();
+	CHECK_TRUE(fixture->pdev_id > 0);
+	CHECK_EQUAL(0, host_psmmu_setup(0U, (unsigned long)fixture->pdev_id));
+	fixture->vdev_id = host_vdev_assign(&fixture->host, (unsigned long)fixture->pdev_id);
+	CHECK_EQUAL(HOST_DA_VDEV_ID, fixture->vdev_id);
+	fixture->pdev = host_pdev_current();
+	fixture->vdev = host_vdev_current();
+	fixture->endpoint = host_pdev_ptr(fixture->pdev, true);
+	fixture->object = host_vdev_ptr(fixture->vdev);
+	fixture->comm = host_vdev_comm_data(fixture->vdev);
+}
+
+/*
+ * Check that a failed or aborted operation has unwound, but cannot release
+ * VDEV ownership. Do not queue UNLOCK here: the caller chooses how to recover.
+ */
+static void check_vdev_error(struct vdev_abort_fixture *fixture)
+{
+	struct smc_result result = {};
+	struct vdev_operation_snapshot snapshot;
+	struct granule *g_rd = tr_addr_to_granule(fixture->realm.rd);
+	struct granule *g_pdev = tr_addr_to_granule((uintptr_t)fixture->endpoint);
+	struct granule *g_vdev = tr_addr_to_granule((uintptr_t)fixture->object);
+	struct rd *rd;
+	struct pdev *pd;
+	struct vdev *vd;
+
+	CHECK_EQUAL(RMI_VDEV_STATE_ERROR, vdev_state(fixture->object));
+	host_rmi_vdev_lock(fixture->host.rd, fixture->endpoint, fixture->object, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	smc_vdev_start(fixture->realm.rd, (uintptr_t)fixture->endpoint,
+			(uintptr_t)fixture->object, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	smc_vdev_get_interface_report(fixture->realm.rd, (uintptr_t)fixture->endpoint,
+				     (uintptr_t)fixture->object, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	host_rmi_vdev_communicate(fixture->host.rd, fixture->endpoint, fixture->object,
+				fixture->comm, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	host_rmi_vdev_abort(fixture->host.rd, fixture->endpoint, fixture->object, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	host_rmi_vdev_destroy(fixture->host.rd, fixture->endpoint, fixture->object, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+
+	/* Rejected commands cannot release the app's former owner or its parents. */
+	CHECK_EQUAL(RMI_VDEV_STATE_ERROR, vdev_state(fixture->object));
+	snapshot = vdev_operation_state(fixture->object);
+	CHECK_EQUAL(VDEV_OP_NONE, snapshot.op);
+	CHECK_EQUAL(DEV_COMM_IDLE, snapshot.comm_state);
+	granule_lock(g_rd, GRANULE_STATE_RD);
+	rd = (struct rd *)buffer_granule_map(g_rd, SLOT_RD);
+	CHECK_EQUAL(1UL, rd_vdev_refcount_get(rd));
+	buffer_unmap(rd);
+	granule_unlock(g_rd);
+	granule_lock(g_pdev, GRANULE_STATE_PDEV);
+	granule_lock(g_vdev, GRANULE_STATE_VDEV);
+	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
+	vd = (struct vdev *)buffer_granule_map(g_vdev, SLOT_VDEV);
+	CHECK_EQUAL(APP_EXIT_SVC_EXIT_FLAG, pd->da_app_data.exit_flag);
+	POINTERS_EQUAL(NULL, pd->da_app_owner);
+	CHECK_EQUAL(1U, pd->num_vdevs);
+	CHECK_TRUE(vdev_test_pdev_vdev_range_slot_is_active(pd, vd->pdev_slot));
+	buffer_unmap(vd);
+	buffer_unmap(pd);
+	granule_unlock(g_vdev);
+	granule_unlock(g_pdev);
+}
+
+/* Destroy the VDEV and its parents, proving app ownership and references are gone. */
+static void reclaim_abort_fixture(struct vdev_abort_fixture *fixture)
+{
+	struct granule *g_pdev = tr_addr_to_granule((uintptr_t)fixture->endpoint);
+	struct pdev *pd;
+
+	CHECK_EQUAL(0, host_vdev_reclaim(&fixture->host, fixture->vdev_id));
+	POINTERS_EQUAL(NULL, host_vdev_ptr(fixture->vdev));
+	granule_lock(g_pdev, GRANULE_STATE_PDEV);
+	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
+	CHECK_EQUAL(APP_EXIT_SVC_EXIT_FLAG, pd->da_app_data.exit_flag);
+	POINTERS_EQUAL(NULL, pd->da_app_owner);
+	CHECK_EQUAL(0U, pd->num_vdevs);
+	buffer_unmap(pd);
+	granule_unlock(g_pdev);
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	CHECK_EQUAL(0, host_pdev_reclaim(fixture->pdev_id));
+	rmi_test_realm_destroy(&fixture->realm);
+}
+
+/* Queue LOCK and stop when its first COMMUNICATE publishes a device request. */
+static void yield_lock_request(struct vdev_abort_fixture *fixture)
+{
+	struct smc_result result = {};
+
+	host_rmi_vdev_lock(fixture->host.rd, fixture->endpoint, fixture->object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	fixture->comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+	fixture->comm->enter.resp_len = 0U;
+	host_rmi_vdev_communicate(fixture->host.rd, fixture->endpoint, fixture->object,
+				fixture->comm, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_TRUE((fixture->comm->exit.flags & RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U);
+}
+
+/* Feed transport errors into a yielded VDEV exchange until its app exits. */
+static void fail_vdev_exchange(struct vdev_abort_fixture *fixture)
+{
+	struct smc_result result = {};
+
+	for (unsigned int attempt = 0U; attempt < 16U; attempt++) {
+		fixture->comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_ERROR;
+		fixture->comm->enter.resp_len = 0U;
+		host_rmi_vdev_communicate(fixture->host.rd, fixture->endpoint, fixture->object,
+					fixture->comm, &result);
+		CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+		if (vdev_operation_state(fixture->object).comm_state == DEV_COMM_IDLE) {
+			UNSIGNED_LONGS_EQUAL(0UL, fixture->comm->exit.flags);
+			return;
+		}
+	}
+	FAIL_TEST("VDEV app did not exit after 16 failed exchanges");
+}
+
+/* Aborting a pending TDISP lock request leaves VDEV_ERROR. */
+TEST(host_da_e2e_tests, vdev_abort_pending_lock)
+{
+	struct vdev_abort_fixture fixture = {};
+	struct smc_result result = {};
+
+	prepare_abort_fixture(&fixture);
+	host_rmi_vdev_lock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	check_vdev_error(&fixture);
+}
+
+/*
+ * A yielded LOCK request may have reached the device. ABORT must unwind the
+ * app without allowing destruction based solely on the Host's error report.
+ */
+TEST(host_da_e2e_tests, vdev_abort_after_lock_request)
+{
+	struct vdev_abort_fixture fixture = {};
+	struct smc_result result = {};
+
+	prepare_abort_fixture(&fixture);
+	yield_lock_request(&fixture);
+	host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	check_vdev_error(&fixture);
+}
+
+/* Failed TDISP lock communication leaves VDEV_ERROR. */
+TEST(host_da_e2e_tests, vdev_failed_lock_retained)
+{
+	struct vdev_abort_fixture fixture = {};
+
+	prepare_abort_fixture(&fixture);
+	yield_lock_request(&fixture);
+	fail_vdev_exchange(&fixture);
+	check_vdev_error(&fixture);
+}
+
+/*
+ * Retain the VDEV reference and reject endpoint STOP even after IDE disconnect.
+ */
+TEST(host_da_e2e_tests, vdev_error_retains_parents)
+{
+	struct vdev_abort_fixture fixture = {};
+	struct smc_result result = {};
+
+	prepare_abort_fixture(&fixture);
+	CHECK_EQUAL(0, host_pdev_stream_disconnect(fixture.pdev));
+	yield_lock_request(&fixture);
+	fail_vdev_exchange(&fixture);
+	check_vdev_error(&fixture);
+
+	host_rmi_pdev_stop(fixture.endpoint, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	/* The Realm reference remains pinned even after termination. */
+	smc_realm_terminate(fixture.realm.rd, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	smc_realm_destroy(fixture.realm.rd, &result);
+	CHECK_EQUAL(RMI_ERROR_REALM, result.x[0]);
+	check_vdev_error(&fixture);
+}
+
+/*
+ * Failed TDISP interface report communication leaves VDEV_ERROR and keeps
+ * the VDEV references.
+ */
+TEST(host_da_e2e_tests, vdev_failed_report_retained)
+{
+	struct vdev_abort_fixture fixture = {};
+	struct smc_result result = {};
+
+	prepare_abort_fixture(&fixture);
+	host_rmi_vdev_lock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true, fixture.vdev,
+					RMI_VDEV_STATE_LOCKED, false));
+	/* Disconnect IDE while SPDM still works, before deliberately breaking it. */
+	CHECK_EQUAL(0, host_pdev_stream_disconnect(fixture.pdev));
+	smc_vdev_get_interface_report(fixture.realm.rd, (uintptr_t)fixture.endpoint,
+				     (uintptr_t)fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	fixture.comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+	fixture.comm->enter.resp_len = 0U;
+	host_rmi_vdev_communicate(fixture.host.rd, fixture.endpoint, fixture.object,
+				fixture.comm, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_TRUE((fixture.comm->exit.flags & RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U);
+	fail_vdev_exchange(&fixture);
+	check_vdev_error(&fixture);
+}
+
+enum unlock_completion {
+	UNLOCK_COMPLETE,
+	UNLOCK_FAIL,
+	UNLOCK_ABORT
+};
+
+/*
+ * Complete LOCK before aborting a later operation, then attempt UNLOCK from
+ * ERROR. Completion or a fatal TDISP unlock communication error permits
+ * VDEV destruction. RMI_VDEV_ABORT retains the VDEV and its parent references.
+ */
+static void vdev_error_unlock(enum unlock_completion completion)
+{
+	struct vdev_abort_fixture fixture = {};
+	struct smc_result result = {};
+
+	prepare_abort_fixture(&fixture);
+	host_rmi_vdev_lock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true, fixture.vdev,
+					RMI_VDEV_STATE_LOCKED, false));
+	/* Abort pending REPORT before touching SPDM, preserving a usable session. */
+	smc_vdev_get_interface_report(fixture.realm.rd, (uintptr_t)fixture.endpoint,
+				     (uintptr_t)fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	check_vdev_error(&fixture);
+
+	host_rmi_vdev_unlock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	if (completion == UNLOCK_COMPLETE) {
+		/* This path transports the actual STOP and GET_STATE responses. */
+		CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true,
+						fixture.vdev, RMI_VDEV_STATE_UNLOCKED, false));
+	} else {
+		fixture.comm->enter.status = RMI_DEV_COMM_ENTER_STATUS_NONE;
+		fixture.comm->enter.resp_len = 0U;
+		host_rmi_vdev_communicate(fixture.host.rd, fixture.endpoint, fixture.object,
+					fixture.comm, &result);
+		CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+		CHECK_TRUE((fixture.comm->exit.flags &
+			    RMI_DEV_COMM_EXIT_FLAGS_REQ_SEND_BIT) != 0U);
+		if (completion == UNLOCK_FAIL) {
+			fail_vdev_exchange(&fixture);
+		} else {
+			host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint,
+					    fixture.object, &result);
+			CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+		}
+	}
+	if (completion == UNLOCK_ABORT) {
+		check_vdev_error(&fixture);
+	} else {
+		struct vdev_operation_snapshot snapshot = vdev_operation_state(fixture.object);
+
+		CHECK_EQUAL(RMI_VDEV_STATE_UNLOCKED, vdev_state(fixture.object));
+		CHECK_EQUAL(DEV_COMM_IDLE, snapshot.comm_state);
+		CHECK_EQUAL(VDEV_OP_NONE, snapshot.op);
+		reclaim_abort_fixture(&fixture);
+	}
+}
+
+/* A real STOP and CONFIG_UNLOCKED response allow recovery and destruction. */
+TEST(host_da_e2e_tests, vdev_error_unlock_success)
+{
+	vdev_error_unlock(UNLOCK_COMPLETE);
+}
+
+/* A fatal TDISP unlock communication error permits VDEV destruction. */
+TEST(host_da_e2e_tests, vdev_error_unlock_failure)
+{
+	vdev_error_unlock(UNLOCK_FAIL);
+}
+
+/* ABORT releases the yielded app, but destruction still requires a new UNLOCK. */
+TEST(host_da_e2e_tests, vdev_error_unlock_abort)
+{
+	vdev_error_unlock(UNLOCK_ABORT);
+}
+
+/*
+ * A mapped range prevents UNLOCK even after ABORT. Unmapping alone must not
+ * permit destruction. Complete the TDISP unlock request before destroying the VDEV.
+ */
+TEST(host_da_e2e_tests, vdev_error_unlock_mapped)
+{
+	struct vdev_abort_fixture fixture = {};
+	struct smc_result result = {};
+	const struct plat_memory_bank *banks;
+	struct granule *g_vdev;
+	struct dev_granule *g_dev;
+	struct vdev *vd;
+	enum dev_coh_type type;
+	unsigned long count;
+	unsigned long size;
+	uintptr_t pa;
+
+	prepare_abort_fixture(&fixture);
+	host_rmi_vdev_lock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true, fixture.vdev,
+					RMI_VDEV_STATE_LOCKED, false));
+	banks = plat_get_mem_banks(RMI_MEM_CATEGORY_DEV_NCOH, &count);
+	CHECK_TRUE(count > 0UL);
+	pa = banks[0].base;
+	CHECK_EQUAL(RMI_SUCCESS, tr_find_lock_active_dev_granule(pa,
+		DEV_GRANULE_STATE_NS, &g_dev, &type, &size));
+	dev_granule_unlock_transition(g_dev, DEV_GRANULE_STATE_MAPPED);
+	/* The emulator fixture has no MMIO ranges; model ownership of this page. */
+	g_vdev = tr_addr_to_granule((uintptr_t)fixture.object);
+	granule_lock(g_vdev, GRANULE_STATE_VDEV);
+	vd = (struct vdev *)buffer_granule_map(g_vdev, SLOT_VDEV);
+	vd->num_addr_range = 1UL;
+	vd->addr_range[0].base = pa;
+	vd->addr_range[0].top = pa + GRANULE_SIZE;
+	buffer_unmap(vd);
+	granule_unlock(g_vdev);
+
+	smc_vdev_get_interface_report(fixture.realm.rd, (uintptr_t)fixture.endpoint,
+				     (uintptr_t)fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	host_rmi_vdev_destroy(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_ERROR_DEVICE, result.x[0]);
+	host_rmi_vdev_unlock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_ERROR_GRANULE, result.x[0]);
+	UNSIGNED_LONGS_EQUAL(pa, result.x[1]);
+	CHECK_EQUAL(-1, host_vdev_reclaim(&fixture.host, fixture.vdev_id));
+	POINTERS_EQUAL(fixture.object, host_vdev_ptr(fixture.vdev));
+	dev_granule_lock(g_dev, DEV_GRANULE_STATE_MAPPED);
+	dev_granule_unlock_transition(g_dev, DEV_GRANULE_STATE_NS);
+	check_vdev_error(&fixture);
+	reclaim_abort_fixture(&fixture);
 }
 
 /*

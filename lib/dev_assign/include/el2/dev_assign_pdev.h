@@ -55,7 +55,13 @@ struct pcie_dev {
 
 struct pdev_vdev_range_slot {
 	bool active;
-	unsigned long num_addr_range;
+	bool quarantined;
+	uint32_t num_addr_range;
+	/*
+	 * PDEV stream type for each PA range. RMI_PDEV_STREAM_TYPE_COUNT
+	 * means that RMI_PDEV_STREAM_COMPLETE released that PDEV stream.
+	 */
+	unsigned char stream_type[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
 	struct rmi_address_range addr_range[RMI_VDEV_PARAMS_ADDR_RANGE_MAX];
 };
 

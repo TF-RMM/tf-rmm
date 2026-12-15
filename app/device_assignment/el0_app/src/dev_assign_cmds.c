@@ -260,7 +260,11 @@ int dev_assign_cmd_ide_disconnect(struct dev_assign_info *info)
 	return DEV_ASSIGN_STATUS_SUCCESS;
 }
 
-/* dev_assign_cmd_stop_connection_main */
+/*
+ * End an existing secure session, then reset the SPDM connection and local
+ * state. A transport error may already have removed the session from libspdm;
+ * skip END_SESSION in that case. Return an app error if an exchange fails.
+ */
 /* cppcheck-suppress misra-c2012-8.7 */
 int dev_assign_cmd_stop_connection_main(struct dev_assign_info *info)
 {
@@ -271,17 +275,21 @@ int dev_assign_cmd_stop_connection_main(struct dev_assign_info *info)
 	cache_operation_cleanup(info);
 
 	if (info->session_id != 0U) {
-		/* Terminate the connection. This closes the secure session */
-		status = libspdm_stop_session(info->libspdm_ctx,
-					      info->session_id,
-					      0 /* end_session_attributes */);
-
-		if (status != LIBSPDM_STATUS_SUCCESS) {
-			ERROR("SPDM_END_SESSION failed: 0x%x\n", status);
-			rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
-		} else {
-			INFO("SPDM_END_SESSION completed: 0x%x\n", status);
+		if (libspdm_get_session_info_via_session_id(info->libspdm_ctx,
+							    info->session_id) == NULL) {
+			/* libspdm discarded the session after a transport error. */
 			info->session_id = 0U;
+		} else {
+			status = libspdm_stop_session(info->libspdm_ctx,
+						      info->session_id,
+						      0 /* end_session_attributes */);
+			if (status != LIBSPDM_STATUS_SUCCESS) {
+				ERROR("SPDM_END_SESSION failed: 0x%x\n", status);
+				rc = DEV_ASSIGN_STATUS_DEVICE_ERROR;
+			} else {
+				INFO("SPDM_END_SESSION completed: 0x%x\n", status);
+				info->session_id = 0U;
+			}
 		}
 	}
 
