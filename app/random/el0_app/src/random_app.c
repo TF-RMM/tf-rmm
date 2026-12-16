@@ -37,6 +37,10 @@ void *mbedtls_app_get_heap(void)
 /* Make sure that the buffer used by the allocator is 64 bit dword aligned. */
 COMPILER_ASSERT((U(offsetof(struct random_heap_t, mbedtls_heap_buf)) % sizeof(unsigned long)) == 0UL);
 
+/*
+ * Seed this instance once from 128 bytes in shared memory. Return zero on
+ * success or -EINVAL if the seed length, shared buffer or seeding is invalid.
+ */
 static int prng_init(size_t seed_len)
 {
 	/* The seed is expected to be populated in the shared buffer */
@@ -47,7 +51,7 @@ static int prng_init(size_t seed_len)
 	int rc;
 
 	if ((seed_len != 128UL) || (get_shared_mem_size() < seed_len)) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 
 	assert(!heap->prng_init_done);
@@ -59,7 +63,7 @@ static int prng_init(size_t seed_len)
 					seed, seed_len);
 
 	if (rc != 0) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 
 	heap->prng_init_done = true;
@@ -67,6 +71,10 @@ static int prng_init(size_t seed_len)
 	return 0;
 }
 
+/*
+ * Write output_size bytes to shared memory using the initialized generator.
+ * Return zero on success or -EINVAL if the buffer is too small or generation fails.
+ */
 static int prng_get_random(size_t output_size)
 {
 	int ret;
@@ -77,7 +85,7 @@ static int prng_get_random(size_t output_size)
 	struct random_heap_t *heap = (struct random_heap_t *)get_heap_start();
 
 	if (output_size > get_shared_mem_size()) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 
 	assert(heap->prng_init_done);
@@ -85,7 +93,7 @@ static int prng_get_random(size_t output_size)
 	rng_ctx = &heap->cpu_drbg_ctx;
 	ret = mbedtls_hmac_drbg_random(rng_ctx, output, output_size);
 	if (ret != 0) {
-		return - EINVAL;
+		return -EINVAL;
 	}
 
 	return 0;

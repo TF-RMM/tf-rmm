@@ -29,7 +29,8 @@ static struct ns_state g_ns_data[MAX_CPUS];
 static struct simd_context g_ns_simd_ctx[MAX_CPUS]
 			__aligned(CACHE_WRITEBACK_GRANULE);
 
-static void save_sysreg_state(STRUCT_TYPE sysreg_state * sysregs)
+/* Save the outgoing plane's live system registers in its per-plane context. */
+static void save_sysreg_state(STRUCT_TYPE sysreg_state *sysregs)
 {
 	sysregs->pp_sysregs.sp_el1 = read_sp_el1();
 	sysregs->pp_sysregs.elr_el1 = read_elr_el12();
@@ -139,7 +140,8 @@ void save_realm_state(struct rec *rec, struct rec_plane *plane,
 	mec_realm_mecid_s2_reset();
 }
 
-static void restore_sysreg_state(STRUCT_TYPE sysreg_state * sysregs)
+/* Load system registers from the incoming plane's saved context. */
+static void restore_sysreg_state(STRUCT_TYPE sysreg_state *sysregs)
 {
 	write_sp_el1(sysregs->pp_sysregs.sp_el1);
 	write_elr_el12(sysregs->pp_sysregs.elr_el1);
