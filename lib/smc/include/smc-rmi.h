@@ -1691,14 +1691,6 @@ struct rmi_rec_run {
 #define RMI_NCOH				U(0)
 #define RMI_COH					U(1)
 
-/*
- * RmiSignatureAlgorithm
- * Represents signature algorithm used in PDEV set key RMI call.
- * Width: 8 bits
- */
-#define RMI_SIGNATURE_ALGORITHM_RSASSA_3072	U(0)
-#define RMI_SIGNATURE_ALGORITHM_ECDSA_P256	U(1)
-#define RMI_SIGNATURE_ALGORITHM_ECDSA_P384	U(2)
 
 #define RMI_ALGORITHM_RSASSA_3072_LEN	U(384)
 #define RMI_ALGORITHM_ECDSA_P256_LEN	U(65)

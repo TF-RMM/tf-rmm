@@ -274,14 +274,14 @@ struct dev_assign_info {
 
 	buffer_alloc_ctx mbedtls_heap_ctx;
 
-	/* Public key context */
-	uint32_t key_sig_algo;
+	/* libspdm receives a pointer to the key in the first union member. */
 	struct {
-		union{
+		union {
 			mbedtls_ecdh_context ecdh;
 			mbedtls_rsa_context rsa;
 		};
-		bool initialised;
+		/* Zero until a key is imported. Retained through connection reset. */
+		uint32_t sig_algo;
 	} pk_ctx;
 
 	/* Exit and Entry args for dev_communicate cmds */

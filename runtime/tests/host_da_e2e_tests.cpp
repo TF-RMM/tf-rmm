@@ -457,6 +457,61 @@ TEST(host_da_e2e_tests, pdev_stop_cached_rp_ready)
 }
 
 /*
+ * TC1: Reject an unsupported public-key length before the first key read.
+ *
+ * Public APIs tested:
+ *   RMI_PDEV_SET_PUBKEY and RMI_PDEV_GET_STATE.
+ *
+ * Aim:
+ *   Distinguish a length rejected in EL2 from a supported length passed to EL0.
+ *
+ * Method:
+ *   Negotiate an endpoint into NEEDS_KEY. Arm a fault on the NS key granule,
+ *   submit lengths 64 and 65, then submit 65 zero bytes with the fault disabled.
+ *
+ * Expected results:
+ *   All calls return RMI_ERROR_INPUT. Only the second consumes the fault.
+ *   The final malformed key leaves the endpoint in NEEDS_KEY.
+ */
+TEST(host_da_e2e_tests, pdev_pubkey_input_validation)
+{
+	struct host_pdev *pdev = host_pdev_current();
+	auto *params = (struct rmi_public_key_params *)allocate_granule(1U);
+	auto *key = (unsigned char *)allocate_granule(1U);
+	struct smc_result result = {};
+	void *endpoint;
+
+	CHECK_EQUAL(0, host_pdev_setup(pdev));
+	CHECK_EQUAL(0, host_pdev_create(pdev, true));
+	CHECK_EQUAL(0, host_dev_communicate(NULL, pdev, true, NULL,
+					    RMI_PDEV_STATE_NEEDS_KEY, false));
+	endpoint = host_pdev_ptr(pdev, true);
+	(void)memset(params, 0, sizeof(*params));
+	(void)memset(key, 0, RMI_ALGORITHM_ECDSA_P256_LEN);
+	params->key_addr = (uintptr_t)key;
+	params->key_len = 64UL;
+	host_da_test_fail_ns_map(params->key_addr, 1U);
+	host_rmi_pdev_set_pubkey(endpoint, params, &result);
+	UNSIGNED_LONGS_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	CHECK_FALSE(host_da_test_ns_map_faulted());
+	params->key_len = RMI_ALGORITHM_ECDSA_P256_LEN;
+	host_rmi_pdev_set_pubkey(endpoint, params, &result);
+	UNSIGNED_LONGS_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	CHECK_TRUE(host_da_test_ns_map_faulted());
+	host_da_test_fail_ns_map(0UL, 0U);
+	host_rmi_pdev_set_pubkey(endpoint, params, &result);
+	UNSIGNED_LONGS_EQUAL(RMI_ERROR_INPUT, result.x[0]);
+	UNSIGNED_LONGS_EQUAL(RMI_PDEV_STATE_NEEDS_KEY, pdev_state(endpoint));
+
+	host_rmi_pdev_stop(endpoint, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	complete_failed_stop(endpoint, host_pdev_comm_data(pdev));
+	CHECK_EQUAL(0, host_pdev_destroy(pdev, true));
+	host_pdev_cleanup(pdev, true);
+	host_pdev_cleanup(pdev, false);
+}
+
+/*
  * Verify that failed DevCommExit copyout still releases a stopped PDEV.
  *
  * Setup: Establish a real SPDM session and IDE stream for the endpoint and

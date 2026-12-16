@@ -4,6 +4,7 @@
  */
 
 #include <buffer.h>
+#include <dev.h>
 #include <errno.h>
 #include <realm.h>
 #include <rec.h>
@@ -178,8 +179,6 @@ out:
 	rsi_vdev_release_objects(&lock_set);
 }
 
-static void vdev_get_info(struct pdev *pd, struct vdev *vd, struct rsi_vdev_info *vdev_info);
-
 void handle_rsi_vdev_get_info(struct rec *rec,
 			      struct rmi_rec_exit *rec_exit,
 			      struct rsi_result *res)
@@ -266,10 +265,10 @@ static unsigned char vdev_state_to_rsi(uint32_t vdev_rmi_state)
 }
 
 /*
- * Copy device info, VDEV freshness, and attestation digests of VCA,
- * certificate, public key, and device measurements to buffer 'vdev_info'
+ * Populate the Realm's mapped output buffer from the locked PDEV and VDEV.
+ * Absent digests and unused bytes in the ABI structure read as zero.
  */
-static void vdev_get_info(struct pdev *pd, struct vdev *vd, struct rsi_vdev_info *vdev_info)
+void vdev_get_info(const struct pdev *pd, const struct vdev *vd, struct rsi_vdev_info *vdev_info)
 {
 	(void)memset(vdev_info, 0, sizeof(*vdev_info));
 
@@ -277,23 +276,26 @@ static void vdev_get_info(struct pdev *pd, struct vdev *vd, struct rsi_vdev_info
 	 * Set certificate slot id and RMI hash algorithm. RMI and RSI hash
 	 * algorithm enumeration uses the same value.
 	 */
-	vdev_info->cert_id = pd->dev.cert_slot_id;
+	vdev_info->id_index = pd->dev.cert_slot_id;
 	vdev_info->hash_algo = pd->rmi_hash_algo;
 
 	vdev_info->lock_seq = vd->freshness.lock_seq;
 	vdev_info->meas_seq = vd->freshness.meas_seq;
 	vdev_info->report_seq = vd->freshness.report_seq;
 
-	/* Return hardcoded format type */
-	vdev_info->format_type = (unsigned char)RSI_VDEV_REPORT_FORMAT_TDISP;
-	vdev_info->format_version = VDEV_INFO_FORMAT_VERSION(
+	/* Report the supported TDISP version. */
+	vdev_info->tdisp_version = VDEV_INFO_FORMAT_VERSION(
 		EXTRACT(PCI_TDISP_MESSAGE_VERSION_MAJOR, PCI_TDISP_MESSAGE_VERSION),
 		EXTRACT(PCI_TDISP_MESSAGE_VERSION_MINOR, PCI_TDISP_MESSAGE_VERSION));
 	vdev_info->state = vdev_state_to_rsi(vd->rmi_state);
 
-	(void)memcpy(vdev_info->vca_digest, pd->vca_digest.value,
-		     pd->vca_digest.len);
-	(void)memcpy(vdev_info->cert_digest, pd->cert_digest.value,
+	if (pd->vca_digest.len != 0U) {
+		assert(pd->vca_digest.len <= sizeof(vdev_info->protocol_data_digest));
+		vdev_info->flags |= INPLACE(RSI_VDEV_FLAGS_PROTOCOL_DATA_SET, 1UL);
+		(void)memcpy(vdev_info->protocol_data_digest, pd->vca_digest.value,
+			     pd->vca_digest.len);
+	}
+	(void)memcpy(vdev_info->identity_digest, pd->cert_digest.value,
 		     pd->cert_digest.len);
 	assert(pd->pubkey_digest.len <= RSI_VDEV_PUBKEY_DIGEST_LEN);
 	(void)memcpy(vdev_info->pubkey_digest, pd->pubkey_digest.value,

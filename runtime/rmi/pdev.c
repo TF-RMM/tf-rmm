@@ -1301,26 +1301,6 @@ out_err_input:
 	res->x[0] = RMI_ERROR_INPUT;
 }
 
-static unsigned long algo_from_key_len(unsigned long key_len)
-{
-	switch (key_len) {
-	case RMI_ALGORITHM_ECDSA_P256_LEN:
-		return RMI_SIGNATURE_ALGORITHM_ECDSA_P256;
-	case RMI_ALGORITHM_ECDSA_P384_LEN:
-		return RMI_SIGNATURE_ALGORITHM_ECDSA_P384;
-	default:
-		assert(key_len == RMI_ALGORITHM_RSASSA_3072_LEN);
-		return RMI_SIGNATURE_ALGORITHM_RSASSA_3072;
-	}
-}
-
-static bool public_key_len_valid(unsigned long key_len)
-{
-	return (key_len == RMI_ALGORITHM_ECDSA_P256_LEN) ||
-	       (key_len == RMI_ALGORITHM_ECDSA_P384_LEN) ||
-	       (key_len == RMI_ALGORITHM_RSASSA_3072_LEN);
-}
-
 /*
  * Copy a public key data range from Non-secure memory.
  *
@@ -1373,7 +1353,8 @@ static bool ns_pubkey_buffer_read(unsigned long src_addr, size_t size,
 }
 
 /*
- * Provide public key associated with a PDEV.
+ * Install a public key on a PDEV in NEEDS_KEY under its granule lock.
+ * Return RMI_ERROR_INPUT for malformed key parameters through res->x[0].
  *
  * pdev_addr		- PA of the PDEV
  * pubkey_params_addr	- PA of the pubkey parameters
@@ -1409,26 +1390,17 @@ void smc_pdev_set_pubkey(unsigned long pdev_addr,
 		return;
 	}
 
-	/*
-	 * Check key_len with supported algorithm values.
-	 */
-	if (!public_key_len_valid(rmi_pubkey_params.key_len)) {
-		res->x[0] = RMI_ERROR_INPUT;
-		return;
-	}
-
-	/*
-	 * Check metadata_len with max value.
-	 */
-	if (rmi_pubkey_params.metadata_len > PUBKEY_PARAM_METADATA_LEN_MAX) {
+	/* Reject impossible lengths before accessing either Non-secure payload. */
+	if (((rmi_pubkey_params.key_len != RMI_ALGORITHM_ECDSA_P256_LEN) &&
+	     (rmi_pubkey_params.key_len != RMI_ALGORITHM_ECDSA_P384_LEN) &&
+	     (rmi_pubkey_params.key_len != RMI_ALGORITHM_RSASSA_3072_LEN)) ||
+	    (rmi_pubkey_params.metadata_len > PUBKEY_PARAM_METADATA_LEN_MAX)) {
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
 
 	pubkey_params.key_len = rmi_pubkey_params.key_len;
 	pubkey_params.metadata_len = rmi_pubkey_params.metadata_len;
-	pubkey_params.algo =
-		(unsigned char)algo_from_key_len(rmi_pubkey_params.key_len);
 
 	/* Copy public key data from NS memory */
 	if (!ns_pubkey_buffer_read(
@@ -1478,6 +1450,8 @@ void smc_pdev_set_pubkey(unsigned long pdev_addr,
 	if (rc == DEV_ASSIGN_STATUS_SUCCESS) {
 		pdev_comm_begin_key(pd);
 		smc_rc = RMI_SUCCESS;
+	} else if (rc == DEV_ASSIGN_STATUS_KEY_VALIDATION_ERROR) {
+		smc_rc = RMI_ERROR_INPUT;
 	} else {
 		smc_rc = RMI_ERROR_DEVICE;
 	}

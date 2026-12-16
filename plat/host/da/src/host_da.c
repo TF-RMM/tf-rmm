@@ -1330,16 +1330,7 @@ int host_pdev_probe_and_setup_rids(uint16_t num_rids)
 		return -1;
 	}
 
-	if (public_key_algo == PUBLIC_KEY_ALGO_ECDSA_ECC_NIST_P256) {
-		pdev->public_key_sig_algo = RMI_SIGNATURE_ALGORITHM_ECDSA_P256;
-	} else if (public_key_algo == PUBLIC_KEY_ALGO_ECDSA_ECC_NIST_P384) {
-		pdev->public_key_sig_algo = RMI_SIGNATURE_ALGORITHM_ECDSA_P384;
-	} else {
-		pdev->public_key_sig_algo = RMI_SIGNATURE_ALGORITHM_RSASSA_3072;
-	}
-	INFO("DEV public key len/sig_algo: %ld/%d\n",
-	     pdev->public_key_len,
-	     pdev->public_key_sig_algo);
+	INFO("DEV public key len: %ld\n", pdev->public_key_len);
 
 	/* Call rmi_pdev_set_key transition PDEV to HAS_KEY */
 	rc = host_pdev_transition(pdev, true, RMI_PDEV_STATE_HAS_KEY);

@@ -159,6 +159,10 @@ struct vdev {
 COMPILER_ASSERT(sizeof(struct vdev) <= GRANULE_SIZE);
 
 struct rd;
+struct rsi_vdev_info;
+
+/* Fill the Realm ABI structure while the caller holds the PDEV and VDEV locks. */
+void vdev_get_info(const struct pdev *pd, const struct vdev *vd, struct rsi_vdev_info *vdev_info);
 
 /*
  * Look up, lock and map a VDEV while the caller holds g_rd locked and rd
