@@ -74,7 +74,9 @@ Partial progress is reported as success. If at least one block has been
 processed and a later block fails validation, hits a table boundary, exhausts
 the address list, or otherwise cannot continue in the same invocation, the
 command returns ``RMI_SUCCESS`` and places the next IPA in ``x[1]``. If no
-progress was made, the original error is returned.
+progress was made, the original error is returned. If a pending IRQ stops
+DATA_MAP, DEV_MAP or UNPROT_MAP before the first entry, the command returns
+``RMI_BUSY`` and the host can retry with the same ``base``.
 
 SRO-backed slow operations yield cooperatively when a physical IRQ is pending.
 A yielded operation returns ``RMI_INCOMPLETE`` with an SRO handle in ``x[1]``.
@@ -176,6 +178,7 @@ Map flow
              |
              v
    For each entry in that leaf while IPA < top:
+       stop if an IRQ is pending
        consume output addresses and run per-entry checks
        DATA/DEV: stamp drain-pending entry and drain backing granules
                  yield via SRO if an IRQ is pending and this block has progress
@@ -249,8 +252,8 @@ validation because one block can take multiple per-granule transitions. If
 they yield, the partially prepared block is resumed by ``RMI_OP_CONTINUE``.
 
 ``RMI_RTT_UNPROT_MAP`` has no SRO lifecycle. Each block is completed by one
-leaf S2TTE write, so a pending IRQ only stops the loop and returns terminal
-progress.
+leaf S2TTE write. An IRQ at the start of an iteration returns ``RMI_BUSY``
+before the first block or ``RMI_SUCCESS`` with the next IPA after a mapped prefix.
 
 ``RMI_RTT_DATA_MAP_INIT``
 =========================
