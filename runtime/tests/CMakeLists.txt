@@ -83,7 +83,8 @@ rmm_build_unittest(NAME host_da_e2e_tests
                        vdev_error_unlock_failure
                        vdev_error_unlock_abort
                        vdev_error_unlock_mapped
-                       vdev_freshness_lifecycle)
+                       vdev_freshness_lifecycle
+		       vdev_validate_mapping_rejects_unlocked)
 
 set_tests_properties(
     host_da_e2e_tests::pdev_ide_rsp_wait
@@ -108,6 +109,7 @@ set_tests_properties(
     host_da_e2e_tests::vdev_error_unlock_abort
     host_da_e2e_tests::vdev_error_unlock_mapped
     host_da_e2e_tests::vdev_freshness_lifecycle
+    host_da_e2e_tests::vdev_validate_mapping_rejects_unlocked
     PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
 rmm_build_unittest(NAME rsi_logger_tests

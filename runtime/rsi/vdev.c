@@ -371,7 +371,7 @@ void handle_rsi_vdev_validate_mapping(struct rec *rec,
 
 	if ((lock_set.vd->rmi_state != RMI_VDEV_STATE_LOCKED) &&
 	    (lock_set.vd->rmi_state != RMI_VDEV_STATE_STARTED)) {
-		res->smc_res.x[0] = RSI_ERROR_INPUT;
+		res->smc_res.x[0] = RSI_ERROR_DEVICE;
 		goto out_unlock;
 	}
 
