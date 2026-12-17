@@ -23,8 +23,8 @@ extern const libspdm_secured_message_callbacks_t cma_spdm_sec_msg_cbs;
 
 static unsigned char app_heap[HEAP_PAGE_COUNT * GRANULE_SIZE] __aligned(GRANULE_SIZE);
 static unsigned char shared_buf[GRANULE_SIZE] __aligned(GRANULE_SIZE);
-static unsigned char cached_request[GRANULE_SIZE];
-static unsigned char cached_response[GRANULE_SIZE];
+static unsigned char cached_request[GRANULE_SIZE] __aligned(GRANULE_SIZE);
+static unsigned char cached_response[GRANULE_SIZE] __aligned(GRANULE_SIZE);
 static struct dev_comm_exit_shared cache_exit;
 static unsigned int cache_writes;
 static unsigned int cache_yields;
@@ -56,22 +56,27 @@ extern "C" void *get_shared_mem_start(void)
 }
 
 /*
- * Model successful cache copyout through the app service interface. Reject
- * unexpected services or buffers so an invalid response cannot silently cache.
+ * Model the service's eight-byte NS writes from the granule-aligned app heap.
+ * Zero the padding and return the payload's offset in x1 (zero for an empty write).
  */
 extern "C" void el0_app_service_call4(unsigned long service,
 		unsigned long source, unsigned long offset, unsigned long destination,
 		unsigned long length, struct app_service_result *result)
 {
+	unsigned char *dst = (unsigned char *)destination;
+	size_t padding = (length == 0U) ? 0U : offset % 8U;
+
 	UNSIGNED_LONGS_EQUAL(APP_SERVICE_WRITE_TO_NS_BUF, service);
 	UNSIGNED_LONGS_EQUAL(APP_SERVICE_RW_NS_BUF_HEAP, source);
 	CHECK_TRUE(offset <= sizeof(app_heap));
 	CHECK_TRUE(length <= sizeof(app_heap) - offset);
 	CHECK_TRUE((destination == (uintptr_t)cached_request) ||
 		   (destination == (uintptr_t)cached_response));
-	CHECK_TRUE(length <= sizeof(cached_response));
-	(void)memcpy((void *)destination, app_heap + offset, length);
+	CHECK_TRUE(length <= GRANULE_SIZE - padding);
+	(void)memset(dst, 0, round_up(padding + length, 8U));
+	(void)memcpy(dst + padding, app_heap + offset, length);
 	*result = {};
+	result->x1 = padding;
 	cache_writes++;
 }
 
@@ -106,7 +111,7 @@ extern "C" void el0_app_yield(void)
 }
 
 
-/* Start a fresh exchange, including the running VCA hash where required. */
+/* Start a fresh exchange with a running hash and mark untouched NS bytes with 0xcc. */
 static void reset_cache(void)
 {
 	LONGS_EQUAL(PSA_SUCCESS, psa_hash_abort(&info->psa_hash_op));
@@ -121,6 +126,7 @@ static void reset_cache(void)
 	info->enter_args.resp_addr = (uintptr_t)cached_response;
 	(void)memset(&info->exit_args, 0, sizeof(info->exit_args));
 	(void)memset(&cache_exit, 0, sizeof(cache_exit));
+	(void)memset(cached_request, 0xcc, sizeof(cached_request));
 	(void)memset(cached_response, 0xcc, sizeof(cached_response));
 	(void)memset(response, 0, sizeof(response));
 	(void)memset(request, 0, sizeof(request));
@@ -645,6 +651,24 @@ TEST(dev_assign_response_tests, measurements_truncated)
 }
 
 /*
+ * Check the host-visible offset and payload, the zero padding in the first
+ * and last eight-byte writes, and the sentinel just beyond the written span.
+ */
+static void check_cached_message(const unsigned char *cached, size_t reported_offset,
+				 size_t expected_offset, const unsigned char *message, size_t len)
+{
+	const unsigned char zeros[8] = {};
+	size_t end = expected_offset + len;
+	const size_t aligned_end = round_up(end, 8U);
+
+	UNSIGNED_LONGS_EQUAL(expected_offset, reported_offset);
+	MEMCMP_EQUAL(zeros, cached, expected_offset);
+	MEMCMP_EQUAL(message, cached + reported_offset, len);
+	MEMCMP_EQUAL(zeros, cached + end, aligned_end - end);
+	UNSIGNED_LONGS_EQUAL(0xccU, cached[aligned_end]);
+}
+
+/*
  * TC10: Cache and hash only the complete MEASUREMENTS exchange.
  *
  * Public APIs tested:
@@ -659,17 +683,24 @@ TEST(dev_assign_response_tests, measurements_truncated)
  *   Save each request and build a response with three record bytes, a 32-byte
  *   nonce, five opaque bytes and the applicable context and signature fields.
  *   Compute a reference SHA-384 digest of the request and complete response.
- *   Append zero through seven bytes of 0xa5, then encrypt and decode the
- *   response. Reset cache state before each exchange.
+ *   Append zero through seven bytes of 0xa5, then encrypt and decode. The
+ *   decrypted response starts after a two-byte cipher header in aligned
+ *   scratch memory. Prefill both NS buffers with 0xcc before each exchange.
  *
  * Expected results:
  *   Every decode returns LIBSPDM_STATUS_SUCCESS with exactly two cache writes
- *   and one yield. Cached request and response lengths and contents match the
- *   complete messages. The byte after the cached response remains 0xcc, and
- *   the cached digest length and value match the reference SHA-384 digest.
+ *   and one yield. The reported response offset is two and the request offset
+ *   matches the saved request's alignment modulo eight. Each reported range
+ *   contains the complete message, with zero padding out to the enclosing
+ *   eight-byte boundaries and 0xcc in the next byte. The digest length and
+ *   value match the reference SHA-384 digest.
  */
 TEST(dev_assign_response_tests, measurements_cache_exact_response)
 {
+	const size_t response_offset = sizeof(spdm_secured_message_cipher_header_t);
+	const size_t request_offset = (uintptr_t)info->spdm_request % 8U;
+	const struct rmi_dev_comm_exit *exit_args = &cache_exit.rmi_dev_comm_exit;
+
 	for (uint8_t version = SPDM_MESSAGE_VERSION_12; version <= SPDM_MESSAGE_VERSION_13;
 	     version++) {
 		for (unsigned int sign = 0U; sign < 2U; sign++) {
@@ -687,13 +718,14 @@ TEST(dev_assign_response_tests, measurements_cache_exact_response)
 					request_len + complete, digest, sizeof(digest), &digest_len));
 				(void)memset(response + complete, 0xa5, padding);
 				UNSIGNED_LONGS_EQUAL(LIBSPDM_STATUS_SUCCESS, decode(complete + padding));
-				UNSIGNED_LONGS_EQUAL(complete, cache_exit.rmi_dev_comm_exit.cache_rsp_len);
-				UNSIGNED_LONGS_EQUAL(request_len, cache_exit.rmi_dev_comm_exit.cache_req_len);
+				UNSIGNED_LONGS_EQUAL(complete, exit_args->cache_rsp_len);
+				UNSIGNED_LONGS_EQUAL(request_len, exit_args->cache_req_len);
 				UNSIGNED_LONGS_EQUAL(2U, cache_writes);
 				UNSIGNED_LONGS_EQUAL(1U, cache_yields);
-				MEMCMP_EQUAL(response, cached_response, complete);
-				MEMCMP_EQUAL(request, cached_request, request_len);
-				UNSIGNED_LONGS_EQUAL(0xccU, cached_response[complete]);
+				check_cached_message(cached_response, exit_args->cache_rsp_offset,
+						     response_offset, response, complete);
+				check_cached_message(cached_request, exit_args->cache_req_offset,
+						     request_offset, request, request_len);
 				UNSIGNED_LONGS_EQUAL(digest_len, cache_exit.cached_digest.len);
 				MEMCMP_EQUAL(digest, cache_exit.cached_digest.value, digest_len);
 			}

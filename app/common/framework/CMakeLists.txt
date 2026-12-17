@@ -64,3 +64,5 @@ endif()
 
 list(APPEND RMM_EL2_STUB_LIBRARIES "rmm-app-cmn-fw")
 set(RMM_EL2_STUB_LIBRARIES ${RMM_EL2_STUB_LIBRARIES} PARENT_SCOPE)
+
+rmm_unittest_include("tests/CMakeLists.txt")
