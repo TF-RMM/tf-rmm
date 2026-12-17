@@ -431,35 +431,34 @@ ticket inside the app.
 RMM App Service Calls
 *********************
 
-Since the apps are running at EL0, it cannot perform some privileged operations
-like communicate with EL3 or copy data from NS host buffer etc. RMM provides
-some services for RMM apps (like printing). The services are required to have
-the signature
+RMM provides services for operations that an EL0 app cannot perform directly,
+such as communicating with EL3 or copying data from a Non-secure host buffer.
+An app requests a service with ``svc APP_SERVICE_CALL``. X0 selects the service
+and X1–X4 carry its four arguments. The dispatcher uses the service index to
+select a handler from a single table shared by all apps. Each handler has the
+following signature.
 
+.. code-block:: c
 
-    .. code-block:: bash
+   typedef void (*app_service_func)(struct app_data_cfg *app_data,
+                                    unsigned long arg0,
+                                    unsigned long arg1,
+                                    unsigned long arg2,
+                                    unsigned long arg3,
+                                    struct app_service_result *result);
 
-      typedef uint64_t (*app_service_func)(struct app_data_cfg *app_data,
-                                           unsigned long arg0,
-                                           unsigned long arg1,
-                                           unsigned long arg2,
-                                           unsigned long arg3);
+The dispatcher zeroes all four 64-bit fields of ``*result`` before calling the
+handler. The handler writes the fields defined by its service. When the app
+resumes, X0–X3 contain ``result->x0`` through ``result->x3``, respectively.
+``el0_app_service_call4()`` stores all four values in the caller's result
+structure. Apps that need only X0 can use ``el0_app_service_call()``.
 
-Services are expected to be thread safe.
-
-Some services can call other apps to perform its functionality (like PRNG). But
-this kind of nesting is limited to one other app to avoid interdependencies
+Service handlers must be thread safe. A handler may call one other app, as the
+random service does. Nesting is limited to one level to avoid interdependencies
 between apps.
 
-Services are stored in a function pointer array. There is a single array in the
-system.
-
-The RMM app that calls a service must do an SVC with a predefined immediate
-value. The index of the service to be executed is selected by the value of the
-X0 register.
-
-The el0_app framework calls app_enter in a loop. It exits the loop
-if the SVC immediate value reports function return or yield (in future).
+The framework resumes the calling app after handling a service. It returns to
+the app's EL2 caller when the app exits or yields.
 
 For Root Port IDE services and asynchronous completion handling, see
 :ref:`ide_key_management_completion`.
