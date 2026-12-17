@@ -22,12 +22,11 @@ index 2d28bfd..3635850 100644
  
  /*
   * This code has long lines and is easier to read because of
-@@ -1020,3 +1023,5 @@ IEEE754_SingleIsNonTrivialNaN(const uint32_t uSingle)
+@@ -1020,3 +1023,4 @@ IEEE754_SingleIsNonTrivialNaN(const uint32_t uSingle)
     return 0;
  }
  
 +#endif /* ! USEFULBUF_DISABLE_ALL_FLOAT */
-+
 diff --git a/src/ieee754.h b/src/ieee754.h
 index b7a3107..dd19e9f 100644
 --- a/src/ieee754.h
