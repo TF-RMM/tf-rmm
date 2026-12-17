@@ -29,9 +29,9 @@
  * Finalize the partial-progress result of a range-aware map command.
  * If at least one block was mapped (@out_top > @base), return
  * RMI_SUCCESS: the host treats the call as partial progress regardless
- * of which per-block error stopped the loop. Populate res->x[1] only
- * when the final return value is RMI_SUCCESS; otherwise leave it
- * untouched (per IPBSPY: out_top is UNKNOWN on error).
+ * of which per-block error stopped the loop. If an IRQ stopped the loop
+ * before the first block, return RMI_BUSY so the host retries at @base.
+ * Populate res->x[1] only on success (per IPBSPY: out_top is UNKNOWN on error).
  *
  * Shared by range-aware map entry / continue paths.
  */
@@ -41,14 +41,11 @@ static unsigned long map_partial_progress_finalize(struct smc_result *res,
 						   unsigned long base)
 {
 	if (out_top > base) {
-		ret = RMI_SUCCESS;
-	}
-
-	if (ret == RMI_SUCCESS) {
 		res->x[1] = out_top;
+		return RMI_SUCCESS;
 	}
 
-	return ret;
+	return (ret == RMI_SUCCESS) ? RMI_BUSY : ret;
 }
 
 static bool rtt_map_irq_pending(void)
@@ -686,8 +683,8 @@ static void sro_map_ctx_init(struct sro_map_ctx *ctx,
  * list_count at bits 15:2). Other flag fields are ignored.
  *
  * Output on terminal progress:
- *   x[0] = RMI_SUCCESS | RMI_ERROR_*
- *   x[1] = out_top (IPA past the last successfully mapped block)
+ *   x[0] = RMI_SUCCESS | RMI_BUSY | RMI_BLOCKED | RMI_ERROR_*
+ *   x[1] = out_top on success (IPA past the last successfully mapped block)
  *
  * Output on yield (drain of one block in flight):
  *   x[0] = RMI_INCOMPLETE | RMI_OP_MEM_REQ_NONE | RMI_OP_CANNOT_CANCEL
@@ -1269,13 +1266,12 @@ static unsigned long unprot_map_one_entry(struct s2tt_context *s2_ctx,
  * range can supply multiple entries in the same leaf table.
  *
  * Output:
- *   x[0] = RMI_SUCCESS | RMI_ERROR_*
- *   x[1] = out_top (IPA past the last successfully mapped block)
+ *   x[0] = RMI_SUCCESS | RMI_BUSY | RMI_ERROR_*
+ *   x[1] = out_top on success (IPA past the last successfully mapped block)
  *
  * No SRO lifecycle: every block completes synchronously with a single
  * leaf s2tte write, so there is nothing for a continue handler to
- * resume. Yield on IRQ is reported as partial progress, not as an
- * RMI_INCOMPLETE handle.
+ * resume. An IRQ before the first block returns RMI_BUSY.
  */
 void smc_rtt_unprot_map(unsigned long rd_addr,
 			unsigned long base,
@@ -1696,8 +1692,8 @@ static unsigned long dev_map_one_entry(struct s2tt_context *s2_ctx,
  * LIST_COUNT is the descriptor count for LIST.
  *
  * Output on terminal progress:
- *   x[0] = RMI_SUCCESS | RMI_BLOCKED | RMI_ERROR_*
- *   x[1] = out_top (IPA past the last successfully mapped block)
+ *   x[0] = RMI_SUCCESS | RMI_BUSY | RMI_BLOCKED | RMI_ERROR_*
+ *   x[1] = out_top on success (IPA past the last successfully mapped block)
  *
  * Output on yield (drain of one block in flight):
  *   x[0] = RMI_INCOMPLETE | RMI_OP_MEM_REQ_NONE | RMI_OP_CANNOT_CANCEL

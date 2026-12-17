@@ -357,10 +357,24 @@ TEST(rtt_data_map_tests, already_mapped_same_pa_is_idempotent)
 
 #ifdef RMM_RTT_MAP_UNMAP_CHECK_ISR_EL1
 /*
- * If DATA_MAP sees a pending IRQ before popping the first descriptor, report
- * zero progress as success with out_top equal to base.
+ * TC10: Retry DATA_MAP after an IRQ before the first descriptor.
+ *
+ * Public APIs tested:
+ *   smc_rtt_data_map().
+ *
+ * Aim:
+ *   Verify that an IRQ before the first page is mapped returns RMI_BUSY.
+ *
+ * Method:
+ *   Request a single-page mapping with an IRQ pending. Inspect the granule
+ *   and RTT entry, clear the IRQ and retry the same request.
+ *
+ * Expected results:
+ *   The first call returns RMI_BUSY. The granule stays delegated and the IPA
+ *   stays unassigned with no drain pending. The retry maps the page and
+ *   returns RMI_SUCCESS with out_top at the end of the page.
  */
-TEST(rtt_data_map_tests, irq_before_first_descriptor_reports_base_out_top)
+TEST(rtt_data_map_tests, irq_before_first_descriptor_returns_busy)
 {
 	struct test_data_ctx ctx;
 	struct smc_result res = {};
@@ -373,7 +387,6 @@ TEST(rtt_data_map_tests, irq_before_first_descriptor_reports_base_out_top)
 
 	data_pa = reserve_delegated_granules(1U);
 	desc = make_data_map_desc(1UL, data_pa);
-	res.x[1] = TEST_DATA_PAGE_TOP;
 
 	prime_isr_yield_before_data_map_pop();
 
@@ -381,10 +394,17 @@ TEST(rtt_data_map_tests, irq_before_first_descriptor_reports_base_out_top)
 			 make_data_map_flags(RMI_ADDR_TYPE_SINGLE),
 			 desc, &res);
 
-	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
-	CHECK_EQUAL(TEST_DATA_IPA_BASE, res.x[1]);
+	CHECK_EQUAL(RMI_BUSY, res.x[0]);
 	expect_data_granule_delegated(data_pa);
 	expect_ipa_unassigned_no_drain(&ctx, TEST_DATA_IPA_BASE);
+
+	prime_isr_no_pending_irq();
+	smc_rtt_data_map(ctx.rd, TEST_DATA_IPA_BASE, TEST_DATA_PAGE_TOP,
+			 make_data_map_flags(RMI_ADDR_TYPE_SINGLE),
+			 desc, &res);
+	CHECK_EQUAL(RMI_SUCCESS, res.x[0]);
+	CHECK_EQUAL(TEST_DATA_PAGE_TOP, res.x[1]);
+	expect_ipa_assigned_ram_to_pa(&ctx, TEST_DATA_IPA_BASE, data_pa);
 }
 #endif
 
