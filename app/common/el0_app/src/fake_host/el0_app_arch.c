@@ -100,14 +100,16 @@ void *get_heap_start(void)
  * Write the service call request directly to the process pipe, yield to the
  * main loop, and read back the results when resumed.
  */
-unsigned long el0_app_service_call(unsigned long service_index,
-				   unsigned long arg0,
-				   unsigned long arg1,
-				   unsigned long arg2,
-				   unsigned long arg3)
+void el0_app_service_call4(unsigned long service_index,
+			   unsigned long arg0,
+			   unsigned long arg1,
+			   unsigned long arg2,
+			   unsigned long arg3,
+			   struct app_service_result *result)
 {
 	struct app_instance_data_t *app_data = get_current_instance_data();
 
+	assert(result != NULL);
 	assert(app_data->read_fd >= 0);
 	assert(app_data->write_fd >= 0);
 
@@ -128,15 +130,29 @@ unsigned long el0_app_service_call(unsigned long service_index,
 	mco_yield(mco_running());
 
 	/* Resumed: read response directly from process pipe */
-	unsigned long retval;
+	struct app_service_result service_result;
 	size_t heap_size;
 
-	READ_OR_EXIT(app_data->read_fd, &retval, sizeof(retval));
+	READ_OR_EXIT(app_data->read_fd, &service_result, sizeof(service_result));
 	READ_OR_EXIT(app_data->read_fd, shared_buffer, sizeof(shared_buffer));
 	READ_OR_EXIT(app_data->read_fd, &heap_size, sizeof(size_t));
 	assert(heap_size == app_data->heap_size);
 	READ_OR_EXIT(app_data->read_fd, app_data->heap_start, app_data->heap_size);
-	return retval;
+
+	/* The result pointer can refer to the restored shared buffer or heap. */
+	*result = service_result;
+}
+
+unsigned long el0_app_service_call(unsigned long service_index,
+				   unsigned long arg0,
+				   unsigned long arg1,
+				   unsigned long arg2,
+				   unsigned long arg3)
+{
+	struct app_service_result result;
+
+	el0_app_service_call4(service_index, arg0, arg1, arg2, arg3, &result);
+	return result.x0;
 }
 
 void el0_app_yield(void)

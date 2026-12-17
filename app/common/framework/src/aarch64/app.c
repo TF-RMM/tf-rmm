@@ -768,14 +768,20 @@ static void app_run_internal(struct app_data_cfg *app_data,
 				app_data->exit_flag = (uint32_t)APP_EXIT_SVC_YIELD_FLAG;
 				break;
 			} else if (imm16 == APP_SERVICE_CALL) {
+				struct app_service_result result;
+
 				app_data->exit_flag = (uint32_t)APP_EXIT_SVC_SERVICE_FLAG;
-				app_reg_ctx->app_regs[0] =
-					call_app_service(app_reg_ctx->app_regs[0],
+				call_app_service(app_reg_ctx->app_regs[0],
 							 app_data,
 							 app_reg_ctx->app_regs[1],
 							 app_reg_ctx->app_regs[2],
 							 app_reg_ctx->app_regs[3],
-							 app_reg_ctx->app_regs[4]);
+							 app_reg_ctx->app_regs[4],
+							 &result);
+				app_reg_ctx->app_regs[0] = result.x0;
+				app_reg_ctx->app_regs[1] = result.x1;
+				app_reg_ctx->app_regs[2] = result.x2;
+				app_reg_ctx->app_regs[3] = result.x3;
 				continue;
 			}
 		}

@@ -22,11 +22,12 @@
 #include <stdint.h>
 #include <string.h>
 
-typedef uint64_t (*app_service_func)(struct app_data_cfg *app_data,
+typedef void (*app_service_func)(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3);
+			  unsigned long arg3,
+			  struct app_service_result *result);
 
 struct ns_rw_data {
 	uintptr_t app_buf;
@@ -54,11 +55,12 @@ static struct log_message_buf log_messages[MAX_CPUS];
  *  - arg0: The character to be printed/buffered
  *  - arg1: Flag to flush the buffered message
 */
-static uint64_t app_service_print(struct app_data_cfg *app_data,
+static void app_service_print(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
 	char character = (char)arg0;
 	unsigned int cpuid = my_cpuid();
@@ -68,12 +70,13 @@ static uint64_t app_service_print(struct app_data_cfg *app_data,
 	(void)app_data;
 	(void)arg2;
 	(void)arg3;
+	(void)result;
 
 	/* Flush buffer if flag is set or terminating character */
 	if ((arg1 != 0U) || (character == '\0') || (character == '\n')) {
 		/* Check if buffer is empty */
 		if ((buf->len == 0U) && (character != '\n')) {
-			return 0;
+			return;
 		}
 
 		/* Append the newline character if exists */
@@ -90,7 +93,7 @@ static uint64_t app_service_print(struct app_data_cfg *app_data,
 
 		/* Clear the buffer for next message */
 		buf->len = 0;
-		return 0;
+		return;
 	}
 
 	/* Only continue writing the message if under buffer size */
@@ -109,14 +112,14 @@ static uint64_t app_service_print(struct app_data_cfg *app_data,
 			buf->len = message_max;
 		}
 	}
-	return 0;
 }
 
-static uint64_t app_service_get_random(struct app_data_cfg *app_data,
+static void app_service_get_random(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
 	size_t len = arg0;
 	int ret;
@@ -127,7 +130,8 @@ static uint64_t app_service_get_random(struct app_data_cfg *app_data,
 	(void)arg3;
 
 	if (len >= GRANULE_SIZE) {
-		return (uint64_t)(-EINVAL);
+		result->x0 = (uint64_t)(-EINVAL);
+		return;
 	}
 
 	/* TODO: The random app generates the random values to the shared memory between
@@ -150,18 +154,20 @@ static uint64_t app_service_get_random(struct app_data_cfg *app_data,
 		app_unmap_shared_page(app_data);
 	}
 
-	return ret;
+	result->x0 = ret;
 }
 
-static uint64_t app_service_get_realm_attestation_key(struct app_data_cfg *app_data,
+static void app_service_get_realm_attestation_key(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
 	uintptr_t buf;
 	size_t attest_key_size;
-	struct service_get_realm_attestation_key_struct *shared_page;
+	size_t shared_buf_size = rmm_el3_ifc_get_shared_buf_size();
+	void *shared_page;
 
 	(void)arg0;
 	(void)arg1;
@@ -174,65 +180,68 @@ static uint64_t app_service_get_realm_attestation_key(struct app_data_cfg *app_d
 	buf = rmm_el3_ifc_get_shared_buf_locked();
 
 	if (rmm_el3_ifc_get_realm_attest_key(buf,
-				rmm_el3_ifc_get_shared_buf_size(),
+				shared_buf_size,
 				&attest_key_size,
 				ATTEST_KEY_CURVE_ECC_SECP384R1) != 0) {
 		rmm_el3_ifc_release_shared_buf();
-		return (uint64_t)(-EINVAL);
+		result->x0 = (uint64_t)(-EINVAL);
+		return;
 	}
 
-	if (attest_key_size >= APP_MAX_ATTEST_KEY_SIZE) {
-		return (uint64_t)(-EINVAL);
+	if ((attest_key_size > APP_MAX_ATTEST_KEY_SIZE) ||
+	    (attest_key_size > shared_buf_size)) {
+		(void)memset((uint8_t *)buf, 0, MIN(attest_key_size, shared_buf_size));
+		rmm_el3_ifc_release_shared_buf();
+		result->x0 = (uint64_t)(-EINVAL);
+		return;
 	}
 
 	shared_page = app_data->el2_shared_page;
 	assert(shared_page != NULL);
-	shared_page->attest_key_buf_size = attest_key_size;
-	(void)memcpy((void *)shared_page->attest_key_buf,
-		     (void *)buf, shared_page->attest_key_buf_size);
+	(void)memcpy(shared_page, (void *)buf, attest_key_size);
 
 	/* Clear the private key from the buffer */
 	(void)memset((uint8_t *)buf, 0, attest_key_size);
 
 	rmm_el3_ifc_release_shared_buf();
-
-	return 0;
+	result->x1 = attest_key_size;
 }
 
-static uint64_t app_service_get_platform_token(struct app_data_cfg *app_data,
+static void app_service_get_platform_token(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
 	size_t current_hunk_len = 0;
 	size_t bytes_remaining = 0;
 	size_t hash_size = arg0;
 	int ret;
 	uintptr_t shared_buf;
-	void *shared_page_void;
-	struct service_get_platform_token_struct *shared_page_get_plat_token;
-
-	size_t service_token_buf_len = sizeof(shared_page_get_plat_token->token_hunk_buf);
+	void *shared_page;
+	size_t shared_buf_size;
 
 	(void)arg1;
 	(void)arg2;
 	(void)arg3;
 
 	if (hash_size >= GRANULE_SIZE) {
-		return (uint64_t)(-EINVAL);
+		result->x0 =  (uint64_t)(-EINVAL);
+		return;
 	}
 
 	shared_buf = rmm_el3_ifc_get_shared_buf_locked();
+	shared_buf_size = rmm_el3_ifc_get_shared_buf_size();
 
-	shared_page_void = app_data->el2_shared_page;
-	assert(shared_page_void != NULL);
-	(void)memcpy((void *)shared_buf, shared_page_void, hash_size);
+	shared_page = app_data->el2_shared_page;
+	assert(shared_page != NULL);
+	(void)memcpy((void *)shared_buf, shared_page, hash_size);
 
 	do {
 		ret = rmm_el3_ifc_get_platform_token(
 			shared_buf,
-			service_token_buf_len,
+			MIN(GRANULE_SIZE, shared_buf_size),
 			hash_size,
 			&current_hunk_len,
 			&bytes_remaining);
@@ -241,33 +250,30 @@ static uint64_t app_service_get_platform_token(struct app_data_cfg *app_data,
 	if (ret != E_RMM_OK) {
 		assert(ret != 0);
 		rmm_el3_ifc_release_shared_buf();
-		return (uint64_t)ret;
+		result->x0 = (uint64_t)ret;
+		return;
 	}
 
-	shared_page_get_plat_token = app_data->el2_shared_page;
-	assert(shared_page_get_plat_token != NULL);
 	assert(current_hunk_len <= GRANULE_SIZE);
-	assert(current_hunk_len <= sizeof(shared_page_get_plat_token->token_hunk_buf));
 	/* coverity[misra_c_2012_rule_21_18_violation:SUPPRESS] */
-	(void)memcpy((void *)shared_page_get_plat_token->token_hunk_buf, (void *)shared_buf, current_hunk_len);
+	(void)memcpy(shared_page, (void *)shared_buf, current_hunk_len);
 	rmm_el3_ifc_release_shared_buf();
 
-	shared_page_get_plat_token->token_hunk_len = current_hunk_len;
-	shared_page_get_plat_token->remaining_len = bytes_remaining;
-
-	return 0;
+	result->x1 = current_hunk_len;
+	result->x2 = bytes_remaining;
 }
 
 #if ATTEST_EL3_TOKEN_SIGN
-static uint64_t app_service_get_realm_attest_pub_key_from_el3(struct app_data_cfg *app_data,
+static void app_service_get_realm_attest_pub_key_from_el3(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
 	uintptr_t buf;
 	size_t attest_key_size;
-	struct service_get_realm_attestation_pub_key_struct *shared_page;
+	void *shared_page;
 
 	(void)arg0;
 	(void)arg1;
@@ -285,24 +291,25 @@ static uint64_t app_service_get_realm_attest_pub_key_from_el3(struct app_data_cf
 			&attest_key_size,
 			ATTEST_KEY_CURVE_ECC_SECP384R1) != 0) {
 		rmm_el3_ifc_release_shared_buf();
-		return -EINVAL;
+		result->x0 = -EINVAL;
+		return;
 	}
 
 	shared_page = app_data->el2_shared_page;
-	assert(attest_key_size <= sizeof(shared_page->attest_pub_key_buf));
-	shared_page->attest_pub_key_buf_size = attest_key_size;
-	memcpy((void *)&(shared_page->attest_pub_key_buf), (const void *)buf, attest_key_size);
+	assert(shared_page != NULL);
+	assert(attest_key_size <= GRANULE_SIZE);
+	memcpy(shared_page, (const void *)buf, attest_key_size);
 	rmm_el3_ifc_release_shared_buf();
-	return 0;
+	result->x1 = attest_key_size;
 }
 
-static uint64_t app_service_el3_token_sign_queue_try_enqueue(struct app_data_cfg *app_data,
+static void app_service_el3_token_sign_queue_try_enqueue(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
-	uint64_t ret;
 	struct service_el3_token_sign_request *request = app_data->el2_shared_page;
 
 	(void)arg0;
@@ -310,15 +317,15 @@ static uint64_t app_service_el3_token_sign_queue_try_enqueue(struct app_data_cfg
 	(void)arg2;
 	(void)arg3;
 
-	ret = el3_token_sign_queue_try_enqueue(request);
-	return ret;
+	result->x0 = el3_token_sign_queue_try_enqueue(request);
 }
 
-static uint64_t app_service_el3_ifc_el3_token_sign_supported(struct app_data_cfg *app_data,
+static void app_service_el3_ifc_el3_token_sign_supported(struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
 	(void)app_data;
 	(void)arg0;
@@ -326,7 +333,7 @@ static uint64_t app_service_el3_ifc_el3_token_sign_supported(struct app_data_cfg
 	(void)arg2;
 	(void)arg3;
 
-	return rmm_el3_ifc_el3_token_sign_supported();
+	result->x0 = rmm_el3_ifc_el3_token_sign_supported();
 }
 #endif
 
@@ -409,20 +416,21 @@ static struct ns_rw_data validate_and_get_ns_rw_data(struct app_data_cfg *app_da
  *	0	- Success
  *	-EINVAL	- Failure
  */
-static uint64_t app_service_write_to_ns_buf(struct app_data_cfg *app_data,
+static void app_service_write_to_ns_buf(struct app_data_cfg *app_data,
 	unsigned long app_buf_id,
 	unsigned long app_buf_offset,
 	unsigned long ns_addr,
-	unsigned long buf_len)
+	unsigned long buf_len,
+	struct app_service_result *result)
 {
 	bool ns_access_ok;
 	size_t gr_offset;
-	size_t *shared_page;
 	struct ns_rw_data rw_data = validate_and_get_ns_rw_data(app_data, app_buf_id,
 		app_buf_offset, ns_addr, buf_len, false);
 
 	if (!rw_data.valid) {
-		return (uint64_t)(-EINVAL);
+		result->x0 = (uint64_t)(-EINVAL);
+		return;
 	}
 
 	ns_access_ok = ns_buffer_write_unaligned_addr(SLOT_NS,
@@ -432,14 +440,11 @@ static uint64_t app_service_write_to_ns_buf(struct app_data_cfg *app_data,
 	if (!ns_access_ok) {
 		ERROR("%s ns buffer read failed for ns addr 0x%lx and app_buf 0x%lx\n",
 				__func__, ns_addr, rw_data.app_buf);
-		return (uint64_t)(-EINVAL);
+		result->x0 = (uint64_t)(-EINVAL);
+		return;
 	}
-	shared_page = (size_t *)app_data->el2_shared_page;
-	assert(shared_page != NULL);
 	/* coverity[misra_c_2012_rule_9_1_violation:SUPPRESS] */
-	*shared_page = gr_offset;
-
-	return 0;
+	result->x1 = gr_offset;
 }
 
 /*
@@ -461,18 +466,20 @@ static uint64_t app_service_write_to_ns_buf(struct app_data_cfg *app_data,
  *	0	- Success
  *	-EINVAL	- Failure
  */
-static uint64_t app_service_read_from_ns_buf_aligned(struct app_data_cfg *app_data,
+static void app_service_read_from_ns_buf_aligned(struct app_data_cfg *app_data,
 	unsigned long app_buf_id,
 	unsigned long app_buf_offset,
 	unsigned long ns_addr,
-	unsigned long buf_len)
+	unsigned long buf_len,
+	struct app_service_result *result)
 {
 	bool ns_access_ok;
 	struct ns_rw_data rw_data = validate_and_get_ns_rw_data(app_data, app_buf_id,
 		app_buf_offset, ns_addr, buf_len, true);
 
 	if (!rw_data.valid) {
-		return (uint64_t)(-EINVAL);
+		result->x0 = (uint64_t)(-EINVAL);
+		return;
 	}
 
 	ns_access_ok = ns_buffer_read_addr(SLOT_NS, rw_data.ns_addr & GRANULE_MASK,
@@ -481,10 +488,9 @@ static uint64_t app_service_read_from_ns_buf_aligned(struct app_data_cfg *app_da
 	if (!ns_access_ok) {
 		ERROR("%s ns buffer read failed for ns addr 0x%lx and app_buf 0x%lx\n",
 				__func__, ns_addr, rw_data.app_buf);
-		return (uint64_t)(-EINVAL);
+		result->x0 = (uint64_t)(-EINVAL);
+		return;
 	}
-
-	return 0;
 }
 
 /*
@@ -513,11 +519,12 @@ static struct dev_assign_ide_ctx *app_service_ide_ctx(struct app_data_cfg *app_d
  * Validate EL0's PDEV address against its granule before passing it to the IDE library.
  * Return a generic errno; EL2 retains pending work and collected results.
  */
-static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
+static void app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 				      unsigned long kslot,
 				      unsigned long is_rx,
 				      unsigned long sub_stream,
-				      unsigned long arg3)
+				      unsigned long arg3,
+				      struct app_service_result *result)
 {
 	struct service_rp_ide_op_struct *params;
 	struct dev_assign_ide_ctx *ctx;
@@ -532,7 +539,8 @@ static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 	pdev_addr = params->owner_id;
 	ctx = app_service_ide_ctx(app_data, pdev_addr);
 	if (ctx == NULL) {
-		return (uint64_t)-EINVAL;
+		result->x0 = (uint64_t)-EINVAL;
+		return;
 	}
 
 	/* pci_ide_km_aes_256_gcm_key_buffer_t uses 8 bytes for IV */
@@ -547,7 +555,7 @@ static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
 				     (struct el3_ifc_rp_ide_key *)&params->key,
 				     &iv, ctx, pdev_addr);
 
-	return (uint64_t)rmm_errno_to_generic_errno(rc);
+	result->x0 = (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
 /*
@@ -555,11 +563,12 @@ static uint64_t app_service_rp_ide_key_program(struct app_data_cfg *app_data,
  * Validate EL0's PDEV address against its granule before passing it to the IDE library.
  * Return a generic errno; EL2 retains pending work and collected results.
  */
-static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
+static void app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 				      unsigned long kslot,
 				      unsigned long is_rx,
 				      unsigned long sub_stream,
-				      unsigned long arg3)
+				      unsigned long arg3,
+				      struct app_service_result *result)
 {
 	struct service_rp_ide_op_struct *params;
 	struct dev_assign_ide_ctx *ctx;
@@ -573,7 +582,8 @@ static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 	pdev_addr = params->owner_id;
 	ctx = app_service_ide_ctx(app_data, pdev_addr);
 	if (ctx == NULL) {
-		return (uint64_t)-EINVAL;
+		result->x0 = (uint64_t)-EINVAL;
+		return;
 	}
 
 	rc = dev_assign_ide_key_set_go(params->ecam_addr, params->rp_id,
@@ -581,7 +591,7 @@ static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
 				       sub_stream, params->ide_sid,
 				       ctx, pdev_addr);
 
-	return (uint64_t)rmm_errno_to_generic_errno(rc);
+	result->x0 = (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
 /*
@@ -589,11 +599,12 @@ static uint64_t app_service_rp_ide_key_set_go(struct app_data_cfg *app_data,
  * Validate EL0's PDEV address against its granule before passing it to the IDE library.
  * Return a generic errno; EL2 retains pending work and collected results.
  */
-static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
+static void app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
 				      unsigned long kslot,
 				      unsigned long is_rx,
 				      unsigned long sub_stream,
-				      unsigned long arg3)
+				      unsigned long arg3,
+				      struct app_service_result *result)
 {
 	struct service_rp_ide_op_struct *params;
 	struct dev_assign_ide_ctx *ctx;
@@ -607,7 +618,8 @@ static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
 	pdev_addr = params->owner_id;
 	ctx = app_service_ide_ctx(app_data, pdev_addr);
 	if (ctx == NULL) {
-		return (uint64_t)-EINVAL;
+		result->x0 = (uint64_t)-EINVAL;
+		return;
 	}
 
 	rc = dev_assign_ide_key_set_stop(params->ecam_addr, params->rp_id,
@@ -615,7 +627,7 @@ static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
 					 sub_stream, params->ide_sid,
 					 ctx, pdev_addr);
 
-	return (uint64_t)rmm_errno_to_generic_errno(rc);
+	result->x0 = (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
 /*
@@ -623,11 +635,12 @@ static uint64_t app_service_rp_ide_key_set_stop(struct app_data_cfg *app_data,
  * Validate EL0's PDEV address against its granule before passing it to the IDE library.
  * Return a generic errno; EL2 retains pending work and collected results.
  */
-static uint64_t app_service_rp_ide_key_set_poll(struct app_data_cfg *app_data,
+static void app_service_rp_ide_key_set_poll(struct app_data_cfg *app_data,
 						unsigned long kslot,
 						unsigned long is_rx,
 						unsigned long sub_stream,
-						unsigned long arg3)
+						unsigned long arg3,
+						struct app_service_result *result)
 {
 	int rc;
 	struct service_rp_ide_op_struct *params;
@@ -641,7 +654,8 @@ static uint64_t app_service_rp_ide_key_set_poll(struct app_data_cfg *app_data,
 	pdev_addr = params->owner_id;
 	ctx = app_service_ide_ctx(app_data, pdev_addr);
 	if (ctx == NULL) {
-		return (uint64_t)-EINVAL;
+		result->x0 = (uint64_t)-EINVAL;
+		return;
 	}
 
 	rc = dev_assign_ide_key_set_poll(params->ecam_addr, params->rp_id,
@@ -649,35 +663,40 @@ static uint64_t app_service_rp_ide_key_set_poll(struct app_data_cfg *app_data,
 					 sub_stream, params->ide_sid,
 					 ctx, pdev_addr);
 
-	return (uint64_t)rmm_errno_to_generic_errno(rc);
+	result->x0 = (uint64_t)rmm_errno_to_generic_errno(rc);
 }
 
-static uint64_t app_service_ns_mmio_read_4(struct app_data_cfg *app_data,
+static void app_service_ns_mmio_read_4(struct app_data_cfg *app_data,
 			  unsigned long mmio_addr,
 			  unsigned long offset,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
+	uint32_t data = 0U;
+
 	(void)arg2;
 	(void)arg3;
 
 	assert(offset <= UINT32_MAX);
-	assert(app_data->el2_shared_page != NULL);
-	return (uint64_t)ns_mmio_read_4(mmio_addr, (unsigned int)offset,
-					(uint32_t *)app_data->el2_shared_page);
+	result->x0 = (uint64_t)ns_mmio_read_4(mmio_addr, (unsigned int)offset,
+					&data);
+	result->x1 = data;
+	(void)app_data;
 }
 
-static uint64_t app_service_realm_mmio_write_4(struct app_data_cfg *app_data,
+static void app_service_realm_mmio_write_4(struct app_data_cfg *app_data,
 			  unsigned long mmio_addr,
 			  unsigned long offset,
 			  unsigned long data,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
 	(void)app_data;
 	(void)arg3;
 
 	assert(offset <= UINT32_MAX);
-	return (uint64_t)realm_mmio_write_4(mmio_addr, (unsigned int)offset,
+	result->x0 = (uint64_t)realm_mmio_write_4(mmio_addr, (unsigned int)offset,
 						    (uint32_t)data);
 }
 
@@ -701,20 +720,19 @@ static app_service_func service_functions[APP_SERVICE_COUNT] = {
 	[APP_SERVICE_RP_IDE_KEY_SET_POLL] = app_service_rp_ide_key_set_poll
 };
 
-uint64_t call_app_service(unsigned long service_id,
+void call_app_service(unsigned long service_id,
 			  struct app_data_cfg *app_data,
 			  unsigned long arg0,
 			  unsigned long arg1,
 			  unsigned long arg2,
-			  unsigned long arg3)
+			  unsigned long arg3,
+			  struct app_service_result *result)
 {
-	(void)arg0;
-	(void)arg1;
-	(void)arg2;
-	(void)arg3;
-
 	assert(service_id < APP_SERVICE_COUNT);
 	assert(service_functions[service_id] != NULL);
+	assert(result != NULL);
 
-	return service_functions[service_id](app_data, arg0, arg1, arg2, arg3);
+	*result = (struct app_service_result){ 0 };
+
+	service_functions[service_id](app_data, arg0, arg1, arg2, arg3, result);
 }

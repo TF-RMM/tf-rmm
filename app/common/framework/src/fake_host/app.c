@@ -404,6 +404,7 @@ static unsigned long app_run_internal(struct app_data_cfg *app_data,
 			app_data->exit_flag = (uint32_t)APP_EXIT_SVC_YIELD_FLAG;
 			break;
 		} else if (reason == APP_SERVICE_CALL) {
+			struct app_service_result result;
 
 			unsigned long service_index;
 			unsigned long arg0;
@@ -425,7 +426,8 @@ static unsigned long app_run_internal(struct app_data_cfg *app_data,
 			READ_OR_EXIT(app_process_data->fd_app_process_to_rmm,
 				app_data->app_heap, app_heap_size);
 
-			retval = call_app_service(service_index, app_data, arg0, arg1, arg2, arg3);
+			call_app_service(service_index, app_data, arg0, arg1, arg2, arg3,
+					 &result);
 
 			const unsigned long command = RUN_APP_INSTANCE;
 
@@ -435,7 +437,7 @@ static unsigned long app_run_internal(struct app_data_cfg *app_data,
 				sizeof(app_data->inst_id));
 
 			WRITE_OR_EXIT(app_process_data->fd_rmm_to_app_process,
-				&retval, sizeof(retval));
+				&result, sizeof(result));
 			WRITE_OR_EXIT(app_process_data->fd_rmm_to_app_process,
 				shared_page, GRANULE_SIZE);
 			WRITE_OR_EXIT(app_process_data->fd_rmm_to_app_process,

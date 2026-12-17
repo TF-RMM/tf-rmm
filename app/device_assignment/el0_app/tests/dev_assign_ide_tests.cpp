@@ -131,6 +131,12 @@ extern "C" unsigned long el0_app_service_call(unsigned long service,
 	return (unsigned long)(long)rc;
 }
 
+extern "C" void el0_app_service_call4(unsigned long, unsigned long,
+		unsigned long, unsigned long, unsigned long, struct app_service_result *)
+{
+	FAIL("Unexpected four-result app service call");
+}
+
 /* Model successful DVSEC setup and count teardown so pending work cannot release it. */
 extern "C" int dvsec_init(struct dev_assign_info *)
 {

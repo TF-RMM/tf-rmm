@@ -18,6 +18,24 @@
 #include <smc-rmi.h>
 #include <string.h>
 
+static int app_write_to_ns_buf(unsigned long app_buf_id,
+			       unsigned long app_buf_offset,
+			       unsigned long ns_addr, unsigned long buf_len,
+			       size_t *ns_buf_offset)
+{
+	struct app_service_result result;
+
+	el0_app_service_call4(APP_SERVICE_WRITE_TO_NS_BUF, app_buf_id,
+			      app_buf_offset, ns_addr, buf_len, &result);
+	if (ns_buf_offset != NULL) {
+		/* coverity[uninit_use:SUPPRESS] */
+		*ns_buf_offset = result.x1;
+	}
+
+	/* coverity[uninit_use:SUPPRESS] */
+	return (int)result.x0;
+}
+
 /*
  * Copy communication inputs and clear exit flags for an exclusively owned app
  * instance with a valid shared buffer, both on command entry and after a yield.
@@ -106,6 +124,7 @@ static libspdm_return_t spdm_send_message(void *spdm_context,
 {
 	struct dev_assign_info *info;
 	int rc;
+	size_t ns_buf_offset;
 	uintptr_t buf_offset;
 
 	info = spdm_to_dev_assign_info(spdm_context);
@@ -137,11 +156,11 @@ static libspdm_return_t spdm_send_message(void *spdm_context,
 	 * Sending the message. Device communication request is written to the
 	 * NS buffer.
 	 */
-	rc = (int)el0_app_service_call(APP_SERVICE_WRITE_TO_NS_BUF,
-		APP_SERVICE_RW_NS_BUF_HEAP, (unsigned long)buf_offset,
-		info->enter_args.req_addr, request_size_align);
+	rc = app_write_to_ns_buf(APP_SERVICE_RW_NS_BUF_HEAP,
+		(unsigned long)buf_offset, info->enter_args.req_addr,
+		request_size_align, &ns_buf_offset);
 	/* NS start offset is expected to be 0. */
-	if (*((size_t *)info->shared_buf) != 0U) {
+	if (ns_buf_offset != 0U) {
 		return LIBSPDM_STATUS_SEND_FAIL;
 	}
 
@@ -317,15 +336,13 @@ static int dev_assign_dev_comm_set_cache(struct dev_assign_info *info, void *cac
 			 * In case of secure message the NS buffer is overwritten with
 			 * the decrypted data.
 			 */
-			rc = (int)el0_app_service_call(APP_SERVICE_WRITE_TO_NS_BUF,
-				APP_SERVICE_RW_NS_BUF_HEAP, (uintptr_t)cache_src -
-					(uintptr_t)(info->send_recv_buffer),
-				info->enter_args.resp_addr, cache_len);
+			rc = app_write_to_ns_buf(APP_SERVICE_RW_NS_BUF_HEAP,
+				(uintptr_t)cache_src - (uintptr_t)info->send_recv_buffer,
+				info->enter_args.resp_addr, cache_len,
+				&ns_rsp_buf_cache_offset);
 			if (rc != 0) {
 				return -1;
 			}
-			assert(info->shared_buf != NULL);
-			ns_rsp_buf_cache_offset = *((size_t *)info->shared_buf);
 			assert(ns_rsp_buf_cache_offset < 8U);
 		} else {
 			/*
@@ -357,15 +374,14 @@ static int dev_assign_dev_comm_set_cache(struct dev_assign_info *info, void *cac
 			 * In case a request is pending for caching, overwrite the request buffer
 			 * with the decrypted data.
 			 */
-			rc = (int)el0_app_service_call(APP_SERVICE_WRITE_TO_NS_BUF,
-				APP_SERVICE_RW_NS_BUF_HEAP, (uintptr_t)info->spdm_request -
-					(uintptr_t)(info->send_recv_buffer),
-				info->enter_args.req_addr, info->spdm_request_len);
+			rc = app_write_to_ns_buf(APP_SERVICE_RW_NS_BUF_HEAP,
+				(uintptr_t)info->spdm_request -
+					(uintptr_t)info->send_recv_buffer,
+				info->enter_args.req_addr, info->spdm_request_len,
+				&ns_req_buf_cache_offset);
 			if (rc != 0) {
 				return -1;
 			}
-			assert(info->shared_buf != NULL);
-			ns_req_buf_cache_offset = *((size_t *)info->shared_buf);
 			assert(ns_req_buf_cache_offset < 8U);
 			info->exit_args.flags |= RMI_DEV_COMM_EXIT_FLAGS_REQ_CACHE_BIT;
 			info->exit_args.cache_req_offset = ns_req_buf_cache_offset;
