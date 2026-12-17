@@ -22,6 +22,7 @@
 #include <simd.h>
 #include <sizes.h>
 #include <smc-rmi.h>
+#include <spinlock.h>
 #include <sro_aux_object.h>
 #include <timers.h>
 #include <utils_def.h>
@@ -61,8 +62,7 @@ COMPILER_ASSERT((sizeof(struct pmu_state) * MAX_TOTAL_PLANES) <= REC_PMU_SIZE);
 #define REC_NUM_PAGES		(REC_PMU_PAGES	  + \
 				 REC_SIMD_PAGES	  + \
 				 REC_ATTEST_PAGES + \
-				 REC_SYSREGS_PAGES + \
-				 RMM_CCA_TOKEN_BUFFER)
+				 REC_SYSREGS_PAGES)
 
 #else /* CBMC */
 /*
@@ -180,12 +180,6 @@ struct ns_state {
  */
 struct rec_attest_data {
 	size_t rmm_realm_token_len;
-
-	/* Number of CCA token bytes copied to the Realm */
-	size_t rmm_cca_token_copied_len;
-
-	/* Number of CCA token bytes left to copy to the Realm */
-	size_t rmm_cca_token_len;
 
 	/* Attestation challenge */
 	unsigned long rmm_cca_token_challenge[ATTEST_CHALLENGE_SIZE_UL];
@@ -426,6 +420,9 @@ struct rec { /* NOLINT: Suppressing optin.performance.Padding as fields are in l
 
 	/* GIC Owner plane id */
 	unsigned int gic_owner;
+
+	/* Serializes this REC's attestation app calls with EL3 response delivery. */
+	spinlock_t attest_app_lock;
 };
 COMPILER_ASSERT(offsetof(struct rec, sro) == 0U);
 COMPILER_ASSERT(sizeof(struct rec) <= GRANULE_SIZE);

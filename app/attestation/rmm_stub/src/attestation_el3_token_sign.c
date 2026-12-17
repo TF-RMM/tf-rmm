@@ -122,8 +122,8 @@ int attest_el3_token_sign_pull_response_from_el3(uintptr_t *cookie)
 /*
  * Deliver the per-CPU response only if its cookie matches and its ticket was
  * allocated by this image. The caller pins the REC with a reference or lock.
- * Return zero for delivery or an old-image response, -EINVAL for a cookie
- * mismatch, or the error returned by the app.
+ * Return zero for delivery, an old-image response, or a late response during
+ * token streaming; -EINVAL for a cookie mismatch; or the app's error.
  */
 int attest_el3_token_write_response_to_ctx(struct app_data_cfg *app_data, uintptr_t cookie)
 {
@@ -142,6 +142,11 @@ int attest_el3_token_write_response_to_ctx(struct app_data_cfg *app_data, uintpt
 	 * Reject old tickets before entering the app or touching that heap.
 	 */
 	if (el3_resp->req_ticket <= token_sign_ticket_boundary) {
+		return 0;
+	}
+
+	/* A yielded token stream has already finished signing. */
+	if (app_data->exit_flag == APP_EXIT_SVC_YIELD_FLAG) {
 		return 0;
 	}
 

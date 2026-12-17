@@ -243,34 +243,72 @@ enum attest_token_err_t attest_realm_token_sign(
 	return (enum attest_token_err_t)retval;
 }
 
-enum attest_token_err_t attest_cca_token_create(
+/*
+ * Start or resume token streaming for the caller-owned app instance. Copy one
+ * validated chunk to @out_buf and return its length and continuation flag.
+ * Return an attestation error without copying if the app fails or supplies an
+ * invalid chunk length. The caller must provide a nonempty output buffer.
+ */
+enum attest_token_err_t attest_get_cca_token(
 				struct app_data_cfg *app_data,
-				size_t *attest_token_len)
+				void *out_buf,
+				size_t *chunk_length,
+				bool *bytes_left)
 {
-	/* Call the actual token creation */
 	unsigned long ret;
+	struct attest_cca_get_token_data *get_token_data;
 
+	assert(*chunk_length > 0U);
 	app_map_shared_page(app_data);
-	SIMD_FPU_ALLOW(
-		ret = app_run(app_data,
-			ATTESTATION_APP_FUNC_ID_DO_CCA_TOKEN_CREATION,
-			0, 0, 0, 0));
+	get_token_data = (struct attest_cca_get_token_data *)app_data->el2_shared_page;
+	get_token_data->required_length = *chunk_length;
 
-	assert(app_data->exit_flag != APP_EXIT_SVC_YIELD_FLAG);
-	if (ret != (unsigned long)ATTEST_TOKEN_ERR_SUCCESS) {
-		app_unmap_shared_page(app_data);
-		return (enum attest_token_err_t)ret;
+	if (get_token_data->required_length > sizeof(get_token_data->token_buf)) {
+		get_token_data->required_length = sizeof(get_token_data->token_buf);
 	}
 
-	assert(app_data->el2_shared_page != NULL);
-	*attest_token_len = *(size_t *)app_data->el2_shared_page;
+	if (app_data->exit_flag == APP_EXIT_SVC_YIELD_FLAG) {
+		SIMD_FPU_ALLOW(ret = app_resume(app_data));
+	} else {
+		get_token_data->token_chunk_size = 0U;
+		get_token_data->token_bytes_left = 0;
+		SIMD_FPU_ALLOW(
+			ret = app_run(app_data,
+				ATTESTATION_APP_FUNC_ID_GET_CCA_TOKEN, 0, 0, 0, 0));
+	}
+
+	if (app_data->exit_flag != APP_EXIT_SVC_YIELD_FLAG) {
+		if (ret != (unsigned long)ATTEST_TOKEN_ERR_SUCCESS) {
+			app_unmap_shared_page(app_data);
+			return (enum attest_token_err_t)ret;
+		}
+	}
+
+	if ((get_token_data->token_chunk_size > *chunk_length) ||
+	    (get_token_data->token_chunk_size > sizeof(get_token_data->token_buf))) {
+		app_unmap_shared_page(app_data);
+		return ATTEST_TOKEN_ERR_CCA_TOKEN_CREATE;
+	}
+	(void)memcpy(out_buf, get_token_data->token_buf, get_token_data->token_chunk_size);
+	*chunk_length = get_token_data->token_chunk_size;
+	*bytes_left = get_token_data->token_bytes_left;
+
 	app_unmap_shared_page(app_data);
-	return (enum attest_token_err_t)ret;
+	return ATTEST_TOKEN_ERR_SUCCESS;
 }
 
+/*
+ * Discard a yielded token stream before initializing a new signing context.
+ * The caller owns the inactive app instance. Return the app's initialization
+ * status; heap cleanup is performed by the context initialization call.
+ */
 enum attest_token_err_t attest_token_sign_ctx_init(struct app_data_cfg *app_data, uintptr_t cookie)
 {
 	enum attest_token_err_t ret;
+
+	if (app_data->exit_flag == APP_EXIT_SVC_YIELD_FLAG) {
+		app_abort(app_data);
+	}
 
 	ret = (enum attest_token_err_t)app_run(app_data,
 		ATTESTATION_APP_FUNC_ID_TOKEN_CTX_INIT,
@@ -306,6 +344,7 @@ enum attest_token_err_t attest_realm_token_create(struct app_data_cfg *app_data,
 	       challenge_buf,
 	       ATTEST_CHALLENGE_SIZE);
 	shared_page->is_pvt_mecid = is_pvt_mecid;
+
 	ret = (enum attest_token_err_t)app_run(app_data,
 		ATTESTATION_APP_FUNC_ID_REALM_TOKEN_CREATE,
 			(unsigned long)algorithm, 0, 0, 0);

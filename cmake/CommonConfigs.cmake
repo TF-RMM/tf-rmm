@@ -50,15 +50,6 @@ arm_config_option(
     TYPE BOOL
     DEFAULT OFF)
 
-#
-# The number of 4K pages allocated for attestation buffer.
-#
-arm_config_option(
-    NAME RMM_CCA_TOKEN_BUFFER
-    HELP "Number of pages to allocate in Aux granules for Realm CCA token"
-    TYPE STRING
-    DEFAULT 1)
-
 arm_config_option(
     NAME ATTEST_EL3_TOKEN_SIGN
     HELP "Use EL3 service to sign realm attestation token."
@@ -158,9 +149,6 @@ if(RMM_FPU_USE_AT_REL2 AND RMM_ARCH STREQUAL aarch64)
     target_compile_definitions(rmm-common
         INTERFACE "RMM_FPU_USE_AT_REL2=1")
 endif()
-
-target_compile_definitions(rmm-common
-    INTERFACE "RMM_CCA_TOKEN_BUFFER=U(${RMM_CCA_TOKEN_BUFFER})")
 
 #
 # Project name and version
