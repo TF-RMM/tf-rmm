@@ -1400,17 +1400,15 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	}
 
 	/*
-	 * The Realm can re-enable DMA while UNLOCK communication is pending
-	 * and the VDEV is still STARTED. Disable DMA under the VDEV lock
-	 * before releasing the STE.
+	 * A Realm can re-enable DMA while UNLOCK is pending and the VDEV is
+	 * still STARTED. A failed enable can also leave STE.V set while the
+	 * cached DMA state is DISABLED. Synchronize the disable before release.
 	 */
-	if (vd->dma_state == RMI_VDEV_DMA_ENABLED) {
-		if (smmuv3_disable_ste(vd->smmu_idx, vd->sid) != 0) {
-			smc_rc = RMI_ERROR_DEVICE;
-			goto out_err_input;
-		}
-		vd->dma_state = RMI_VDEV_DMA_DISABLED;
+	if (smmuv3_disable_ste(vd->smmu_idx, vd->sid) != 0) {
+		smc_rc = RMI_ERROR_DEVICE;
+		goto out_err_input;
 	}
+	vd->dma_state = RMI_VDEV_DMA_DISABLED;
 
 	vdev_slot = vd->pdev_slot;
 	assert((vdev_slot < pd->max_num_vdevs) &&
@@ -1634,9 +1632,9 @@ out_err_input:
 }
 
 /*
- * Queue cleanup under RD, PDEV and VDEV locks after proving all device ranges
- * unmapped and disabling DMA. A VDEV in ERROR may retry UNLOCK. Report the
- * first mapped PA in res->x[1].
+ * Validate ownership, state and device mappings under the RD, PDEV and VDEV
+ * locks. Disable DMA before queuing UNLOCK. A VDEV in ERROR may retry UNLOCK.
+ * Report the first mapped PA in res->x[1].
  */
 void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 		     unsigned long vdev_addr, struct smc_result *res)
@@ -1688,18 +1686,15 @@ void smc_vdev_unlock(unsigned long rd_addr, unsigned long pdev_addr,
 	}
 
 	/*
-	 * Disable the STE (CFGI_STE and CMD_SYNC) early on to stop device from
-	 * DMAing to realm memory. This is especially important when we
-	 * implement the forced-refresh as part of the UNLOCK().
+	 * A failed enable can leave STE.V set even when dma_state is DISABLED.
+	 * Complete the STE invalidation before starting the device unlock.
 	 */
-	if (vd->dma_state == RMI_VDEV_DMA_ENABLED) {
-		if (smmuv3_disable_ste(vd->smmu_idx, vd->sid) != 0) {
-			res->x[0] = RMI_ERROR_DEVICE;
-			res->x[1] = 0U;
-			goto out_unlock;
-		}
-		vd->dma_state = RMI_VDEV_DMA_DISABLED;
+	if (smmuv3_disable_ste(vd->smmu_idx, vd->sid) != 0) {
+		res->x[0] = RMI_ERROR_DEVICE;
+		res->x[1] = 0U;
+		goto out_unlock;
 	}
+	vd->dma_state = RMI_VDEV_DMA_DISABLED;
 
 	/* Set TDISP parameters */
 	tdisp_params = &vd->op_params.tdisp_params;

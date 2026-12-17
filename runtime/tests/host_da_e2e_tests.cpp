@@ -1315,6 +1315,55 @@ static void reclaim_abort_fixture(struct vdev_abort_fixture *fixture)
 	rmi_test_realm_destroy(&fixture->realm);
 }
 
+/*
+ * TC5: Disable a valid STE at UNLOCK and DESTROY despite cached DMA_DISABLED.
+ *
+ * Public APIs tested:
+ *   smc_vdev_unlock() and smc_vdev_destroy() through the Host wrappers.
+ *
+ * Aim:
+ *   Verify the STE is disabled before device communication and again before release.
+ *
+ * Method:
+ *   Lock the VDEV and enable its STE directly, leaving cached DMA disabled.
+ *   Queue UNLOCK, enable the STE again before the first COMMUNICATE, then
+ *   complete UNLOCK and reclaim the VDEV.
+ *
+ * Expected results:
+ *   UNLOCK succeeds. The second enable succeeds because UNLOCK cleared STE.V.
+ *   Reclamation releases the VDEV, both PDEVs and the Realm.
+ */
+TEST(host_da_e2e_tests, vdev_destroy_valid_ste)
+{
+	struct vdev_abort_fixture fixture = {};
+	struct smc_result result = {};
+	struct granule *g_vdev;
+	struct vdev *vd;
+	unsigned int smmu_idx, sid;
+
+	prepare_abort_fixture(&fixture);
+	host_rmi_vdev_lock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true,
+					    fixture.vdev, RMI_VDEV_STATE_LOCKED, false));
+	g_vdev = tr_addr_to_granule((uintptr_t)fixture.object);
+	granule_lock(g_vdev, GRANULE_STATE_VDEV);
+	vd = (struct vdev *)buffer_granule_map(g_vdev, SLOT_VDEV);
+	CHECK_EQUAL(RMI_VDEV_DMA_DISABLED, vd->dma_state);
+	smmu_idx = vd->smmu_idx;
+	sid = vd->sid;
+	buffer_unmap(vd);
+	granule_unlock(g_vdev);
+
+	CHECK_EQUAL(0, smmuv3_enable_ste(smmu_idx, sid));
+	host_rmi_vdev_unlock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, smmuv3_enable_ste(smmu_idx, sid));
+	CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true,
+					    fixture.vdev, RMI_VDEV_STATE_UNLOCKED, false));
+	reclaim_abort_fixture(&fixture);
+}
+
 /* Queue LOCK and stop when its first COMMUNICATE publishes a device request. */
 static void yield_lock_request(struct vdev_abort_fixture *fixture)
 {
@@ -1349,11 +1398,32 @@ static void fail_vdev_exchange(struct vdev_abort_fixture *fixture)
 	FAIL_TEST("VDEV app did not exit after 16 failed exchanges");
 }
 
-/* Aborting a pending TDISP lock request leaves VDEV_ERROR. */
+/*
+ * TC4: Recover an interface that never received its LOCK request.
+ *
+ * Public APIs tested:
+ *   smc_vdev_lock(), smc_vdev_abort(), smc_vdev_unlock(),
+ *   smc_vdev_communicate() and smc_vdev_destroy().
+ *
+ * Aim:
+ *   Allow reclamation once the device confirms the interface is already unlocked.
+ *
+ * Method:
+ *   Abort a pending LOCK before sending its first request. Check the VDEV in
+ *   ERROR, then drive UNLOCK and reclamation against the real TDISP responder.
+ *
+ * Expected results:
+ *   ABORT succeeds and immediate DESTROY returns RMI_ERROR_DEVICE. UNLOCK
+ *   completes with its range slot active and clear of quarantine. Reclamation
+ *   releases the VDEV, both PDEVs and the Realm.
+ */
 TEST(host_da_e2e_tests, vdev_abort_pending_lock)
 {
 	struct vdev_abort_fixture fixture = {};
 	struct smc_result result = {};
+	struct granule *g_pdev;
+	struct pdev *pd;
+	struct pdev_vdev_range_slot *slots;
 
 	prepare_abort_fixture(&fixture);
 	host_rmi_vdev_lock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
@@ -1361,6 +1431,24 @@ TEST(host_da_e2e_tests, vdev_abort_pending_lock)
 	host_rmi_vdev_abort(fixture.host.rd, fixture.endpoint, fixture.object, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 	check_vdev_error(&fixture);
+
+	host_rmi_vdev_unlock(fixture.host.rd, fixture.endpoint, fixture.object, &result);
+	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
+	CHECK_EQUAL(0, host_dev_communicate(&fixture.host, fixture.pdev, true,
+					    fixture.vdev, RMI_VDEV_STATE_UNLOCKED, false));
+
+	/* Fatal UNLOCK errors also reach UNLOCKED, but quarantine the fixture's first slot. */
+	g_pdev = tr_addr_to_granule((uintptr_t)fixture.endpoint);
+	granule_lock(g_pdev, GRANULE_STATE_PDEV);
+	pd = (struct pdev *)buffer_granule_map(g_pdev, SLOT_PDEV);
+	slots = (struct pdev_vdev_range_slot *)buffer_granule_map(pd->g_vdevs_ranges_aux[0],
+								 SLOT_PDEV_VDEV_RANGE);
+	CHECK_TRUE(slots[0].active);
+	CHECK_FALSE(slots[0].quarantined);
+	buffer_unmap(slots);
+	buffer_unmap(pd);
+	granule_unlock(g_pdev);
+	reclaim_abort_fixture(&fixture);
 }
 
 /*
