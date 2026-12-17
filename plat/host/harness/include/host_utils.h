@@ -255,7 +255,7 @@ void host_util_initialise_app_headers(int argc, char *argv[]);
 /*
  * Launch the SPDM responder emulator from the given base directory.
  */
-void host_util_launch_spdm_responder_emu(char *base_dir);
+void host_util_launch_spdm_responder_emu(char *base_dir, bool require_secured_finish);
 
 /*
  * Stop the SPDM responder process if it was launched by

@@ -14,7 +14,7 @@
 void test_helpers_set_executable_path(const char *path);
 
 /* Launch the staged SPDM responder for an isolated DA test case. */
-void test_helpers_spdm_responder_start(void);
+void test_helpers_spdm_responder_start(bool require_secured_finish);
 
 /* Fail a selected NS page's nth map once during a DA regression. */
 void host_da_test_fail_ns_map(unsigned long addr, unsigned int occurrence);

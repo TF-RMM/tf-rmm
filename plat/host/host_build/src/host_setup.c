@@ -697,7 +697,7 @@ int main(int argc, char *argv[])
 
 	char *base_dir = host_util_get_base_dir(argv[0]);
 
-	host_util_launch_spdm_responder_emu(base_dir);
+	host_util_launch_spdm_responder_emu(base_dir, false);
 	free(base_dir);
 
 	VERBOSE("RMM: Beginning of Fake Host execution\n");

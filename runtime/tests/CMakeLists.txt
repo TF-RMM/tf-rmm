@@ -69,6 +69,7 @@ rmm_build_unittest(NAME host_da_e2e_tests
                    TARGET rmm-runtime
                    SOURCES "tests/host_da_e2e_tests.cpp"
                    RUN_ISOLATED_TESTS
+                       pdev_secured_finish
                        pdev_ide_rsp_wait
                        pdev_yielded_abort_stop
                        pdev_failed_abort_stop
@@ -94,6 +95,7 @@ rmm_build_unittest(NAME host_da_e2e_tests
 		       vdev_validate_mapping_rejects_unlocked)
 
 set_tests_properties(
+    host_da_e2e_tests::pdev_secured_finish
     host_da_e2e_tests::pdev_ide_rsp_wait
     host_da_e2e_tests::pdev_yielded_abort_stop
     host_da_e2e_tests::pdev_failed_abort_stop

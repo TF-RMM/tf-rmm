@@ -129,7 +129,7 @@ TEST_GROUP(pdev_abort_stream_tests) {
 								RMM_STATE_ACTIVE));
 		}
 		CHECK_EQUAL(RMM_STATE_ACTIVE, glob_data_get_rmm_state());
-		test_helpers_spdm_responder_start();
+		test_helpers_spdm_responder_start(false);
 
 		pdev_id = host_pdev_probe_and_setup();
 		CHECK_TRUE(pdev_id > 0);
