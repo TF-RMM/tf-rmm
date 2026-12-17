@@ -206,9 +206,9 @@ int smmuv3_disable_ste(unsigned int smmu_idx, unsigned int sid);
 /*
  * Release a previously configured Stream Table Entry (STE).
  *
- * The STE must be disabled before it can be released. Clear the STE,
- * decrement the L2 Stream Table refcount and invalidate the cached
- * configuration.
+ * The STE must be disabled before it can be released. Invalidate the
+ * cached configuration before clearing the STE and dropping its L2
+ * Stream Table reference.
  *
  * Parameters:
  *   smmu_idx	- Index of the SMMU instance.
@@ -226,14 +226,11 @@ int smmuv3_disable_ste(unsigned int smmu_idx, unsigned int sid);
  *       The required L2 Stream Table does not exist.
  *
  *   RMI_ERROR_PSMMU_ST, level 2
- *       The L2 Stream Table contains no configured STEs,
- *       or the specified STE is still valid.
+ *       The specified STE is unconfigured or still valid.
  *
  *   RMI_ERROR_DEVICE
- *       SMMU configuration invalidation failed.
- *
- * On RMI_ERROR_INPUT or RMI_ERROR_PSMMU_ST, the STE and the driver's
- * internal state remain unchanged.
+ *       SMMU configuration invalidation failed. The disabled STE retains
+ *       its configuration and L2 reference so release can be retried.
  *
  * Releasing the last STE leaves the L2 Stream Table registered
  * until it is explicitly released.

@@ -1166,9 +1166,9 @@ static int change_ste(unsigned int smmu_idx, unsigned int sid, bool enable)
 }
 
 /*
- * Release a disabled STE, returning 0 or a negative error code.
- * smmu->lock pins its published L2 table through the refcount update, so a
- * pending tracking transition cannot invalidate the owned struct granule.
+ * Release a configured, disabled STE. Return an RMI status with the walk
+ * level for stream table errors. The SMMU lock pins the L2 table and
+ * serializes SID allocation through invalidation and the refcount update.
  */
 unsigned long smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 {
@@ -1177,7 +1177,6 @@ unsigned long smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 	struct granule *g_l2tab;
 	unsigned int l1_idx;
 	uintptr_t l2tab_pa;
-	unsigned long ret;
 
 	SMMU_DEBUG("%s(0x%x)\n", __func__, sid);
 
@@ -1207,44 +1206,32 @@ unsigned long smmuv3_release_ste(unsigned int smmu_idx, unsigned int sid)
 		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U);
 	}
 
-	l2tab_pa = smmu_l1std_l2tab_pa(smmu, l1_idx);
-	g_l2tab = tr_addr_to_granule(l2tab_pa);
-	granule_lock(g_l2tab, GRANULE_STATE_PSMMU_ST_L2);
-
-	if (granule_refcount_read(g_l2tab) == 0U) {
-		granule_unlock(g_l2tab);
-		spinlock_release(&smmu->lock);
-		SMMU_ERROR(smmu, "No STEs in STRTAB L2 for SID 0x%x\n", sid);
-		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
-	}
-
 	ste_ptr = sid_to_ste(smmu, sid);
 	assert(ste_ptr != NULL);
 
-	/* Check that STE is not valid, e.g. smmuv3_disable_ste() was called */
-	if ((ste_ptr->ste[0] & STE0_V_BIT) != 0UL) {
-		granule_unlock(g_l2tab);
+	if ((ste_ptr->ste[0] == 0UL) || ((ste_ptr->ste[0] & STE0_V_BIT) != 0UL)) {
 		spinlock_release(&smmu->lock);
-		SMMU_ERROR(smmu, "Cannot release valid STE with SID 0x%x\n", sid);
+		SMMU_ERROR(smmu, "STE for SID 0x%x is unconfigured or enabled\n", sid);
 		return pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
 	}
 
 	/*
-	 * STE is not valid, STE.V == 0.
-	 * Ensure that the context can no longer be used.
-	 * Clear S2 STE fields.
+	 * STE.V is already clear. Keep the configured entry and its reference
+	 * until invalidation completes so a failed release can be retried.
 	 */
+	if (inval_cached_ste(smmu, sid, true) != 0) {
+		spinlock_release(&smmu->lock);
+		return RMI_ERROR_DEVICE;
+	}
 	clear_ste(ste_ptr);
 
-	/* Decrement number of configured STEs */
+	l2tab_pa = smmu_l1std_l2tab_pa(smmu, l1_idx);
+	g_l2tab = tr_addr_to_granule(l2tab_pa);
+	granule_lock(g_l2tab, GRANULE_STATE_PSMMU_ST_L2);
 	atomic_granule_put(g_l2tab);
 	granule_unlock(g_l2tab);
-
-	/* Invalidate configuration structure */
-	ret = (inval_cached_ste(smmu, sid, true) == 0) ?
-		RMI_SUCCESS : RMI_ERROR_DEVICE;
 	spinlock_release(&smmu->lock);
-	return ret;
+	return RMI_SUCCESS;
 }
 
 int smmuv3_enable_ste(unsigned int smmu_idx, unsigned int sid)

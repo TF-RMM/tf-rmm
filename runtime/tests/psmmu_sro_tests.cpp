@@ -1760,7 +1760,7 @@ TEST(psmmu_sro_tests, l2_operations_on_different_psmmus_are_independent)
  *   Duplicate creation requests RECLAIM. The copy fault returns
  *   RMI_ERROR_INPUT with zero descriptors written after delegating the second
  *   page. Competing commands remain BLOCKED, and retry returns that original
- *   address. Terminal continuation returns RMI_ERROR_PSMMU_ST with index 1
+ *   address. Terminal continuation returns RMI_ERROR_PSMMU_ST with index 2
  *   because the table already exists, and clears the binding while preserving
  *   ACTIVE state. The first table remains registered and returns its own page
  *   on normal destruction; final SRO state is idle.
@@ -1813,7 +1813,7 @@ TEST(psmmu_sro_tests, failed_l2_creation_reclaim_survives_copy_fault_and_page_re
 	CHECK_EQUAL(pages[1], RMI_ADDR_RDESC_4K_GET_ADDR(list[0]));
 	expect_object_bound(psmmu_ptr, handle, PSMMU_ACTIVE);
 	smc_op_continue(handle, 0UL, &res);
-	CHECK_EQUAL(pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U), res.x[0]);
+	CHECK_EQUAL(pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U), res.x[0]);
 	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
 	/* The first table remains registered and can be destroyed normally. */
 	smc_psmmu_st_l2_destroy(psmmu_ptr, 0UL, &res);

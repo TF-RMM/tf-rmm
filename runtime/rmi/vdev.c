@@ -1343,7 +1343,8 @@ out_vdev_buf_unmap:
  * including one whose communication is pending. The caller supplies the RD
  * and PDEV that own this VDEV; all three are locked while checking state and
  * app ownership, disabling DMA and releasing resources. Return the RMI result
- * via res, with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
+ * via res, with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation
+ * or its STE cannot be disabled or released.
  * Keep quarantined PA ranges until their PDEV streams are released.
  *
  * rd_addr	- PA of RD
@@ -1413,8 +1414,8 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	assert((vdev_slot < pd->max_num_vdevs) &&
 	       (pdev_vdev_range_slot_is_active(pd, vdev_slot)));
 
-	smc_rc = smmuv3_release_ste(vd->smmu_idx, vd->sid);
-	if (smc_rc != RMI_SUCCESS) {
+	if (smmuv3_release_ste(vd->smmu_idx, vd->sid) != RMI_SUCCESS) {
+		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}
 

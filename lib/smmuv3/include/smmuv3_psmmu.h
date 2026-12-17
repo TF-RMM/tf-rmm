@@ -91,7 +91,7 @@ void smmuv3_psmmu_unmap(struct smmuv3_dev *smmu);
  *       The PSMMU is not active, or the L2 Stream Table could not
  *       be mapped or initialized.
  *
- *   RMI_ERROR_PSMMU_ST, level 1
+ *   RMI_ERROR_PSMMU_ST, level 2
  *       An L2 Stream Table is already registered for the
  *       specified StreamID.
  *
@@ -108,9 +108,8 @@ unsigned long smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu,
  * Release the L2 Stream Table associated with the specified StreamID.
  *
  * The L2 Stream Table must contain no configured STEs. Clear the
- * corresponding Level 1 Stream Table Descriptor (L1STD), release
- * the L2 Stream Table mapping and invalidate the cached SMMU
- * configuration.
+ * corresponding Level 1 Stream Table Descriptor (L1STD) and invalidate
+ * the cached SMMU configuration before releasing the L2 table mapping.
  *
  * Called during RMI_PSMMU_ST_L2_DESTROY.
  *
@@ -134,8 +133,8 @@ unsigned long smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu,
  *       The L2 Stream Table still contains configured STEs.
  *
  *   RMI_ERROR_DEVICE
- *       SMMU configuration invalidation failed after the Stream Table
- *	 was modified.
+ *       SMMU configuration invalidation failed. The table remains
+ *       registered and destruction can be retried.
  *
  * The returned physical address is valid on success.
  */

@@ -235,10 +235,11 @@ bool smmuv3_psmmu_validate_sid(struct smmuv3_dev *smmu, unsigned long sid)
  *       The PSMMU is not active.
  *
  *   RMI_ERROR_PSMMU_ST, level 1
- *       The L1 Stream Table Descriptor is in an unexpected state.
+ *       Destruction found no L2 Stream Table.
  *
  *   RMI_ERROR_PSMMU_ST, level 2
- *       The L2 Stream Table contains configured STEs.
+ *       Creation found an existing L2 Stream Table, or destruction
+ *       found configured STEs in it.
  *
  * The caller must hold smmu->lock, which pins the published L2
  * Stream Table and its fine metadata even while a tracking
@@ -267,7 +268,7 @@ static unsigned long validate_st_l2(struct smmuv3_dev *smmu, unsigned long l1_id
 		if (smmu->strtab_base[l1_idx] != 0UL) {
 			SMMU_ERROR(smmu, "L2 StrTab for SID 0x%lx is already created\n",
 					sid);
-			return pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U);
+			return pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
 		}
 	} else {
 		/*
@@ -371,7 +372,8 @@ int smmuv3_psmmu_register_st_l1(struct smmuv3_dev *smmu, uintptr_t l1_st_pa)
 /*
  * Install the SRO-owned INTERNAL page @l2tab_pa as an L2 stream table.
  * The donation pins its struct granule before publication; smmu->lock protects
- * the published table and rollback. Return 0 or a negative error code.
+ * the published table and rollback. Return an RMI status, with walk level 2
+ * if the SID already has an L2 table.
  * Depopulation after a failed commit must succeed; only assertion-enabled
  * builds inspect that cleanup result.
  */
@@ -459,7 +461,8 @@ unsigned long smmuv3_psmmu_register_st_l2(struct smmuv3_dev *smmu,
 
 /*
  * Remove an unused L2 stream table, returning its PA through @l2tab_pa.
- * smmu->lock pins the table through removal and transition back to INTERNAL.
+ * smmu->lock pins the table until invalidation succeeds and the page can
+ * transition back to INTERNAL. On failure the table remains registered.
  *
  * Return an RMI status code, including the Stream Table walk level
  * for RMI_ERROR_PSMMU_ST.
@@ -470,6 +473,7 @@ unsigned long smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu,
 	unsigned long l1_idx;
 	struct granule *g_l2tab;
 	uintptr_t l2tab_va;
+	uint64_t l1std;
 	unsigned long ret;
 
 	assert(smmu != NULL);
@@ -489,9 +493,18 @@ unsigned long smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu,
 	/* Compute L2 table VA from the reserved pool */
 	l2tab_va = smmu_l2tab_va(smmu, l1_idx);
 
-	/* Remove L1STD entry for L2 */
+	/* Unlink before invalidating so a new walk cannot cache this table. */
+	l1std = smmu->strtab_base[l1_idx];
 	smmu->strtab_base[l1_idx] = 0UL;
 	dsb(ish);
+
+	if (inval_cached_ste(smmu, sid, false) != 0) {
+		/* Restore the same empty table while its backing is still pinned. */
+		smmu->strtab_base[l1_idx] = l1std;
+		dsb(ish);
+		spinlock_release(&smmu->lock);
+		return RMI_ERROR_DEVICE;
+	}
 
 	/* Decrement L1 Stream Table refcount */
 	assert(smmu->l1_refcnt != 0U);
@@ -500,21 +513,16 @@ unsigned long smmuv3_psmmu_release_st_l2(struct smmuv3_dev *smmu,
 	/* Decommit and depopulate L2 Stream Table */
 	decommit_depopulate(l2tab_va, GRANULE_SIZE);
 
-	/* Invalidate configuration structure */
-	ret = (inval_cached_ste(smmu, sid, false) == 0) ?
-		RMI_SUCCESS : RMI_ERROR_DEVICE;
-
 	g_l2tab = tr_addr_to_granule(*l2tab_pa);
 	granule_lock(g_l2tab, GRANULE_STATE_PSMMU_ST_L2);
 	assert(granule_refcount_read(g_l2tab) == 0U);
 	granule_unlock_transition(g_l2tab, GRANULE_STATE_INTERNAL);
 
-	spinlock_release(&smmu->lock);
-
 	/* coverity[null_field:SUPPRESS] */
 	SMMU_DEBUG("L1STD[%lu] 0x%lx for SID 0x%lx\n",
 		   l1_idx, smmu->strtab_base[l1_idx], sid);
-	return ret;
+	spinlock_release(&smmu->lock);
+	return RMI_SUCCESS;
 }
 
 /*

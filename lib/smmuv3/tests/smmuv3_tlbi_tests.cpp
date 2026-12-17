@@ -20,6 +20,7 @@ extern "C" {
 #include <assert.h>
 #include <debug.h>
 #include <errno.h>
+#include <granule.h>
 #include <host_da.h>
 #include <host_utils.h>
 #include <host_utils_pci.h>
@@ -30,6 +31,7 @@ extern "C" {
 #include <smmuv3_arch.h>
 #include <smmuv3_priv.h>
 #include <smmuv3_psmmu.h>
+#include <status.h>
 #include <stddef.h>
 #include <test_helpers.h>
 }
@@ -1036,4 +1038,88 @@ TEST(smmuv3_ste, enable_rejects_unconfigured_entry)
 	LONGS_EQUAL(-EINVAL, smmuv3_enable_ste(0U, bdf));
 	UNSIGNED_LONGS_EQUAL(0UL, table->l2tab_entry[L2STE_IDX(bdf)].ste[0]);
 	UNSIGNED_LONGS_EQUAL(start_prod, read32(dev->cmdq.prod_reg));
+}
+
+/*
+ * TC18: Retain a disabled STE and its table reference on a release timeout.
+ *
+ * Public APIs tested:
+ *   smmuv3_release_ste(), smmuv3_configure_stream(), smmuv3_psmmu_release_st_l2().
+ *
+ * Aim:
+ *   Keep a configured SID reserved until its release completes.
+ *
+ * Method:
+ *   Configure SID 0x101 and pause CMD_SYNC during release. Resume the queue,
+ *   try to configure the same SID, release its unused neighbor and destroy
+ *   the L2 table. Then retry release of the original SID and table.
+ *
+ * Expected results:
+ *   Release times out with RMI_ERROR_DEVICE. All three competing operations
+ *   report a level-2 stream table error. Both release retries succeed.
+ */
+TEST(smmuv3_ste, release_retains_sid_after_sync_timeout)
+{
+	struct smmu_stg2_config cfg = {};
+	unsigned long ecam = host_utils_pci_get_ecam_base();
+	unsigned long base_sid = bdf - L2STE_IDX(bdf);
+	unsigned long level2_error = pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U);
+	unsigned int sid, idx;
+	uintptr_t pa;
+
+	cfg.s2ttb = test_helpers_allocate_granules(1U);
+	cfg.vtcr = VTCR_SL0_4K_L1 | INPLACE(VTCR_T0SZ, 25UL);
+	CHECK_EQUAL(RMI_SUCCESS, smmuv3_configure_stream(ecam, bdf, &cfg, &sid, &idx));
+	LONGS_EQUAL(0, smmuv3_arch_pause_cmd_sync(dev, true));
+	CHECK_EQUAL(RMI_ERROR_DEVICE, smmuv3_release_ste(idx, sid));
+	LONGS_EQUAL(0, smmuv3_arch_pause_cmd_sync(dev, false));
+
+	CHECK_EQUAL(level2_error, smmuv3_configure_stream(ecam, bdf, &cfg, &sid, &idx));
+	CHECK_EQUAL(level2_error, smmuv3_release_ste(idx, sid + 1U));
+	CHECK_EQUAL(level2_error, smmuv3_psmmu_release_st_l2(dev, base_sid, &pa));
+	CHECK_EQUAL(RMI_SUCCESS, smmuv3_release_ste(idx, sid));
+	CHECK_EQUAL(RMI_SUCCESS, smmuv3_psmmu_release_st_l2(dev, base_sid, &pa));
+}
+
+/*
+ * TC19: Retry L2 destruction after a configuration invalidation timeout.
+ *
+ * Public APIs tested:
+ *   smmuv3_psmmu_release_st_l2().
+ *
+ * Aim:
+ *   Preserve the donated page and the descriptor identifying it until the
+ *   SMMU has acknowledged the invalidation.
+ *
+ * Method:
+ *   Record the page backing the empty table for SID 0x100. Pause CMD_SYNC,
+ *   destroy the table, inspect its descriptor, L1 refcount and granule state,
+ *   then resume the queue and repeat destruction.
+ *
+ * Expected results:
+ *   RMI_ERROR_DEVICE leaves the original descriptor, one L1 reference and a
+ *   PSMMU_ST_L2 granule. The retry returns RMI_SUCCESS and the original PA
+ *   for reclaim, with a cleared descriptor, zero references and an INTERNAL page.
+ */
+TEST(smmuv3_ste, l2_destroy_retains_page_after_sync_timeout)
+{
+	unsigned long base_sid = bdf - L2STE_IDX(bdf);
+	unsigned int l1_idx = L1STD_IDX(bdf);
+	uint64_t l1std = dev->strtab_base[l1_idx];
+	uintptr_t original_pa = smmu_l1std_l2tab_pa(dev, l1_idx);
+	struct granule *g = tr_addr_to_granule(original_pa);
+	uintptr_t pa;
+
+	LONGS_EQUAL(0, smmuv3_arch_pause_cmd_sync(dev, true));
+	CHECK_EQUAL(RMI_ERROR_DEVICE, smmuv3_psmmu_release_st_l2(dev, base_sid, &pa));
+	CHECK_EQUAL(l1std, dev->strtab_base[l1_idx]);
+	CHECK_EQUAL(1U, dev->l1_refcnt);
+	CHECK_EQUAL(GRANULE_STATE_PSMMU_ST_L2, granule_unlocked_state(g));
+
+	LONGS_EQUAL(0, smmuv3_arch_pause_cmd_sync(dev, false));
+	CHECK_EQUAL(RMI_SUCCESS, smmuv3_psmmu_release_st_l2(dev, base_sid, &pa));
+	CHECK_EQUAL(original_pa, pa);
+	CHECK_EQUAL(0UL, dev->strtab_base[l1_idx]);
+	CHECK_EQUAL(0U, dev->l1_refcnt);
+	CHECK_EQUAL(GRANULE_STATE_INTERNAL, granule_unlocked_state(g));
 }
