@@ -20,11 +20,16 @@ static void cache_operation_cleanup(struct dev_assign_info *info)
 	info->cached_digest_type = CACHE_TYPE_NONE;
 }
 
+/*
+ * Release pending cache and chain hash operations when discarding connection
+ * state. Clear the saved digest in both contexts if scrub_cert_chain_hash is set.
+ */
 static void init_connection_cleanup(struct dev_assign_info *info, bool scrub_cert_chain_hash)
 {
 	libspdm_data_parameter_t parameter;
 
 	cache_operation_cleanup(info);
+	(void)psa_hash_abort(&info->spdm_cert_chain_hash_op);
 	info->spdm_cert_chain_algo = PSA_ALG_NONE;
 	info->spdm_cert_chain_len = 0U;
 
