@@ -427,7 +427,15 @@ struct memory_info {
 	uint64_t checksum;		/* Checksum of memory_info data */
 };
 
-/* SMMUv3 Info structure */
+/* Boot Manifest v0.5 SMMU records contain only the two base addresses. */
+struct smmu_info_v0_5 {
+	uint64_t smmu_base;
+	uint64_t smmu_r_base;
+};
+
+COMPILER_ASSERT(sizeof(struct smmu_info_v0_5) == 16UL);
+
+/* Boot Manifest v0.6 SMMUv3 interrupt configuration */
 /* irq_flags[1:0]: 0 = disabled, 1 = wired, 2 = MSI. */
 #define RMM_SMMU_IRQ_MODE_SHIFT		U(0)
 #define RMM_SMMU_IRQ_MODE_MASK		U(0x3)
@@ -449,7 +457,10 @@ struct smmu_info {
 /* SMMUv3 Info List structure */
 struct smmu_list {
 	uint64_t num_smmus;		/* Number of smmu_info entries */
-	struct smmu_info *smmus;	/* Pointer to smmu_info[] array */
+	union {
+		struct smmu_info *smmus;
+		struct smmu_info_v0_5 *smmus_v0_5;
+	};
 	uint64_t checksum;		/* Checksum of smmu_list data */
 };
 
@@ -509,7 +520,7 @@ struct rmm_core_manifest {
 	/* Platform device address ranges (v0.4) */
 	struct memory_info plat_ncoh_region;
 	struct memory_info plat_coh_region;
-	/* Platform SMMUv3 list (v0.6) */
+	/* Platform SMMUv3 list (v0.5, interrupt metadata from v0.6) */
 	struct smmu_list plat_smmu;
 	/* Platform PCIe Root Complex list (v0.5) */
 	struct root_complex_list plat_root_complex;
@@ -619,7 +630,8 @@ int rmm_el3_ifc_get_dev_range_validated_pa(unsigned long max_num_banks,
 /*
  * Return SMMUv3 list passed in plat_smmu pointer from
  * the Boot Manifest v0.5 onwards. Note that the SMMUv3 list
- * is cached in RMM after processing the Boot Manifest.
+ * is cached in RMM as smmu_info entries after processing the Boot Manifest.
+ * For v0.5, interrupt delivery is disabled and wired interrupt numbers are zero.
  *
  * Args:
  *	- plat_smmu_list:	Return physical address to platform SMMUv3

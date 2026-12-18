@@ -48,7 +48,8 @@ static bool msi_addr_is_valid(unsigned long addr, unsigned int pa_size)
  * Both pointers must be non-NULL.
  *
  * MSI configuration is accepted when it was advertised by the boot manifest
- * and implemented by the Realm SMMU.
+ * and implemented by the Realm SMMU. In MSI mode, validate the GERROR and
+ * EVENTQ addresses and, if the Host requests PRI, the PRIQ address.
  */
 bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, const struct psmmu_params *params)
 {

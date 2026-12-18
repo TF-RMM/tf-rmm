@@ -216,3 +216,27 @@ TEST(smmuv3_psmmu, invalid_params_allow_activation_retry)
 	finish_activation(smmu, &activation);
 	MEMCMP_EQUAL(&first, &smmu->params, sizeof(first));
 }
+
+/*
+ * TC4: Activate with an unset PRIQ MSI address when the Host leaves PRI disabled.
+ *
+ * Public APIs tested:
+ *   smc_psmmu_activate() through host_rmi_psmmu_activate().
+ *
+ * Aim:
+ *   Allow the Host to omit the MSI destination for an unused page request queue.
+ *
+ * Method:
+ *   Request MSI with GERROR at 0x1000, EVENTQ at 0x2000, the PRI flag clear
+ *   and the PRIQ address set to zero. Complete the activation donations.
+ *
+ * Expected results:
+ *   Activation returns RMI_INCOMPLETE for donation and reaches PSMMU_ACTIVE
+ *   when the SRO completes.
+ */
+TEST(smmuv3_psmmu, accepts_unset_priq_msi_with_pri_disabled)
+{
+	params->priq_addr = 0UL;
+	start_activation(smmu, params, &activation);
+	finish_activation(smmu, &activation);
+}

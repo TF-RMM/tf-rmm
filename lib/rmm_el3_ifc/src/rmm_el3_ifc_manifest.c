@@ -21,6 +21,13 @@ static uint8_t cached_manifest[GRANULE_SIZE] __aligned(GRANULE_SIZE);
 static struct rmm_core_manifest *local_core_manifest;
 
 /*
+ * Each 16-byte v0.5 SMMU record takes 64 bytes in the v0.6 format used by
+ * the driver. Store these records separately so the extra bytes cannot
+ * overflow the one-granule manifest cache.
+ */
+static struct smmu_info cached_smmus[RMM_MAX_SMMUS];
+
+/*
  * Copy the DRAM/IO regions data into the cached manifest buffer.
  * The memory banks array needs to be copied separately since it's
  * pointed to by the manifest structure.
@@ -55,37 +62,38 @@ static size_t copy_memory_data(struct memory_info *info, size_t offset)
 }
 
 /*
- * Copy the SMMU list data into the cached manifest buffer.
- * The SMMU info array needs to be copied separately since it's
- * pointed to by the manifest structure.
- *
- * Return updated offset.
+ * Cache the EL3 SMMU records during cold boot with the MMU disabled.
+ * The driver always receives v0.6 records. Leave IRQs disabled when EL3
+ * supplies only base addresses. An unsupported device count aborts boot.
  */
-static size_t copy_smmu_data(size_t offset)
+static void copy_smmu_data(void)
 {
-	struct smmu_info *smmus_ptr = local_core_manifest->plat_smmu.smmus;
-	size_t smmu_array_size = sizeof(struct smmu_info) *
-					local_core_manifest->plat_smmu.num_smmus;
-	void *cached_smmu_array;
+	struct smmu_list *list = &local_core_manifest->plat_smmu;
+	size_t size;
 
-	if ((smmu_array_size == 0UL) || (smmus_ptr == NULL)) {
-		return offset;
+	if ((list->num_smmus == 0UL) || (list->smmus == NULL)) {
+		return;
 	}
 
-	/* Ensure the SMMU array fits in the cached manifest buffer */
-	assert((offset + smmu_array_size) <= GRANULE_SIZE);
+	if (list->num_smmus > ARRAY_SIZE(cached_smmus)) {
+		rmm_el3_ifc_report_fail_to_el3(E_RMM_BOOT_MANIFEST_DATA_ERROR);
+	}
 
-	cached_smmu_array = (void *)((uintptr_t)cached_manifest + offset);
+	size = list->num_smmus * sizeof(struct smmu_info);
+	if (local_core_manifest->version == RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(5))) {
+		const struct smmu_info_v0_5 *legacy = list->smmus_v0_5;
 
-	/* Copy the SMMU array to cached buffer */
-	(void)memcpy(cached_smmu_array, (void *)smmus_ptr, smmu_array_size);
-
-	/* Update the pointer in local_core_manifest to point to cached copy */
-	local_core_manifest->plat_smmu.smmus = (struct smmu_info *)cached_smmu_array;
-
-	inv_dcache_range((uintptr_t)cached_smmu_array, smmu_array_size);
-
-	return (offset + smmu_array_size);
+		for (size_t i = 0UL; i < list->num_smmus; i++) {
+			cached_smmus[i] = (struct smmu_info) {
+				.smmu_base = legacy[i].smmu_base,
+				.smmu_r_base = legacy[i].smmu_r_base
+			};
+		}
+	} else {
+		(void)memcpy(cached_smmus, list->smmus, size);
+	}
+	list->smmus = cached_smmus;
+	inv_dcache_range((uintptr_t)cached_smmus, size);
 }
 
 /*
@@ -253,6 +261,7 @@ static size_t copy_root_complex_data(size_t offset)
 	return (offset + size);
 }
 
+/* Cache EL3's versioned boot data once, before enabling the MMU. */
 void rmm_el3_ifc_process_boot_manifest(void)
 {
 	struct rmm_core_manifest *core_manifest;
@@ -299,14 +308,8 @@ void rmm_el3_ifc_process_boot_manifest(void)
 	}
 
 	if (local_core_manifest->version >=
-		RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(6))) {
-
-		/* Copy the SMMU list data into the cached manifest buffer */
-		offset = copy_smmu_data(offset);
-	}
-
-	if (local_core_manifest->version >=
 		RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(5))) {
+		copy_smmu_data();
 
 		/* Copy the PCIe Root Complex data into the cached manifest buffer */
 		(void)copy_root_complex_data(offset);
@@ -577,8 +580,8 @@ int rmm_el3_ifc_get_console_list_pa(struct console_list **plat_console_list)
 }
 
 /*
- * Return SMMUv3 list passed in plat_smmu pointer cached in RMM.
- * From the Boot manifest v0.5 onwards.
+ * With the MMU enabled, return the normalized v0.5 or later SMMU list.
+ * On failure leave the output NULL and return the manifest error code.
  */
 int rmm_el3_ifc_get_cached_smmu_list_pa(struct smmu_list **plat_smmu_list)
 {
@@ -593,7 +596,7 @@ int rmm_el3_ifc_get_cached_smmu_list_pa(struct smmu_list **plat_smmu_list)
 	 * Validate the Boot Manifest Version
 	 */
 	if (local_core_manifest->version <
-			RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(6))) {
+			RMM_EL3_MANIFEST_MAKE_VERSION(U(0), U(5))) {
 		return E_RMM_BOOT_MANIFEST_VERSION_NOT_SUPPORTED;
 	}
 
