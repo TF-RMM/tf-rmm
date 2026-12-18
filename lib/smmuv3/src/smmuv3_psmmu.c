@@ -34,29 +34,91 @@ struct smmuv3_dev *smmuv3_psmmu_find(unsigned long psmmu_ptr)
 	return NULL;
 }
 
+static bool msi_addr_is_valid(unsigned long addr, unsigned int pa_size)
+{
+	/* IRQ_CFG0.ADDR bits above SMMU_IDR5.OAS are RES0. */
+	return (addr != 0UL) && ALIGNED(addr, sizeof(uint32_t)) &&
+	       ((addr >> pa_size) == 0UL);
+}
+
 /*
- * Note.
- * The current implementation does not support MSI, PRI, or ATS.
- * RMI_PSMMU_FLAGS_MSI is ignored. Setting RMI_PSMMU_FLAGS_PRI or
- * RMI_PSMMU_FLAGS_ATS results in an error.
+ * Validate and cache @params while the caller holds the lock on an inactive
+ * PSMMU and has checked that no incomplete SRO owns the device.
+ * Return true after caching valid parameters, or false without changing them.
+ * Both pointers must be non-NULL.
+ *
+ * MSI configuration is accepted when it was advertised by the boot manifest
+ * and implemented by the Realm SMMU. In MSI mode, validate the GERROR and
+ * EVENTQ addresses and, if the Host requests PRI, the PRIQ address.
  */
 bool smmuv3_psmmu_validate_params(struct smmuv3_dev *smmu, const struct psmmu_params *params)
 {
-	unsigned long flags = params->flags;
+	unsigned long flags;
+	unsigned long irq_cfg;
+	bool cmdq_sync_irq_wired;
+	bool ats;
+	bool pri;
 
 	assert(smmu != NULL);
+	assert(params != NULL);
+	assert(smmu->state == PSMMU_INACTIVE);
 
-	if (EXTRACT(RMI_PSMMU_FLAGS_PRI, flags) == RMI_FEATURE_TRUE) {
+	flags = params->flags;
+
+	if ((flags & ~PSMMU_VALID_FLAGS_MASK) != 0UL) {
 		return false;
 	}
 
-	if (EXTRACT(RMI_PSMMU_FLAGS_ATS, flags) == RMI_FEATURE_TRUE) {
+	irq_cfg = EXTRACT(RMI_PSMMU_FLAGS_IRQ_CFG, flags);
+	cmdq_sync_irq_wired = (flags & RMI_PSMMU_FLAGS_CMDQ_SYNC_IRQ_WIRED_BIT) != 0UL;
+	ats = (flags & RMI_PSMMU_FLAGS_ATS_BIT) != 0UL;
+	pri = (flags & RMI_PSMMU_FLAGS_PRI_BIT) != 0UL;
+
+	if (irq_cfg != (unsigned long)smmu->irq_cfg) {
+		return false;
+	}
+
+	if (cmdq_sync_irq_wired !=
+	    (smmu->cmdq_sync_irq_wired == RMI_FEATURE_TRUE)) {
+		return false;
+	}
+
+	if ((irq_cfg == RMI_IRQ_MSI) &&
+	    (((smmu->config.features & FEAT_MSI) == 0U) ||
+	     !msi_addr_is_valid(params->gerr_addr, smmu->config.pa_size) ||
+	     !msi_addr_is_valid(params->eventq_addr, smmu->config.pa_size) ||
+	     (pri && !msi_addr_is_valid(params->priq_addr, smmu->config.pa_size)))) {
+		return false;
+	}
+
+	/* PRI and ATS are not supported yet. */
+	if (pri) {
+		return false;
+	}
+
+	if (ats) {
 		return false;
 	}
 
 	(void)memcpy(&smmu->params, params, sizeof(struct psmmu_params));
 
 	return true;
+}
+
+/* Copy the interrupt configuration established by the boot manifest. */
+void smmuv3_psmmu_get_info(struct smmuv3_dev *smmu, struct rmi_psmmu_info *info)
+{
+	assert(smmu != NULL);
+	assert(info != NULL);
+
+	info->flags = INPLACE(RMI_PSMMU_INFO_FLAGS_IRQ_CFG, smmu->irq_cfg);
+	if (smmu->cmdq_sync_irq_wired == RMI_FEATURE_TRUE) {
+		info->flags |= RMI_PSMMU_INFO_FLAGS_CMDQ_SYNC_IRQ_WIRED_BIT;
+	}
+	info->gerror_intr_num = smmu->gerror_intr_num;
+	info->eventq_intr_num = smmu->eventq_intr_num;
+	info->priq_intr_num = smmu->priq_intr_num;
+	info->cmdq_sync_intr_num = smmu->cmdq_sync_intr_num;
 }
 
 struct sro_smmu_object *smmuv3_psmmu_sro_lock(struct smmuv3_dev *smmu,

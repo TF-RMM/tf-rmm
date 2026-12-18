@@ -12,7 +12,6 @@ add_library(rmm-host-da)
 
 target_sources(rmm-host-da
     PRIVATE "src/host_da.c"
-            "src/host_sro.c"
             "src/host_da_crypto_utils.c")
 
 target_include_directories(rmm-host-da

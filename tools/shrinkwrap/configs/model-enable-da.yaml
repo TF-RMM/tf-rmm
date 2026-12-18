@@ -57,7 +57,10 @@ run:
     -C pci.pci_smmuv3.mmu.SMMU_S_IDR3: 0x0
     -C pci.pci_smmuv3.mmu.SMMU_ROOT_IDR0: 0x80000F
     -C pci.pci_smmuv3.mmu.SMMU_ROOT_IIDR: 0x43B
+    # SMMU_R_IDR0.MSI is set and SMMU-originated MSIs use the DeviceID from
+    # the FVP SMMU node's msi-parent property.
     -C pci.pci_smmuv3.mmu.SMMU_R_IDR0: 0x1012400
+    -C pci.pci_smmuv3.mmu.smmu_msi_device_id: 0x10000
     -C pci.pci_smmuv3.mmu.SMMU_R_IDR3: 0x10000
     -C pci.pci_smmuv3.mmu.SMMU_R_MECIDR: 0xF
     -C pci.pci_smmuv3.mmu.ish_is_osh: 1

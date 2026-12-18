@@ -21,6 +21,7 @@
 #endif
 #include <rmm_el3_ifc.h>
 #include <sizes.h>
+#include <smc-rmi.h>
 #ifndef CBMC
 #include <stdio.h>
 #include <string.h>
@@ -473,7 +474,7 @@ void host_util_setup_sysreg_and_boot_manifest(void)
 
 	/* Initialize the boot manifest */
 	boot_manifest->version = RMM_EL3_MANIFEST_MAKE_VERSION(
-						U(0), U(5));
+						U(0), U(6));
 	boot_manifest->plat_data = (uintptr_t)NULL;
 
 	/*
@@ -491,8 +492,8 @@ void host_util_setup_sysreg_and_boot_manifest(void)
 	*(uint32_t *)&host_smmu_ns_page[0x1C] = 0x00000003U;	/* SMMU_AIDR */
 
 	/* Realm Page 0 ID registers */
-	/* BTM allows this SMMU to use CMDQ polling without MSI support. */
-	*(uint32_t *)&host_smmu_r_page[0x000] = 0x01010400U;	/* SMMU_R_IDR0 */
+	/* Match the MSI interrupt mode advertised in host_smmu_info[0]. */
+	*(uint32_t *)&host_smmu_r_page[0x000] = 0x01012400U;	/* SMMU_R_IDR0 */
 	*(uint32_t *)&host_smmu_r_page[0x00C] = 0x00010000U;	/* SMMU_R_IDR3 */
 	*(uint32_t *)&host_smmu_r_page[0x220] = 0x0000000FU;	/* SMMU_R_MECIDR */
 
@@ -516,8 +517,18 @@ void host_util_setup_sysreg_and_boot_manifest(void)
 	/* Set up SMMU info array for boot manifest */
 	host_smmu_info[0].smmu_base = (uint64_t)(uintptr_t)host_smmu_ns_page;
 	host_smmu_info[0].smmu_r_base = (uint64_t)(uintptr_t)host_smmu_r_page;
+	host_smmu_info[0].irq_flags = RMI_IRQ_MSI << RMM_SMMU_IRQ_MODE_SHIFT;
+	host_smmu_info[0].gerror_intr_num = 0U;
+	host_smmu_info[0].eventq_intr_num = 0U;
+	host_smmu_info[0].priq_intr_num = 0U;
+	host_smmu_info[0].cmdq_sync_intr_num = 0U;
 	host_smmu_info[1].smmu_base = (uint64_t)(uintptr_t)host_smmu_ns_page_1;
 	host_smmu_info[1].smmu_r_base = (uint64_t)(uintptr_t)host_smmu_r_page_1;
+	host_smmu_info[1].irq_flags = RMI_IRQ_DISABLED << RMM_SMMU_IRQ_MODE_SHIFT;
+	host_smmu_info[1].gerror_intr_num = 0U;
+	host_smmu_info[1].eventq_intr_num = 0U;
+	host_smmu_info[1].priq_intr_num = 0U;
+	host_smmu_info[1].cmdq_sync_intr_num = 0U;
 	boot_manifest->plat_smmu.num_smmus = ARRAY_SIZE(host_smmu_info);
 	boot_manifest->plat_smmu.smmus = host_smmu_info;
 	boot_manifest->plat_smmu.checksum = 0UL;

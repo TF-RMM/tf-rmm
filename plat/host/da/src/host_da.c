@@ -12,6 +12,7 @@
 #include <host_rhi.h>
 #include <host_rmi_wrappers.h>
 #include <host_spdm_rsp_ifc.h>
+#include <host_sro.h>
 #include <host_utils.h>
 #include <host_utils_pci.h>
 #include <platform_api.h>
@@ -384,7 +385,7 @@ int host_pdev_create(struct host_pdev *h_pdev, bool ep_pdev)
 	void *pdev;
 
 	pdev_params = allocate_granule(1U);
-	memset(pdev_params, 0, GRANULE_SIZE);
+	(void)memset(pdev_params, 0, GRANULE_SIZE);
 
 	pdev_params->flags =
 		INPLACE(RMI_PDEV_FLAGS_SPDM, RMI_PDEV_SPDM_TRUE);
@@ -439,7 +440,7 @@ static int host_pdev_set_key(struct host_pdev *dev)
 	struct smc_result result;
 
 	pubkey_params = allocate_granule(1U);
-	memset(pubkey_params, 0, GRANULE_SIZE);
+	(void)memset(pubkey_params, 0, GRANULE_SIZE);
 
 	pubkey_params->key_addr = (uintptr_t)dev->public_key;
 	pubkey_params->metadata_addr = (uintptr_t)dev->public_key_metadata;
@@ -571,7 +572,7 @@ static int host_pdev_cache_device_object(struct host_pdev *h_pdev,
 		     h_pdev->cert_chain_len,
 		     dev_obj_buf_len);
 
-		memcpy((void *)(h_pdev->cert_chain + h_pdev->cert_chain_len),
+		(void)memcpy((void *)(h_pdev->cert_chain + h_pdev->cert_chain_len),
 		       dev_obj_buf,
 		       dev_obj_buf_len);
 		h_pdev->cert_chain_len += dev_obj_buf_len;
@@ -587,7 +588,7 @@ static int host_pdev_cache_device_object(struct host_pdev *h_pdev,
 		     h_pdev->vca_len,
 		     dev_obj_buf_len);
 
-		memcpy((void *)(h_pdev->vca + h_pdev->vca_len),
+		(void)memcpy((void *)(h_pdev->vca + h_pdev->vca_len),
 		       dev_obj_buf,
 		       dev_obj_buf_len);
 		h_pdev->vca_len += dev_obj_buf_len;
@@ -990,7 +991,7 @@ static int host_pdev_stream_connect(struct host_pdev *pdev)
 	int rc;
 
 	stream_params = allocate_granule(1U);
-	memset(stream_params, 0, GRANULE_SIZE);
+	(void)memset(stream_params, 0, GRANULE_SIZE);
 	stream_params->flags = 0UL;
 	stream_params->stream_type = RMI_PDEV_STREAM_NCOH;
 	stream_params->pdev_1 = (unsigned long)pdev->ep_pdev_ptr;
@@ -1082,7 +1083,7 @@ int host_pdev_setup(struct host_pdev *dev)
 	int rc = -1;
 	int spdm_rsp_id = -1;
 
-	memset(dev, 0, sizeof(struct host_pdev));
+	(void)memset(dev, 0, sizeof(struct host_pdev));
 	dev->spdm_rsp_id = -1;
 
 	/* Connect with SPDM responder emu */
@@ -1106,13 +1107,13 @@ int host_pdev_setup(struct host_pdev *dev)
 
 	/* Allocate granule for EP_PDEV and delegate */
 	dev->ep_pdev_ptr = allocate_granule(1U);
-	memset(dev->ep_pdev_ptr, 0, GRANULE_SIZE);
+	(void)memset(dev->ep_pdev_ptr, 0, GRANULE_SIZE);
 	host_rmi_granule_range_delegate(dev->ep_pdev_ptr,
 			dev->ep_pdev_ptr + GRANULE_SIZE,
 			&result);
 	/* Allocate granule for RP_PDEV and delegate */
 	dev->rp_pdev_ptr = allocate_granule(1U);
-	memset(dev->rp_pdev_ptr, 0, GRANULE_SIZE);
+	(void)memset(dev->rp_pdev_ptr, 0, GRANULE_SIZE);
 	host_rmi_granule_range_delegate(dev->rp_pdev_ptr,
 			dev->rp_pdev_ptr + GRANULE_SIZE,
 			&result);
@@ -1137,7 +1138,7 @@ int host_pdev_setup(struct host_pdev *dev)
 
 	/* Allocate dev_comm_data and send/recv buffer for Dev communication */
 	dev->dev_comm_data = (struct rmi_dev_comm_data *)allocate_granule(1U);
-	memset(dev->dev_comm_data, 0, sizeof(struct rmi_dev_comm_data));
+	(void)memset(dev->dev_comm_data, 0, sizeof(struct rmi_dev_comm_data));
 	dev->dev_comm_data->enter.req_addr = (unsigned long)allocate_granule(1U);
 	dev->dev_comm_data->enter.resp_addr = (unsigned long)allocate_granule(1U);
 
@@ -1196,14 +1197,18 @@ int host_psmmu_setup(unsigned int smmu_idx, unsigned long sid)
 	unsigned long psmmu_ptr;
 	unsigned long handle;
 	unsigned long donate_req;
+	unsigned long status;
 	struct smc_result result;
 	void *params_ptr;
 
 	psmmu_ptr = host_util_get_smmu_ns_base(smmu_idx);
 
-	/* Allocate params granule (psmmu_params = all zeros is valid) */
 	params_ptr = allocate_granule(1U);
-	memset(params_ptr, 0, GRANULE_SIZE);
+	status = host_psmmu_prepare_params(psmmu_ptr, (uintptr_t)params_ptr);
+	if (status != RMI_SUCCESS) {
+		ERROR("PSMMU info failed: 0x%lx\n", status);
+		return -1;
+	}
 
 	/* Step 1: PSMMU_ACTIVATE */
 	host_rmi_psmmu_activate(psmmu_ptr, params_ptr,
@@ -1422,7 +1427,7 @@ static int host_vdev_setup(struct host_pdev *h_pdev,
 	struct smc_result result;
 	int rc;
 
-	memset(h_vdev, 0, sizeof(struct host_vdev));
+	(void)memset(h_vdev, 0, sizeof(struct host_vdev));
 
 	/*
 	 * Currently assigning one device is supported, for more than one device
@@ -1439,7 +1444,7 @@ static int host_vdev_setup(struct host_pdev *h_pdev,
 
 	/* Allocate granule for VDEV and delegate */
 	h_vdev->vdev_ptr = allocate_granule(1U);
-	memset(h_vdev->vdev_ptr, 0, GRANULE_SIZE);
+	(void)memset(h_vdev->vdev_ptr, 0, GRANULE_SIZE);
 	host_rmi_granule_range_delegate(h_vdev->vdev_ptr,
 					(h_vdev->vdev_ptr + GRANULE_SIZE),
 					&result);
@@ -1450,7 +1455,7 @@ static int host_vdev_setup(struct host_pdev *h_pdev,
 
 	/* Allocate dev_comm_data and send/recv buffer for Dev communication */
 	h_vdev->dev_comm_data = (struct rmi_dev_comm_data *)allocate_granule(1U);
-	memset(h_vdev->dev_comm_data, 0, sizeof(struct rmi_dev_comm_data));
+	(void)memset(h_vdev->dev_comm_data, 0, sizeof(struct rmi_dev_comm_data));
 	h_vdev->dev_comm_data->enter.req_addr = (unsigned long)
 			allocate_granule(1U);
 	h_vdev->dev_comm_data->enter.resp_addr = (unsigned long)
@@ -1506,7 +1511,7 @@ int host_vdev_create_pending(struct host_realm *realm, unsigned long host_vdev_t
 
 	/* Create vdev and bind it to the Realm */
 	vdev_params = allocate_granule(1U);
-	memset(vdev_params, 0, GRANULE_SIZE);
+	(void)memset(vdev_params, 0, GRANULE_SIZE);
 
 	vdev_params->vdev_id = h_vdev->vdev_id;
 	vdev_params->tdi_id = h_vdev->tdi_id;
@@ -1936,7 +1941,7 @@ static int host_realm_run_da_flow(struct host_realm *realm, const char *flow)
 	unsigned long exit_reason;
 
 	/* Enter the next Realm phase registered by the fake-host entry point. */
-	memset(realm->rec_run, 0, sizeof(*realm->rec_run));
+	(void)memset(realm->rec_run, 0, sizeof(*realm->rec_run));
 	do {
 		host_rmi_rec_enter(realm->rec, realm->rec_run, &result);
 		if (!IS_RMI_RESULT_SUCCESS(result)) {

@@ -115,6 +115,18 @@ uintptr_t smmuv3_driver_setup(struct smmu_list *plat_smmu_list,
 		return 0UL;
 	}
 
+	for (uint64_t i = 0UL; i < plat_smmu_list->num_smmus; i++) {
+		uint32_t irq_flags = plat_smmu_list->smmus[i].irq_flags;
+
+		/* Apart from the CMDQ-sync flag, only IRQ modes 0..2 are valid. */
+		if ((irq_flags & ~RMM_SMMU_CMDQ_SYNC_WIRED_BIT) > RMI_IRQ_MSI) {
+			ERROR("Invalid SMMUv3[%lu] IRQ configuration\n", i);
+			*out_pa = 0UL;
+			*out_sz = 0UL;
+			return 0UL;
+		}
+	}
+
 	/* Size of SMMUv3 device records */
 	devs_size = plat_smmu_list->num_smmus * sizeof(struct smmuv3_dev);
 
@@ -153,6 +165,10 @@ uintptr_t smmuv3_driver_setup(struct smmu_list *plat_smmu_list,
 	smmu = driver->smmuv3_devs;
 	for (uint64_t i = 0UL; i < plat_smmu_list->num_smmus; i++) {
 		unsigned int sid_max;
+		uint32_t irq_flags = plat_smmu_list->smmus[i].irq_flags;
+		uint16_t irq_cfg = (uint16_t)((irq_flags >> RMM_SMMU_IRQ_MODE_SHIFT) &
+					      RMM_SMMU_IRQ_MODE_MASK);
+		uint16_t cmdq_sync_irq_wired = (irq_flags & RMM_SMMU_CMDQ_SYNC_WIRED_BIT) != 0U;
 
 		/* Get the top of BDF mappings (inclusive) */
 		if (rmm_el3_ifc_sid_max((unsigned int)i, &sid_max) != E_RMM_OK) {
@@ -165,6 +181,12 @@ uintptr_t smmuv3_driver_setup(struct smmu_list *plat_smmu_list,
 
 		smmu[i].ns_base_pa = plat_smmu_list->smmus[i].smmu_base;
 		smmu[i].r_base_pa = plat_smmu_list->smmus[i].smmu_r_base;
+		smmu[i].irq_cfg = irq_cfg;
+		smmu[i].cmdq_sync_irq_wired = cmdq_sync_irq_wired;
+		smmu[i].gerror_intr_num = plat_smmu_list->smmus[i].gerror_intr_num;
+		smmu[i].eventq_intr_num = plat_smmu_list->smmus[i].eventq_intr_num;
+		smmu[i].priq_intr_num = plat_smmu_list->smmus[i].priq_intr_num;
+		smmu[i].cmdq_sync_intr_num = plat_smmu_list->smmus[i].cmdq_sync_intr_num;
 		SMMU_DEBUG("SMMUv3[%lu]: NS base addr: 0x%lx, R base addr: 0x%lx\n",
 			   i, smmu[i].ns_base_pa, smmu[i].r_base_pa);
 	}
@@ -321,6 +343,18 @@ static int wait_for_ack(struct smmuv3_dev *smmu, uint32_t offset,
 			uint32_t mask, uint32_t expected)
 {
 	return smmuv3_arch_wait_for_ack(smmu->r_base, offset, mask, expected);
+}
+
+static void disable_irqs(struct smmuv3_dev *smmu)
+{
+	int ret;
+
+	write32(0U, (void *)(smmu->r_base + SMMU_R_IRQ_CTRL));
+	ret = wait_for_ack(smmu, SMMU_R_IRQ_CTRLACK,
+			   R_IRQ_CTRL_IRQEN_MASK, 0U);
+	if (ret != 0) {
+		SMMU_ERROR(smmu, "Failed to disable interrupts\n");
+	}
 }
 
 static int check_cmdq_err(struct smmuv3_dev *smmu)
@@ -711,6 +745,7 @@ static int inval_cfg_tlbs(struct smmuv3_dev *smmu)
 int smmu_on(struct smmuv3_dev *smmu)
 {
 	uint32_t cr0, cr2 = SMMU_R_CR2_INIT;
+	uint32_t irq_ctrl = 0U;
 	int ret;
 
 	assert(smmu != NULL);
@@ -728,6 +763,43 @@ int smmu_on(struct smmuv3_dev *smmu)
 	}
 	write32(cr2, (void *)(smmu->r_base + SMMU_R_CR2));
 
+	if (EXTRACT(RMI_PSMMU_FLAGS_IRQ_CFG, smmu->params.flags) == RMI_IRQ_MSI) {
+		/* MSI destinations are in the Non-secure physical address space. */
+		write64(smmu->params.gerr_addr | R_IRQ_CFG0_NS_BIT,
+			(void *)(smmu->r_base + SMMU_R_GERROR_IRQ_CFG0));
+		write32((uint32_t)smmu->params.gerr_data,
+			(void *)(smmu->r_base + SMMU_R_GERROR_IRQ_CFG1));
+		write32(R_IRQ_CFG2_MEMATTR_DEVICE_NGNRE,
+			(void *)(smmu->r_base + SMMU_R_GERROR_IRQ_CFG2));
+
+		write64(smmu->params.eventq_addr | R_IRQ_CFG0_NS_BIT,
+			(void *)(smmu->r_base + SMMU_R_EVENTQ_IRQ_CFG0));
+		write32((uint32_t)smmu->params.eventq_data,
+			(void *)(smmu->r_base + SMMU_R_EVENTQ_IRQ_CFG1));
+		write32(R_IRQ_CFG2_MEMATTR_DEVICE_NGNRE,
+			(void *)(smmu->r_base + SMMU_R_EVENTQ_IRQ_CFG2));
+
+		irq_ctrl = R_IRQ_CTRL_GERROR_IRQEN_BIT |
+			   R_IRQ_CTRL_EVTQ_IRQEN_BIT;
+	} else if (EXTRACT(RMI_PSMMU_FLAGS_IRQ_CFG, smmu->params.flags) == RMI_IRQ_WIRED) {
+		/* Suppress MSIs when using wired interrupts. */
+		if ((smmu->config.features & FEAT_MSI) != 0U) {
+			write64(0UL, (void *)(smmu->r_base + SMMU_R_GERROR_IRQ_CFG0));
+			write64(0UL, (void *)(smmu->r_base + SMMU_R_EVENTQ_IRQ_CFG0));
+		}
+
+		irq_ctrl = R_IRQ_CTRL_GERROR_IRQEN_BIT |
+			   R_IRQ_CTRL_EVTQ_IRQEN_BIT;
+	}
+
+	write32(irq_ctrl, (void *)(smmu->r_base + SMMU_R_IRQ_CTRL));
+	ret = wait_for_ack(smmu, SMMU_R_IRQ_CTRLACK,
+			   R_IRQ_CTRL_IRQEN_MASK, irq_ctrl);
+	if (ret != 0) {
+		SMMU_ERROR(smmu, "Failed to configure interrupts\n");
+		goto err_disable_irqs;
+	}
+
 	/*
 	 * Configure the MECID value for global SMMU-originated accesses to
 	 * the Realm PA space, if MEC for the Realm programming interface is
@@ -744,7 +816,7 @@ int smmu_on(struct smmuv3_dev *smmu)
 	ret = wait_for_ack(smmu, SMMU_R_CR0ACK, cr0, cr0);
 	if (ret != 0) {
 		SMMU_ERROR(smmu, "Failed to enable %s\n", "CMDQ");
-		return ret;
+		goto err_disable_irqs;
 	}
 
 	cr0 |= R_CR0_EVTQEN_BIT;
@@ -754,14 +826,14 @@ int smmu_on(struct smmuv3_dev *smmu)
 	ret = wait_for_ack(smmu, SMMU_R_CR0ACK, R_CR0ACK_EVTQEN_BIT, cr0);
 	if (ret != 0) {
 		SMMU_ERROR(smmu, "Failed to enable %s\n", "EVTQ");
-		return ret;
+		goto err_disable_irqs;
 	}
 
 	/* Invalidate cached configurations and TLBs */
 	ret = inval_cfg_tlbs(smmu);
 	if (ret != 0) {
 		SMMU_ERROR(smmu, "Failed to invalidate TLBs\n");
-		return ret;
+		goto err_disable_irqs;
 	}
 
 	/* Enable SMMU translation */
@@ -770,7 +842,12 @@ int smmu_on(struct smmuv3_dev *smmu)
 	ret = wait_for_ack(smmu, SMMU_R_CR0ACK, R_CR0ACK_SMMUEN_BIT, cr0);
 	if (ret != 0) {
 		SMMU_ERROR(smmu, "Failed to enable, %d\n", ret);
+		goto err_disable_irqs;
 	}
+	return 0;
+
+err_disable_irqs:
+	disable_irqs(smmu);
 	return ret;
 }
 
@@ -785,6 +862,7 @@ void smmu_off(struct smmuv3_dev *smmu)
 	 * Best-effort deactivation: log errors but continue through
 	 * all steps to ensure the SMMU is fully disabled.
 	 */
+	disable_irqs(smmu);
 
 	ret = prepare_send_command(smmu, CMD_SYNC, 0UL, 0UL);
 	if (ret != 0) {

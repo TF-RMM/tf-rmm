@@ -30,10 +30,7 @@
 void smc_psmmu_info(unsigned long psmmu_ptr, unsigned long info_ptr,
 		    struct smc_result *res)
 {
-	/* TODO: derive these from Boot Manifest */
-	struct rmi_psmmu_info info = {
-		.flags = INPLACE(RMI_PSMMU_INFO_FLAGS_IRQ_CFG, RMI_IRQ_MSI)
-	};
+	struct rmi_psmmu_info info = { 0 };
 	struct smmuv3_dev *smmu;
 
 	if (!is_rmi_feat_da_enabled()) {
@@ -51,6 +48,8 @@ void smc_psmmu_info(unsigned long psmmu_ptr, unsigned long info_ptr,
 		res->x[0] = RMI_ERROR_INPUT;
 		return;
 	}
+
+	smmuv3_psmmu_get_info(smmu, &info);
 
 	if (!ns_buffer_write_addr(SLOT_NS, info_ptr, 0U,
 				  sizeof(info), &info)) {
@@ -121,10 +120,14 @@ out:
  * Parameters:
  *   psmmu_ptr	- Physical address of PSMMU identified by the base physical address of
  *		  SMMUv3_PAGE_0 for the Non-secure SMMU instance.
- *   params_ptr	- Physical address of PSMMU parameters.
+ *   params_ptr	- Granule-aligned Non-secure physical address of PSMMU parameters.
+ *   res	- Receives the command result and any memory donation request.
  *
- * Return:
- *		- Command result.
+ * Store parameters under the inactive PSMMU's lock before binding the
+ * activation SRO. The SRO retains ownership across returns to the Host.
+ *
+ * Returns RMI_INCOMPLETE through @res when donations are required, or the
+ * applicable RMI error when validation or resource allocation fails.
  */
 /* cppcheck-suppress misra-c2012-8.7 */
 void smc_psmmu_activate(unsigned long psmmu_ptr, unsigned long params_ptr,
