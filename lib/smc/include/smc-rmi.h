@@ -2022,12 +2022,9 @@ struct psmmu_params {
  * This structure contains PSMMU parameters.
  * Width: 4096 (0x1000) bytes.
  */
-#define RESERVED_NUM	(0x1000UL - sizeof(struct psmmu_params))
-
 /* cppcheck-suppress misra-c2012-2.4 */
 struct rmi_psmmu_params {
-	struct psmmu_params params;
-	unsigned char reserved[RESERVED_NUM];
+	SET_MEMBER(struct psmmu_params params, 0, 0x1000);
 };
 
 /*

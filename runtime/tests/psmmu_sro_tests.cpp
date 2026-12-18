@@ -1619,8 +1619,8 @@ TEST(psmmu_sro_tests, cancel_activation_between_ranges_and_retry_reclaim)
  *   Empty donation returns ERROR_INPUT. Cancellation returns RMI_INCOMPLETE,
  *   requests NONE and disables cancellation, while the system remains
  *   non-idle. Terminal continuation succeeds, clears the binding and restores
- *   idle state with the device ACTIVE. L2 destruction returns RMI_ERROR_INPUT
- *   because no table was registered.
+ *   idle state with the device ACTIVE. L2 destruction returns
+ *   RMI_ERROR_PSMMU_ST with index 1 because no table was registered.
  */
 TEST(psmmu_sro_tests, cancel_l2_donation_preserves_active_device_and_releases_binding)
 {
@@ -1649,7 +1649,7 @@ TEST(psmmu_sro_tests, cancel_l2_donation_preserves_active_device_and_releases_bi
 	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
 	/* No table was registered for the cancelled SID. */
 	smc_psmmu_st_l2_destroy(psmmu_ptr, 0UL, &res);
-	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(pack_return_code_level(RMI_ERROR_PSMMU_ST, 1U), res.x[0]);
 	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
 }
 
@@ -1760,7 +1760,8 @@ TEST(psmmu_sro_tests, l2_operations_on_different_psmmus_are_independent)
  *   Duplicate creation requests RECLAIM. The copy fault returns
  *   RMI_ERROR_INPUT with zero descriptors written after delegating the second
  *   page. Competing commands remain BLOCKED, and retry returns that original
- *   address. Terminal RMI_ERROR_INPUT clears the binding while preserving
+ *   address. Terminal continuation returns RMI_ERROR_PSMMU_ST with index 2
+ *   because the table already exists, and clears the binding while preserving
  *   ACTIVE state. The first table remains registered and returns its own page
  *   on normal destruction; final SRO state is idle.
  */
@@ -1812,7 +1813,7 @@ TEST(psmmu_sro_tests, failed_l2_creation_reclaim_survives_copy_fault_and_page_re
 	CHECK_EQUAL(pages[1], RMI_ADDR_RDESC_4K_GET_ADDR(list[0]));
 	expect_object_bound(psmmu_ptr, handle, PSMMU_ACTIVE);
 	smc_op_continue(handle, 0UL, &res);
-	CHECK_EQUAL(RMI_ERROR_INPUT, res.x[0]);
+	CHECK_EQUAL(pack_return_code_level(RMI_ERROR_PSMMU_ST, 2U), res.x[0]);
 	expect_idle(psmmu_ptr, PSMMU_ACTIVE);
 	/* The first table remains registered and can be destroyed normally. */
 	smc_psmmu_st_l2_destroy(psmmu_ptr, 0UL, &res);

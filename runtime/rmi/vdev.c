@@ -743,16 +743,15 @@ void smc_vdev_create(unsigned long rd_addr, unsigned long pdev_addr,
 	s2_cfg.vmid = plane_0_s2_context->vmid;
 	s2_cfg.mecid = plane_0_s2_context->mecid;
 
-	/* If the TDI is already in use, this call would fail */
-	if (smmuv3_configure_stream(pd->dev.ecam_addr,
-				   (unsigned int)vdev_params.tdi_id,
-				   &s2_cfg, &sid, &smmu_idx) != 0) {
+	/* Configure the STE and propagate any PSMMU Stream Table error */
+	rc = smmuv3_configure_stream(pd->dev.ecam_addr,
+					(unsigned int)vdev_params.tdi_id,
+					&s2_cfg, &sid, &smmu_idx);
+	if (rc != RMI_SUCCESS) {
 		int ret __unused;
 
-		/* The RD lock still protects the entry inserted above. */
 		ret = sarray_delete_vdev_map(&rd_aux->vdev_map_hnd, vd->id, NULL);
 		assert(ret == 0);
-		rc = RMI_ERROR_DEVICE;
 		goto out_unmap_rd_aux;
 	}
 
@@ -1344,7 +1343,8 @@ out_vdev_buf_unmap:
  * including one whose communication is pending. The caller supplies the RD
  * and PDEV that own this VDEV; all three are locked while checking state and
  * app ownership, disabling DMA and releasing resources. Return the RMI result
- * via res, with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation.
+ * via res, with RMI_ERROR_DEVICE if the VDEV still owns a pending app operation
+ * or its STE cannot be disabled or released.
  * Keep quarantined PA ranges until their PDEV streams are released.
  *
  * rd_addr	- PA of RD
@@ -1414,7 +1414,7 @@ void smc_vdev_destroy(unsigned long rd_addr, unsigned long pdev_addr,
 	assert((vdev_slot < pd->max_num_vdevs) &&
 	       (pdev_vdev_range_slot_is_active(pd, vdev_slot)));
 
-	if (smmuv3_release_ste(vd->smmu_idx, vd->sid) != 0) {
+	if (smmuv3_release_ste(vd->smmu_idx, vd->sid) != RMI_SUCCESS) {
 		smc_rc = RMI_ERROR_DEVICE;
 		goto out_err_input;
 	}
