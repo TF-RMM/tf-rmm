@@ -60,13 +60,13 @@ void test_helpers_set_executable_path(const char *path)
 }
 
 /* Start the responder staged beside the test runner; main reaps it on exit. */
-void test_helpers_spdm_responder_start(void)
+void test_helpers_spdm_responder_start(bool require_secured_finish)
 {
 	char *base_dir;
 
 	assert(test_executable_path != NULL);
 	base_dir = host_util_get_base_dir(test_executable_path);
-	host_util_launch_spdm_responder_emu(base_dir);
+	host_util_launch_spdm_responder_emu(base_dir, require_secured_finish);
 	(free)(base_dir);
 }
 

@@ -49,13 +49,17 @@ char *host_util_get_base_dir(const char *path)
 	return copy;
 }
 
-void host_util_launch_spdm_responder_emu(char *base_dir)
+void host_util_launch_spdm_responder_emu(char *base_dir, bool require_secured_finish)
 {
 	pid_t pid;
 	static const char *rel_bin = "spdm_emu/spdm_responder_emu";
 	static const char *rel_keys = "spdm_emu/keys";
 	static const char *color_log __unused = "\\033[90m"; /* gray */
 	static const char *color_log_reset __unused = "\\033[0m";
+
+	/* The default responder also supports FINISH in the clear. */
+	const char *cap_args = require_secured_finish ?
+		" --cap CERT,CHAL,MEAS_SIG,ENCRYPT,MAC,KEY_EX,CHUNK" : "";
 
 	char bin_path[PATH_MAX];
 	char keys_path[PATH_MAX];
@@ -102,17 +106,18 @@ void host_util_launch_spdm_responder_emu(char *base_dir)
 #if ENABLE_SPDM_EMU_DEBUG
 		/* BANNED-API-CHECK[IGNORE] */
 		if (snprintf(cmd, sizeof(cmd),
-			     "cd '%s' && '%s' --trans PCI_DOE 2>&1 | "
+			     "cd '%s' && '%s' --trans PCI_DOE%s 2>&1 | "
 			     "awk '{print \"%s[SPDM-EMU] \" $0 \"%s\"; fflush()}'",
-			     keys_abs, bin_abs, color_log, color_log_reset) >= (int)sizeof(cmd)) {
+			     keys_abs, bin_abs, cap_args, color_log, color_log_reset) >=
+		    (int)sizeof(cmd)) {
 			ERROR("Command line too long\n");
 			_exit(1);
 		}
 #else
 		/* BANNED-API-CHECK[IGNORE] */
 		if (snprintf(cmd, sizeof(cmd),
-			     "cd '%s' && '%s' --trans PCI_DOE > /dev/null 2>&1",
-			     keys_abs, bin_abs) >= (int)sizeof(cmd)) {
+			     "cd '%s' && '%s' --trans PCI_DOE%s > /dev/null 2>&1",
+			     keys_abs, bin_abs, cap_args) >= (int)sizeof(cmd)) {
 			ERROR("Command line too long\n");
 			_exit(1);
 		}

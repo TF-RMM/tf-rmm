@@ -112,7 +112,7 @@ TEST_GROUP(host_da_e2e_tests) {
 		test_helpers_rmm_start(false);
 		host_util_set_cpuid(0U);
 		test_helpers_expect_assert_fail(false);
-		test_helpers_spdm_responder_start();
+		test_helpers_spdm_responder_start(false);
 	}
 
 	TEST_TEARDOWN()
@@ -193,6 +193,37 @@ static unsigned long pdev_state(void *pdev)
 	host_rmi_pdev_get_state(pdev, &result);
 	CHECK_EQUAL(RMI_SUCCESS, result.x[0]);
 	return result.x[1];
+}
+
+/*
+ * TC4: Establish a PDEV session with a secured FINISH exchange.
+ *
+ * Public APIs tested:
+ *   host_pdev_probe_and_setup(), host_rmi_pdev_get_state(), host_pdev_reclaim().
+ *
+ * Aim:
+ *   Verify that the DA app accepts FINISH_RSP while the session is handshaking.
+ *
+ * Method:
+ *   Start a responder without HANDSHAKE_IN_THE_CLEAR. Set up an endpoint
+ *   through the host driver, which must exchange FINISH inside the session.
+ *   Query the endpoint state and reclaim both devices.
+ *
+ * Expected results:
+ *   Setup returns a positive endpoint ID, the endpoint reaches
+ *   RMI_PDEV_STATE_READY and both reclaim calls return zero.
+ */
+TEST(host_da_e2e_tests, pdev_secured_finish)
+{
+	host_util_stop_spdm_responder();
+	test_helpers_spdm_responder_start(true);
+
+	int pdev_id = host_pdev_probe_and_setup();
+	CHECK_TRUE(pdev_id > 0);
+	UNSIGNED_LONGS_EQUAL(RMI_PDEV_STATE_READY,
+			     pdev_state(host_pdev_ptr(host_pdev_current(), true)));
+	CHECK_EQUAL(0, host_pdev_reclaim(0));
+	CHECK_EQUAL(0, host_pdev_reclaim(pdev_id));
 }
 
 /* Query the state of an existing VDEV through the Host RMI dispatcher. */
